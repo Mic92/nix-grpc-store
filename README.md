@@ -400,7 +400,9 @@ access rules, set `trustClients` (see above).
     assigned worker went away is handed back to the scheduler. The first
     retry is immediate, the next ones follow after 0.5 s, 1 s and 2 s,
     and all later ones after 4 s. A broken stream after which the
-    scheduler sends the client back to the same build does not count.
+    scheduler sends the client back to the same build does not count,
+    and neither does the first time each worker goes away or does not
+    take the build, which is not waited for either.
   * `max-builds` (default 64) limits concurrent `BuildDerivation`
     streams.
   * `system` sends `x-nix-system` on every call, so a balancer also

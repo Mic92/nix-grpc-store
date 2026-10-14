@@ -9,6 +9,22 @@
 
 namespace nixgrpc {
 
+// The worker does not hold the build: it answered that it does not expect
+// the drv (also another worker, when the balancer routed past an unhealthy
+// one), or it never got the call: no handler answered, and no stream broke
+// under it (`answered` as buildGoesOn takes it).
+inline auto notTaken(const grpc::Status & status, bool answered) -> bool
+{
+    switch (status.error_code()) {
+    case grpc::StatusCode::FAILED_PRECONDITION:
+        return true;
+    case grpc::StatusCode::UNAVAILABLE:
+        return !answered && !streamBroken(status);
+    default:
+        return false;
+    }
+}
+
 // The stream to the worker broke under the call, whatever code gRPC gives
 // that (UNKNOWN, INTERNAL, or UNAVAILABLE "Stream removed", as when the
 // keepalive pings go unanswered), or the worker shut down under it
@@ -38,8 +54,8 @@ inline auto buildGoesOn(const grpc::Status & status, bool answered) -> bool
 // job; `answered` as buildGoesOn takes it.
 inline auto bounceOf(const grpc::Status & status, bool answered) -> exec::Bounce
 {
-    bool const held = buildGoesOn(status, answered);
-    return {.refused = !held && status.error_code() == grpc::StatusCode::UNAVAILABLE, .held = held};
+    bool const refused = notTaken(status, answered);
+    return {.refused = refused, .left = refused || goneAway(status), .held = buildGoesOn(status, answered)};
 }
 
 } // namespace nixgrpc
