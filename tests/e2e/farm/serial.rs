@@ -181,6 +181,36 @@ fn two_clients_wanting_the_same_drv_build_it_once() {
 }
 
 #[test]
+fn a_draining_builder_lets_a_client_attach_to_the_build_it_runs() {
+    farm_ready();
+    spawn_build("da1", "drain-attach");
+    wait_building();
+    let busy = building()[0];
+    let draining = "event=draining";
+    let before = journal_count(busy, UNIT, draining);
+    succeed(
+        busy,
+        &["systemctl", "stop", "--no-block", "nix-grpc-daemon.service"],
+    );
+    wait_journal_above(busy, UNIT, draining, before, 30);
+    // The scheduler sends whoever wants the drv to the worker that runs it,
+    // draining or not. Like a client whose stream to it broke.
+    let attached = events(busy, "attached");
+    spawn_build("da2", "drain-attach");
+    retry(60, "the second client attached", || {
+        events(busy, "attached") > attached
+    });
+    release_slow();
+    wait_unit_done("da1 da2", 90);
+    for unit in ["da1", "da2"] {
+        assert_unit_success(unit);
+    }
+    // Before, the worker answered "worker draining" until reschedule-retries ran out.
+    assert_no_journal(CLIENT, "da2", "asking the scheduler again");
+    restart_daemon(busy);
+}
+
+#[test]
 fn timeout_and_max_silent_time_reach_the_builder() {
     farm_ready();
     let before = failures("TimedOut");
