@@ -573,6 +573,7 @@ public:
         return guarded([&] -> grpc::Status {
             auto const rpc = begin(*context, "AddMultipleToStore", nixgrpc::Role::write);
             auto localStore = local.scoped();
+            nixgrpc::Metrics::Held const held(metrics, "AddMultipleToStore"); // drained() waits for it
 
             nix::remote::AddMultipleChunk first;
             if (!reader->Read(&first)) {
@@ -593,10 +594,9 @@ public:
             nixgrpc::ZstdReaderSource<nixgrpc::ClientStream<AddMultipleReader>, nix::remote::AddMultipleChunk> source(
                 upload, std::move(*first.mutable_data()));
 
-            nixgrpc::Metrics::Held const held(metrics, "AddMultipleToStore");
             nixgrpc::Metrics::Phase phase(metrics, "AddMultipleToStore", "recv");
             std::vector<std::string> imported;
-            auto const cancelled = [&] -> bool { return context->IsCancelled() || stopSignal != 0; };
+            auto const cancelled = [&] -> bool { return context->IsCancelled() || stopSignal >= nixgrpc::kCancelBuilds; };
             nixgrpc::ImportStats stats;
             try {
                 stats = importUploads(*localStore, source, repair, checkSigs, cancelled, imported);
@@ -1381,11 +1381,15 @@ public:
 } // namespace
 
 namespace {
-// Claimed leases count too: their clients may still be uploading.
+// Claimed leases count too: their clients may still be uploading. Uploads can
+// also run without a lease, and a client whose upload is cut off sends it all
+// again elsewhere.
 auto drained(nixgrpc::Coordinator & coord, nixgrpc::Metrics & metrics) -> bool
 {
     return (!coord.builder || coord.builder->holding() == 0)
-           && metrics.inflightNow("BuildDerivation") + metrics.inflightNow("FetchNars") == 0;
+           && metrics.inflightNow("BuildDerivation") + metrics.inflightNow("FetchNars")
+                      + metrics.inflightNow("AddMultipleToStore")
+                  == 0;
 }
 
 // Stops accepting, then looks again: a connection accepted meanwhile counts
