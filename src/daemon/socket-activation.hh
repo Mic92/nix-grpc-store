@@ -9,6 +9,7 @@
 #include <chrono>
 #include <optional>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -19,6 +20,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -59,12 +62,13 @@ inline auto systemdListenFds() -> std::vector<int>
     return fds;
 }
 
-// sd_notify(3) without libsystemd. Best effort, errors are ignored.
-inline void sdNotify(std::string_view state)
+// sd_notify(3) without libsystemd. Best effort: false if it was not sent.
+// `passFd`, if not -1, goes along as SCM_RIGHTS.
+inline auto sdNotify(std::string_view state, int passFd = -1) -> bool
 {
     auto path = nix::getEnv("NOTIFY_SOCKET");
     if (!path || path->size() < 2 || path->size() >= sizeof(sockaddr_un::sun_path)) {
-        return;
+        return false;
     }
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -75,10 +79,40 @@ inline void sdNotify(std::string_view state)
     auto const addrLen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path->size());
     nix::AutoCloseFD const sock(::socket(AF_UNIX, SOCK_DGRAM, 0));
     if (!sock) {
-        return;
+        return false;
     }
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr API.
-    ::sendto(sock.get(), state.data(), state.size(), 0, reinterpret_cast<const sockaddr *>(&addr), addrLen);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): sendmsg only reads it.
+    iovec iov{.iov_base = const_cast<char *>(state.data()), .iov_len = state.size()};
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
+    msghdr msg{};
+    msg.msg_name = &addr;
+    msg.msg_namelen = addrLen;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    if (passFd != -1) {
+        msg.msg_control = control.data();
+        msg.msg_controllen = control.size();
+        cmsghdr * cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+        std::memcpy(CMSG_DATA(cmsg), &passFd, sizeof(int));
+    }
+    return ::sendmsg(sock.get(), &msg, 0) == static_cast<ssize_t>(state.size());
+}
+
+// sd_notify_barrier(3) without a timeout: returns once systemd has read
+// everything this process sent it before, at once if it could not ask.
+inline void sdNotifyBarrier()
+{
+    nix::Pipe pipe;
+    pipe.create();
+    bool const asked = sdNotify("BARRIER=1", pipe.writeSide.get());
+    // systemd closes its copy of the write side, which hangs the read side up.
+    pipe.writeSide.close();
+    pollfd pfd{.fd = pipe.readSide.get(), .events = 0, .revents = 0};
+    while (asked && ::poll(&pfd, 1, -1) < 0 && errno == EINTR) {
+    }
 }
 
 // Half of WatchdogSec=, or zero if the watchdog is off.
@@ -90,8 +124,9 @@ inline auto sdWatchdogInterval() -> std::chrono::microseconds
 
 // Accepts on the listen fds and hands the connections to gRPC, one thread per
 // fd. After stop() a new connection waits in the listen queue for the next
-// activation instead of reaching a server that is shutting down. The fds stay
-// open: they belong to systemd.
+// activation, or for the successor a takeover hands the fds to (takeover.hh),
+// instead of reaching a server that is shutting down. The fds stay open: they
+// belong to systemd.
 class Acceptor
 {
 public:
