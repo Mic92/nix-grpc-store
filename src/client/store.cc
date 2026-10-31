@@ -265,6 +265,7 @@ namespace nixgrpc {
 namespace {
 
 constexpr auto lingerEnv = "NIX_GRPC_LINGER";
+constexpr auto leaseEnv = "NIX_GRPC_LEASE";
 
 // `grpc-linger`: seconds the scheduler is asked to keep a build of this
 // client's once the client leaves, because it will ask for it again
@@ -299,9 +300,34 @@ auto lingerSetting() -> LingerSetting & {
   return *setting;
 }
 
+// `grpc-lease`: the name of this client's chain, so that the scheduler keeps
+// a build while any chain's lease on it is live, and Release ends one chain's
+// alone (Want.lease_id). It travels as grpc-linger does.
+struct LeaseSetting : nix::Setting<std::string> {
+  using nix::Setting<std::string>::Setting;
+
+protected:
+  void appendOrSet(std::string value, bool append) override {
+    nix::Setting<std::string>::appendOrSet(std::move(value), append);
+    nix::setEnv(leaseEnv, get().c_str());
+  }
+};
+
+auto leaseSetting() -> LeaseSetting & {
+  // Never destroyed, as lingerSetting.
+  static auto * const setting = new LeaseSetting{ // NOLINT(cppcoreguidelines-owning-memory): never freed, see above
+      &nix::settings, nix::getEnv(leaseEnv).value_or(""), "grpc-lease",
+      "A name for this client's chain of time-bounded clients, the same for each of them: the "
+      "`grpc-linger` they declare is its lease, which keeps a build until it is over or ended "
+      "(the store's `release-lease`). Reaches the build hook only from a trusted user."};
+  return *setting;
+}
+
 } // namespace
 
 auto lingerSeconds() -> unsigned { return lingerSetting().get(); }
+
+auto leaseId() -> std::string { return leaseSetting().get(); }
 
 } // namespace nixgrpc
 
@@ -329,7 +355,8 @@ extern "C" void nix_plugin_entry() {
     return;
   }
   static const nix::RegisterStoreImplementation<nix::GrpcStoreConfig> regGrpcStore;
-  // Registers grpc-linger before Nix applies the nix.conf and --option
-  // values it did not know yet (initPlugins).
+  // Registers grpc-linger and grpc-lease before Nix applies the nix.conf and
+  // --option values it did not know yet (initPlugins).
   static_cast<void>(nixgrpc::lingerSeconds());
+  static_cast<void>(nixgrpc::leaseId());
 }
