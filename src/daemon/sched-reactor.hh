@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <absl/base/thread_annotations.h>
 #include <absl/synchronization/mutex.h>
@@ -103,6 +104,9 @@ public:
         }
         try {
             onMsgs(in);
+        } catch (Refused & err) {
+            finish(refusal(err.what()));
+            return;
         } catch (std::exception & err) {
             finish({grpc::StatusCode::INVALID_ARGUMENT, err.what()});
             return;
@@ -139,6 +143,11 @@ public:
 protected:
     virtual void onMsgs(const In & msgs) = 0;
     virtual void gone() = 0;
+    // How a Refused `method` ends the stream.
+    virtual auto refusal(std::string_view method) -> grpc::Status
+    {
+        return {grpc::StatusCode::PERMISSION_DENIED, "may not call " + std::string(method)};
+    }
 
     [[nodiscard]] auto context() const -> grpc::CallbackServerContext *
     {
@@ -166,14 +175,14 @@ private:
         }
     }
 
-    // Reads ended. Detach from the Dispatcher, Finish once no Write is in flight.
+    // Reads ended. Detach from the Dispatcher, Finish once what it sent is
+    // written: a client that half-closed still reads the answers.
     void finish(grpc::Status fin)
     {
         gone();
         status = std::move(fin);
         {
             const absl::MutexLock lock(sendq->mutex);
-            sendq->closed = true;
             readsDone = true;
         }
         maybeDone();
@@ -209,10 +218,12 @@ public:
         Dispatcher & disp,
         IdleTracker & idle,
         std::string_view owner = {},
-        bool trusted = false)
+        bool trusted = false,
+        std::function<grpc::Status(std::string_view method)> authorize = {})
         : SchedReactorBase(ctx)
         , active(idle)
         , disp(disp)
+        , authorize(std::move(authorize))
         , client(disp.connectClient(sender(disp), [ctx] -> void { ctx->TryCancel(); }, owner, trusted))
     {
         start();
@@ -229,9 +240,21 @@ protected:
         disp.clientGone(client);
     }
 
+    // The access check's own answer, log line and count for the method.
+    auto refusal(std::string_view method) -> grpc::Status override
+    {
+        if (authorize) {
+            if (auto status = authorize(method); !status.ok()) {
+                return status;
+            }
+        }
+        return SchedReactorBase::refusal(method);
+    }
+
 private:
     IdleTracker::Guard active;
     Dispatcher & disp;
+    std::function<grpc::Status(std::string_view method)> authorize;
     Dispatcher::ClientPtr client;
 };
 

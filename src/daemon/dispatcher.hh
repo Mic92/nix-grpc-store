@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -36,6 +37,14 @@
 #include "scheduler.hh"
 
 namespace nixgrpc {
+
+// A client message its caller's role may not send; what() names it as a
+// method. The transport answers, logs and counts it as an access denial
+// (Auth::authorize).
+struct Refused : std::runtime_error
+{
+    using std::runtime_error::runtime_error;
+};
 
 class Dispatcher
 {
@@ -75,6 +84,7 @@ public:
         bool gone = false;  // under Dispatcher::mutex
         bool trusted = false; // its Wants may have builds kept (Want.linger_s)
         double lingerMs = 0;  // under Dispatcher::mutex: what its latest Want asked
+        std::string chain;    // likewise (Want.lease_id)
     };
 
     using ClientPtr = std::shared_ptr<Client>;
@@ -84,6 +94,8 @@ public:
     auto connectClient(ClientSend send, std::function<void()> abort, std::string_view owner = {}, bool trusted = false)
         -> ClientPtr;
     // May hand the batch to the lookup pool; `client` is kept alive until applied.
+    // Throws Refused for a Release from a caller that may not keep builds,
+    // std::invalid_argument for a Release that is not alone in its batch.
     void clientMsgs(const ClientPtr & client, const nix::remote::ClientMsgs & msgs);
     void clientGone(const ClientPtr & client);
 
@@ -238,6 +250,8 @@ private:
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void workerMsgLocked(Worker & worker, const nix::remote::WorkerMsg & msg);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void onWant(Client & client, const nix::remote::Want & want, bool cached);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void onCancel(Client & client, const nix::remote::Cancel & cancel);
+    // Ends a lease and answers Released.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void onRelease(Client & client, const nix::remote::Release & release);
 };
 
 } // namespace nixgrpc

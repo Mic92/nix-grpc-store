@@ -793,7 +793,7 @@ void testLingerKeepsAQueuedPlace()
     shard.dispatch(out);
     shard.want(1, want("kept.drv"), 1000);
     shard.want(8, want("after.drv"), 2000);
-    shard.clientGone(1, 45e3, 600e3);
+    shard.clientGone(1, 45e3, {.ms = 600e3});
     auto const kept = shard.findDrv("kept.drv");
     assert(kept && statsOf(shard).lingering == 1 && statsOf(shard).queued == 1 && shard.queued() == 1);
     shard.done(lease(shard, w0, "busy.drv"), {});
@@ -807,9 +807,9 @@ void testLingerKeepsAQueuedPlace()
     for (ClientId client = 3; client <= 5; client++) {
         shard.want(client, want("gone.drv"), 70e3);
     }
-    shard.clientGone(3, 71e3, 10e3);
-    shard.clientGone(4, 71e3, 20e3);
-    shard.clientGone(5, 80e3, 5e3);
+    shard.clientGone(3, 71e3, {.ms = 10e3});
+    shard.clientGone(4, 71e3, {.ms = 20e3});
+    shard.clientGone(5, 80e3, {.ms = 5e3});
     assert(!shard.expireLingers(91e3 - 1, revokes, held) && shard.findDrv("gone.drv"));
     assert(shard.expireLingers(91e3, revokes, held) && !shard.findDrv("gone.drv") && revokes.empty() && held.empty());
 }
