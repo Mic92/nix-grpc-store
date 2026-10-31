@@ -73,12 +73,16 @@ public:
         ClientSend send;
         std::function<void()> abort; // ends the stream; for errors off its thread
         bool gone = false;  // under Dispatcher::mutex
+        bool trusted = false; // its Wants may have builds kept (Want.linger_s)
+        double lingerMs = 0;  // under Dispatcher::mutex: what its latest Want asked
     };
 
     using ClientPtr = std::shared_ptr<Client>;
 
-    // Clients of one `owner` share its place in the queue.
-    auto connectClient(ClientSend send, std::function<void()> abort, std::string_view owner = {}) -> ClientPtr;
+    // Clients of one `owner` share its place in the queue. Only a `trusted`
+    // caller's builds are kept once it leaves.
+    auto connectClient(ClientSend send, std::function<void()> abort, std::string_view owner = {}, bool trusted = false)
+        -> ClientPtr;
     // May hand the batch to the lookup pool; `client` is kept alive until applied.
     void clientMsgs(const ClientPtr & client, const nix::remote::ClientMsgs & msgs);
     void clientGone(const ClientPtr & client);
@@ -218,6 +222,10 @@ private:
     // Per-system gauges. O(entries), so at most once a second unless forced.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void exportStats(bool force);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void revokeOn(sched::WorkerId wid, const std::string & drvPath);
+    // Revokes a build no client follows any more and logs why: every such
+    // revoke goes through here.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void revokeUnfollowed(
+        sched::WorkerId wid, const std::string & drvPath, std::string_view why);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void tickLocked();
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void placeabilityChangedLocked();
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void sendToFollowers(sched::DrvId drv, const nix::remote::SchedMsg & msg);
