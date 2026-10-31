@@ -295,8 +295,8 @@ auto lingerSetting() -> LingerSetting & {
   static auto * const setting = new LingerSetting{ // NOLINT(cppcoreguidelines-owning-memory): never freed, see above
       &nix::settings, parseInt<unsigned>(nix::getEnv(lingerEnv).value_or("")).value_or(0), "grpc-linger",
       "Seconds a `grpc://` scheduler is asked to keep a queued build's place once this client leaves, "
-      "because it will ask for it again (a chain of time-bounded clients). The scheduler grants at "
-      "most 60. Reaches the build hook only from a trusted user."};
+      "because it will ask for it again (a chain of time-bounded clients). The scheduler caps it "
+      "(`--max-linger`). Reaches the build hook only from a trusted user."};
   return *setting;
 }
 

@@ -720,10 +720,9 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
          .system = system,
          .features = {want.required_features().begin(), want.required_features().end()},
          .cpHintMs = static_cast<double>(want.cp_hint_ms()),
-         // No longer than an assignment is held for a client anyway.
          .lingerMs = want.lease_id().size() > maxLeaseIdLen
                          ? 0
-                         : std::min(static_cast<double>(want.linger_s()) * msPerSecond, sched::Core::holdMs),
+                         : std::min(static_cast<double>(want.linger_s()) * msPerSecond, config.maxLingerMs),
          .leaseId = want.lease_id()},
         nowMs());
     if (res.idleMs) {
@@ -767,7 +766,7 @@ void Dispatcher::onRelease(Client & client, const nix::remote::Release & release
     if (!lease.empty() && lease.size() <= maxLeaseIdLen) {
         auto const now = nowMs();
         // As long as any Want could have asked to keep a build for it.
-        held = core.release(lease, now, now + sched::Core::holdMs, revokes);
+        held = core.release(lease, now, now + config.maxLingerMs, revokes);
     }
     for (auto [drv, wid] : revokes) {
         // A scheduler handing over lets its builds run on.

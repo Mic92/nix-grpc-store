@@ -414,7 +414,7 @@ access rules, set `trustClients` (see above).
 
 One Nix setting, not a URI parameter, asks the scheduler to keep this
 client's queued builds in their place once it leaves: `grpc-linger`
-(seconds; the scheduler grants at most 60). Set it per invocation
+(seconds; at most the scheduler's `--max-linger`). Set it per invocation
 (`--option grpc-linger 60`) or in `NIX_CONFIG`. A build that runs still
 ends with its last client. A build hook gets the setting only from a
 trusted user.
@@ -430,8 +430,8 @@ client's lease. When the chain is over, end its lease:
 This prints `released lease …: N builds`, N being the builds that
 carried the lease, and fails if `grpc-lease` is unset or the scheduler
 does not answer within `connect-timeout` plus 10 s (one that predates
-leases). Builds only that lease kept are let go, and for 60 s a Want
-with that lease keeps nothing. Whoever knows the id and may schedule can
+leases). Builds only that lease kept are let go, and for `--max-linger`
+a Want with that lease keeps nothing. Whoever knows the id and may schedule can
 end the lease, so set it in the environment, not on the command line;
 the report and the scheduler's log show only its first 8 characters.
 
@@ -465,6 +465,11 @@ the report and the scheduler's log show only its first 8 characters.
     publishes build outputs and uploads to a niks3 cache. The daemon
     authenticates with a bearer token, a client certificate (defaults to
     `--tls-cert/--tls-key`), or both.
+  * `--max-linger SECS` is the longest a scheduler keeps a build for a
+    client that left and asked for that with `grpc-linger`, 600 by
+    default; `0` turns this off. It is a setting because how long a
+    client's next invocation takes to come back depends on that client;
+    a farm whose slots should go to waiting builds sooner lowers it.
   * `--log-level info|debug` sets the access log verbosity, `info` by
     default.
 

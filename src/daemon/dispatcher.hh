@@ -57,6 +57,9 @@ public:
         // Unset: the steady clock, and the dispatcher calls tick() itself
         // every second. Set: the caller owns time and calls tick().
         std::function<double()> nowMs;
+        // The longest a client may have a build kept once it leaves
+        // (Want.linger_s): the daemon's --max-linger. 0 keeps nothing.
+        double maxLingerMs = 0;
     };
 
     Dispatcher(Config config, Metrics & metrics);

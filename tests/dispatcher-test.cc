@@ -18,13 +18,20 @@ namespace {
 
 using nixgrpc::Dispatcher;
 
+// The daemon's default --max-linger (Options::defaultMaxLinger).
+constexpr double defaultCapMs = 600e3;
+
 struct Farm
 {
     nixgrpc::Metrics metrics{""};
     double nowMs = 0;
     Dispatcher disp{
         Dispatcher::Config{
-            .defaultSystem = "x", .present = {}, .lookupThreads = 0, .nowMs = [this] -> double { return nowMs; }},
+            .defaultSystem = "x",
+            .present = {},
+            .lookupThreads = 0,
+            .nowMs = [this] -> double { return nowMs; },
+            .maxLingerMs = defaultCapMs},
         metrics};
     std::vector<std::string> sentTo;
     bool unplaceable = false;
@@ -315,8 +322,9 @@ void aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes()
     farm.disp.workerGone(tunnelled.conn);
 }
 
-constexpr uint32_t askedS = 600; // more than the scheduler grants
 constexpr double holdMs = nixgrpc::sched::Core::holdMs;
+// As long as an assignment is held for a client whose stream broke.
+constexpr auto askedS = static_cast<uint32_t>(holdMs / 1000);
 
 // A client asks to have its assigned build kept and leaves. The series say
 // so until a client is back for the build, and again once that one left.
@@ -445,12 +453,81 @@ void aReleaseEndsItsLeaseAndIsAnswered()
     assert(worker.revoked == std::vector<std::string>{"a.drv"});
     farm.disp.tick();
     assert(farm.series("lingering") == 0);
+    // Past the hold: a released id is remembered as long as any Want could
+    // have asked to keep a build for it (--max-linger).
+    farm.nowMs = 2 * holdMs;
+    farm.disp.tick();
     farm.wantKeptAndLeave("b.drv", askedS, "chain-1");
     assert((worker.revoked == std::vector<std::string>{"a.drv", "b.drv"}));
     farm.disp.tick();
     assert(farm.series("lingering") == 0);
     farm.disp.clientGone(releaser);
     farm.disp.workerGone(worker.conn);
+}
+
+// A client asks to have its assigned build kept 300 s and leaves. The
+// scheduler's default --max-linger (600 s) grants that: the build is still
+// kept, not revoked, once the 60 s hold for the client is over, and is
+// revoked when the 300 s are.
+void aLingerOutlivesTheHoldUpToMaxLinger()
+{
+    constexpr uint32_t lingerS = 300;
+    constexpr double lingerMs = lingerS * 1000.0;
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1");
+    farm.wantKeptAndLeave("a.drv", lingerS);
+    farm.nowMs = 2 * holdMs;
+    farm.disp.tick();
+    assert(worker.revoked.empty() && farm.series("lingering") == 1);
+    farm.nowMs = lingerMs - 1;
+    farm.disp.tick();
+    assert(worker.revoked.empty());
+    farm.nowMs = lingerMs;
+    farm.disp.tick();
+    assert(worker.revoked == std::vector<std::string>{"a.drv"});
+    assert(farm.series("lingering") == 0);
+    farm.disp.workerGone(worker.conn);
+}
+
+// A scheduler started with a lower --max-linger grants no more than that:
+// a 600 s ask is kept 120 s.
+void aLingerIsCappedByMaxLinger()
+{
+    constexpr double capMs = 2 * holdMs;
+    constexpr uint32_t asked = 600;
+    nixgrpc::Metrics metrics{""};
+    double now = 0;
+    Dispatcher disp{
+        Dispatcher::Config{
+            .defaultSystem = "x",
+            .present = {},
+            .lookupThreads = 0,
+            .nowMs = [&now] -> double { return now; },
+            .maxLingerMs = capMs},
+        metrics};
+    Session worker;
+    nix::remote::WorkerMsgs hello;
+    auto * hel = hello.add_msgs()->mutable_hello();
+    hel->set_addr("w:1");
+    hel->add_systems("x");
+    hel->set_max_jobs(1);
+    disp.workerMsgs(worker.conn, hello);
+    auto const client = disp.connectClient([](const nix::remote::SchedMsg &) -> bool { return true; }, {});
+    nix::remote::ClientMsgs msgs;
+    auto * wnt = msgs.add_msgs()->mutable_want();
+    wnt->set_drv_path("a.drv");
+    wnt->set_system("x");
+    wnt->set_linger_s(asked);
+    disp.clientMsgs(client, msgs);
+    disp.clientGone(client);
+    now = capMs - 1;
+    disp.tick();
+    assert(worker.revoked.empty());
+    now = capMs;
+    disp.tick();
+    assert(worker.revoked == std::vector<std::string>{"a.drv"});
+    disp.workerGone(worker.conn);
 }
 
 } // namespace
@@ -462,6 +539,8 @@ try {
     aClientBackForAKeptBuildIsToldUnplaceable();
     aClientAfterTheKeptTimeIsToldUnplaceable();
     aReleaseEndsItsLeaseAndIsAnswered();
+    aLingerOutlivesTheHoldUpToMaxLinger();
+    aLingerIsCappedByMaxLinger();
     aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes();
     aSystemWithoutBuildersGetsEveryBuilder();
     aClientThatCannotReachItsWorkerIsSentElsewhere();

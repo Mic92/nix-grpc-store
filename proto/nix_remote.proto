@@ -176,7 +176,7 @@ message Want {
   // Seconds the scheduler does not forget this drv's build once no client
   // follows it any more, because a client of this lease (lease_id) will ask
   // for it again, counted from when the lease's last client left, at most
-  // the 60 s an assignment is held for a client whose stream broke. A build
+  // the scheduler's --max-linger. A build
   // that waits for a worker keeps its place but is not placed, and the next
   // Want for it has it back. An assigned build is revoked once neither a
   // lease nor its hold keeps it; if its worker gives it back before, it
