@@ -99,13 +99,20 @@ auto said(int desc) -> std::string
     return {buf.data(), static_cast<size_t>(len > 0 ? len : 0)};
 }
 
-auto exitStatus(pid_t pid) -> int
+// How `pid` ended, as waitpid(2) says it.
+auto endOf(pid_t pid) -> int
 {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall(2) is variadic.
     nix::AutoCloseFD const handle(static_cast<int>(::syscall(SYS_pidfd_open, pid, 0)));
     assert(comes(handle.get()));
     int status = 0;
     assert(::waitpid(pid, &status, 0) == pid);
+    return status;
+}
+
+auto exitStatus(pid_t pid) -> int
+{
+    auto const status = endOf(pid);
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
@@ -246,19 +253,37 @@ void noTakeoverFromAProcessThatOffersNone()
     assert(refused);
 }
 
-// The name of an offer is no proof of who listens on it.
-void noTakeoverFromAnImpostor()
+// A main process that makes no offer, as one started before takeovers
+// existed, gets what a reload gave it then: SIGTERM, and the reload succeeds.
+void aMainProcessWithoutAnOfferIsToldToDrain()
 {
-    auto const self = ::getpid();
+    nix::Pipe hold; // never written: the old process waits for its signal
+    hold.create();
+    auto const old = spawn([&] -> bool {
+        char byte = 0;
+        (void) ::read(hold.readSide.get(), &byte, 1);
+        return false;
+    });
+    auto const reload = spawn([&] -> bool {
+        Detached detached;
+        ::_exit(nixgrpc::takeover::takeOverOrDrain(old, detached) ? 1 : 0);
+    });
+    assert(exitStatus(reload) == 0);
+    auto const status = endOf(old);
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+}
+
+// A process that takes takeover.cc's name for the offer of process `pid`,
+// and hangs up on whoever connects. Returns once it listens.
+auto impostorOf(pid_t pid) -> pid_t
+{
     nix::Pipe listens;
     listens.create();
-    // Takes takeover.cc's name for this process's offer, and hangs up on
-    // whoever connects.
     auto const impostor = spawn([&] -> bool {
         nix::AutoCloseFD const sock(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
-        auto const name = "nix-grpc-daemon/takeover/" + std::to_string(self);
+        auto const name = "nix-grpc-daemon/takeover/" + std::to_string(pid);
         name.copy(&addr.sun_path[1], name.size());
         auto const len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr API.
@@ -270,6 +295,14 @@ void noTakeoverFromAnImpostor()
         return static_cast<bool>(conn);
     });
     assert(said(listens.readSide.get()) == "l");
+    return impostor;
+}
+
+// The name of an offer is no proof of who listens on it.
+void noTakeoverFromAnImpostor()
+{
+    auto const self = ::getpid();
+    auto const impostor = impostorOf(self);
     bool refused = false;
     try {
         Predecessor const pred(self);
@@ -278,6 +311,30 @@ void noTakeoverFromAnImpostor()
     }
     assert(refused);
     assert(exitStatus(impostor) == 0);
+}
+
+// Only a main process without an offer is told to drain. A takeover that
+// fails otherwise, as one an impostor answers, fails the reload, and the
+// process named gets no signal: it ends by ours.
+void aTakeoverThatFailsOtherwiseSignalsNobody()
+{
+    nix::Pipe hold; // never written: the old process waits for a signal
+    hold.create();
+    auto const old = spawn([&] -> bool {
+        char byte = 0;
+        (void) ::read(hold.readSide.get(), &byte, 1);
+        return false;
+    });
+    auto const impostor = impostorOf(old);
+    auto const reload = spawn([&] -> bool {
+        Detached detached;
+        ::_exit(nixgrpc::takeover::takeOverOrDrain(old, detached) ? 1 : 0);
+    });
+    assert(exitStatus(reload) == 1);
+    assert(exitStatus(impostor) == 0);
+    ::kill(old, SIGKILL);
+    auto const status = endOf(old);
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
 }
 
 // What a unit's ExecReload sees of a daemon that ends without a report.
@@ -523,7 +580,9 @@ auto main() -> int
     aSuccessorThatDoesNotServeGivesTheNodeBack();
     aRejectedSuccessorDoesNotTakeOver();
     noTakeoverFromAProcessThatOffersNone();
+    aMainProcessWithoutAnOfferIsToldToDrain();
     noTakeoverFromAnImpostor();
+    aTakeoverThatFailsOtherwiseSignalsNobody();
     theReloadFailsIfTheDaemonReportsNothing();
     aDaemonWhoseReloadWasKilledGivesUp();
     theWaitForTheSocketsEndsWithTheReload();

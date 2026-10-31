@@ -16,17 +16,27 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <sys/types.h>
 
+#include <nix/util/error.hh>
 #include <nix/util/file-descriptor.hh>
 
 namespace nixgrpc::takeover {
 
 class Detached;
+
+// The main process makes no offer at all, as one started before takeovers
+// existed. Every other failure of a takeover is a plain error.
+class NoOffer : public nix::Error
+{
+public:
+    using nix::Error::Error;
+};
 
 // How long a successor may take to serve. systemd's timeout for the reload
 // ends only the control process, not a daemon that hangs.
@@ -79,7 +89,8 @@ class Predecessor
 {
 public:
     // Connects to main process `pid` and receives what Offer::send() sent.
-    // Throws if systemd gives up on `reload`, if any, meanwhile.
+    // Throws NoOffer if nothing listens there, and an error if systemd gives
+    // up on `reload`, if any, meanwhile.
     explicit Predecessor(pid_t pid, const Detached * reload = nullptr);
 
     [[nodiscard]] auto fds() const -> const std::vector<int> &
@@ -134,6 +145,12 @@ private:
     nix::AutoCloseFD verdict;
     nix::AutoCloseFD reload;
 };
+
+// The start of a successor under `reload`. If main process `pid` makes no
+// offer, the reload does what it did before takeovers: the process gets
+// SIGTERM, on which it drains, the reload is reported done, and this returns
+// nothing: the caller leaves, and systemd starts the next generation.
+auto takeOverOrDrain(pid_t pid, Detached & reload) -> std::optional<Predecessor>;
 
 // What systemd told this process about sd_notify, as Offer::send() passes it.
 auto notifyEnv() -> std::string;
