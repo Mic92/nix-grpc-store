@@ -96,6 +96,8 @@ namespace nixgrpc {
 // The `grpc-linger` setting (store.cc): seconds every Want asks the scheduler
 // to keep its build once this client leaves (Want.linger_s).
 auto lingerSeconds() -> unsigned;
+// The `grpc-lease` setting (store.cc): the lease that linger is for (Want.lease_id).
+auto leaseId() -> std::string;
 } // namespace nixgrpc
 
 namespace nix {
@@ -174,6 +176,12 @@ private:
         4,
         "nar-connections",
         "Number of parallel TCP connections used for NAR downloads."};
+
+    Setting<bool> releaseLease{this, false, "release-lease",
+        "Asking the store's version (`nix store info`) ends the lease the `grpc-lease` setting names on "
+        "the scheduler: builds kept only for it are let go. Fails unless `grpc-lease` is set and a "
+        "scheduler that trusts the caller answers. A build never ends a lease, whatever its `builders` "
+        "URL says."};
 
 public:
     explicit GrpcStoreConfig(const Params & params)
@@ -318,8 +326,24 @@ public:
     // restart does not fail the build; TLS rejections fail at once.
     void connect() override { isTrustedClient(); }
 
+    // Release (proto/nix_remote.proto) on a Schedule stream of its own: the
+    // number of builds the lease kept.
+    auto releaseLease(const std::string & lease) -> uint32_t;
+
     // The tunnel is for trusted callers only, `nix store info` is for all.
+    // `nix store info` asks for it and the build hook never does, so with
+    // release-lease this first ends the grpc-lease setting's lease: the id
+    // comes from the settings (NIX_CONFIG, say), not from the store URL on
+    // the command line, where any user can read it.
     auto getVersion() -> std::optional<std::string> override {
+      if (config->releaseLease.get()) {
+        auto const lease = nixgrpc::leaseId();
+        if (lease.empty()) {
+          throw Error("release-lease: no lease to end, the grpc-lease setting is empty");
+        }
+        auto const builds = releaseLease(lease);
+        notice("released lease on %s: %d builds", config->authority.to_string(), builds);
+      }
       if (isTrustedClient() != Trusted) {
         return std::nullopt;
       }
