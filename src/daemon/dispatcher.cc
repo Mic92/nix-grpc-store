@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -38,6 +39,8 @@ using nix::remote::SchedMsg;
 
 namespace {
 constexpr size_t maxSystemLen = 64;
+// A lease id is a client's own name for its chain (a UUID, say).
+constexpr size_t maxLeaseIdLen = 128;
 constexpr double statsEveryMs = 1000;
 constexpr double msPerSecond = 1000;
 // A client whose stream broke reconnects within its backoff and Wants its
@@ -628,6 +631,16 @@ void Dispatcher::restarting()
 
 void Dispatcher::clientMsgs(const ClientPtr & client, const nix::remote::ClientMsgs & msgs)
 {
+    if (std::ranges::any_of(msgs.msgs(), [](const nix::remote::ClientMsg & msg) -> bool { return msg.has_release(); })) {
+        // Alone, it never waits for the lookup pool behind a Want, where a
+        // half-close would drop it with the batch.
+        if (msgs.msgs_size() != 1) {
+            throw std::invalid_argument("a Release is sent alone");
+        }
+        if (!client->trusted) {
+            throw Refused("Release");
+        }
+    }
     const bool needs =
         config.present && std::ranges::any_of(msgs.msgs(), [](const nix::remote::ClientMsg & msg) -> bool {
             return msg.has_want() && wantsLookup(msg.want());
@@ -656,6 +669,8 @@ void Dispatcher::applyClientMsgs(
                 onWant(client, msg.want(), cached.at(static_cast<size_t>(i)));
             } else if (msg.has_cancel()) {
                 onCancel(client, msg.cancel());
+            } else if (msg.has_release()) {
+                onRelease(client, msg.release());
             }
         }
     }
@@ -703,7 +718,10 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
         metrics.event("refused");
     }
     if (client.trusted) {
-        client.lingerMs = static_cast<double>(want.linger_s()) * msPerSecond;
+        // Without a linger the client holds no lease.
+        bool const holds = want.linger_s() > 0 && want.lease_id().size() <= maxLeaseIdLen;
+        client.lingerMs = holds ? static_cast<double>(want.linger_s()) * msPerSecond : 0;
+        client.chain = holds ? want.lease_id() : std::string();
     }
     auto res = core.want(
         client.id,
@@ -734,9 +752,27 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
 void Dispatcher::onCancel(Client & client, const nix::remote::Cancel & cancel)
 {
     // A caller that may not keep builds ends only its own following.
-    if (auto wid = core.cancel(client.id, cancel.drv_path(), client.trusted)) {
+    auto const chain = client.trusted ? std::optional<std::string_view>(client.chain) : std::nullopt;
+    if (auto wid = core.cancel(client.id, cancel.drv_path(), chain)) {
         revokeUnfollowed(*wid, cancel.drv_path(), "cancelled");
     }
+}
+
+// Under the lock.
+void Dispatcher::onRelease(Client & client, const nix::remote::Release & release)
+{
+    // clientMsgs() refused it from a caller that may not keep builds.
+    auto const & lease = release.lease_id();
+    std::vector<std::pair<sched::WorkerId, std::string>> revokes;
+    size_t const ended = lease.size() <= maxLeaseIdLen ? core.endChain(lease, revokes) : 0;
+    for (const auto & [wid, drvPath] : revokes) {
+        revokeUnfollowed(wid, drvPath, "released");
+    }
+    SchedMsg reply;
+    reply.mutable_released()->set_lease_id(lease);
+    reply.mutable_released()->set_builds(static_cast<uint32_t>(ended));
+    client.send(reply);
+    exportStats(false);
 }
 
 void Dispatcher::clientGone(const ClientPtr & clientPtr)
@@ -745,7 +781,7 @@ void Dispatcher::clientGone(const ClientPtr & clientPtr)
     const Lock lock(*this);
     client.gone = true;
     clients.erase(client.id);
-    core.clientGone(client.id, nowMs(), client.lingerMs);
+    core.clientGone(client.id, nowMs(), {.chain = client.chain, .ms = client.lingerMs});
     metrics.schedClients(-1);
     exportStats(false);
 }
