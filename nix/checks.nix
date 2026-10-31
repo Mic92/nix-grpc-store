@@ -26,6 +26,26 @@ in
 # Every per-version plugin package doubles as a compile check.
 lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
 // {
+  # contrib/build-client.sh against a fake nix and clock.
+  build-client =
+    pkgs.runCommand "build-client-self-test"
+      {
+        nativeBuildInputs = with pkgs; [
+          bash
+          coreutils
+          gnused
+          gnugrep
+          python3
+          zstd
+        ];
+      }
+      ''
+        bash ${../contrib/build-client.sh} --self-test > self-test.txt || {
+          cat self-test.txt
+          exit 1
+        }
+        cp self-test.txt $out
+      '';
   # A grpc:// URL is only understood when the plugin registered the scheme.
   nix-with-plugin = pkgs.runCommand "nix-with-plugin-check" { } ''
     HOME=$TMPDIR ${packages.nix-with-plugin}/bin/nix --extra-experimental-features nix-command \
