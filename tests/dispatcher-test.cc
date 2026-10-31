@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -57,9 +58,9 @@ struct Farm
         disp.clientMsgs(client, msgs);
     }
 
-    // Another client asks to have its build kept (Want.linger_s) and its
-    // stream ends.
-    void wantKeptAndLeave(const std::string & drv, uint32_t lingerS)
+    // Another client asks to have its build kept (Want.linger_s), for
+    // `lease` (Want.lease_id), and its stream ends.
+    void wantKeptAndLeave(const std::string & drv, uint32_t lingerS, const std::string & lease = "")
     {
         auto const other = disp.connectClient([](const nix::remote::SchedMsg &) -> bool { return true; }, {});
         nix::remote::ClientMsgs msgs;
@@ -67,6 +68,7 @@ struct Farm
         wnt->set_drv_path(drv);
         wnt->set_system("x");
         wnt->set_linger_s(lingerS);
+        wnt->set_lease_id(lease);
         disp.clientMsgs(other, msgs);
         disp.clientGone(other);
     }
@@ -410,6 +412,47 @@ void aClientAfterTheKeptTimeIsToldUnplaceable()
     assert(farm.unplaceable);
 }
 
+// A Release from another stream ends a lease that keeps an assigned build:
+// it is answered with Released and the number of builds the lease held, and
+// the build is revoked on its worker and no longer counts as lingering. A
+// lease it never saw is answered with 0. A later Want with the released
+// lease keeps nothing: that client's build is revoked as it leaves.
+void aReleaseEndsItsLeaseAndIsAnswered()
+{
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1");
+    farm.wantKeptAndLeave("a.drv", askedS, "chain-1");
+    farm.disp.tick();
+    assert(farm.series("lingering") == 1 && worker.revoked.empty());
+    std::vector<nix::remote::Released> answers;
+    auto const releaser = farm.disp.connectClient(
+        [&answers](const nix::remote::SchedMsg & msg) -> bool {
+            if (msg.has_released()) {
+                answers.push_back(msg.released());
+            }
+            return true;
+        },
+        {});
+    for (const auto * lease : {"unknown", "chain-1"}) {
+        nix::remote::ClientMsgs msgs;
+        msgs.add_msgs()->mutable_release()->set_lease_id(lease);
+        farm.disp.clientMsgs(releaser, msgs);
+    }
+    assert(answers.size() == 2);
+    assert(answers.at(0).lease_id() == "unknown" && answers.at(0).builds() == 0);
+    assert(answers.at(1).lease_id() == "chain-1" && answers.at(1).builds() == 1);
+    assert(worker.revoked == std::vector<std::string>{"a.drv"});
+    farm.disp.tick();
+    assert(farm.series("lingering") == 0);
+    farm.wantKeptAndLeave("b.drv", askedS, "chain-1");
+    assert((worker.revoked == std::vector<std::string>{"a.drv", "b.drv"}));
+    farm.disp.tick();
+    assert(farm.series("lingering") == 0);
+    farm.disp.clientGone(releaser);
+    farm.disp.workerGone(worker.conn);
+}
+
 } // namespace
 
 auto main() -> int
@@ -418,6 +461,7 @@ try {
     aKeptWaitingBuildsEndIsExported();
     aClientBackForAKeptBuildIsToldUnplaceable();
     aClientAfterTheKeptTimeIsToldUnplaceable();
+    aReleaseEndsItsLeaseAndIsAnswered();
     aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes();
     aSystemWithoutBuildersGetsEveryBuilder();
     aClientThatCannotReachItsWorkerIsSentElsewhere();
