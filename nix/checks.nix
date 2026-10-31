@@ -42,6 +42,21 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     conf=$(HOME=$TMPDIR NIX_CONFIG='grpc-linger = 5' $nix config show grpc-linger)
     echo "grpc-linger: sent $sent, taken $taken, conf $conf"
     test "$sent $taken $conf" = "7 9 5"
+
+    # grpc-lease travels the same way. release-lease needs it, and a
+    # scheduler that does not answer fails the release within connect-timeout
+    # plus 10 s, naming only the id's first 8 characters.
+    sent=$(HOME=$TMPDIR $nix --option grpc-lease chain-7 eval --impure --raw --store dummy:// \
+      --expr 'builtins.getEnv "NIX_GRPC_LEASE"')
+    taken=$(HOME=$TMPDIR NIX_GRPC_LEASE=chain-9 $nix config show grpc-lease)
+    echo "grpc-lease: sent $sent, taken $taken"
+    test "$sent $taken" = "chain-7 chain-9"
+    HOME=$TMPDIR $nix store info --store 'grpc://127.0.0.1:1?insecure=1&release-lease=true' 2>none.log && exit 1
+    grep -q "no lease to end" none.log
+    HOME=$TMPDIR NIX_CONFIG='grpc-lease = abcdefgh-secret' $nix store info \
+      --store 'grpc://127.0.0.1:1?insecure=1&release-lease=true&connect-timeout=1' 2>silent.log && exit 1
+    grep -q "did not answer the release of lease 'abcdefgh'" silent.log
+    if grep -q secret silent.log; then exit 1; fi
     touch $out
   '';
   nix-tools-with-plugin = pkgs.runCommand "nix-tools-with-plugin-check" { } ''

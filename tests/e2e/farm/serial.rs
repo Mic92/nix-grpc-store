@@ -1002,3 +1002,76 @@ fn a_queued_build_is_kept_for_the_linger_its_client_asked() {
         series("lingering") == 0
     });
 }
+
+/// A client that names its lease (`grpc-lease`) is killed while its build
+/// waits in the queue: the build is kept for the lease. A Release of that
+/// lease (`release-lease=true`) reports the one build it held and ends the
+/// keeping at once.
+#[test]
+fn a_release_ends_the_lease_that_keeps_a_queued_build() {
+    farm_ready();
+    let lease = "e2e-chain-lease";
+    let series = |kind: &str| {
+        gauge(
+            leader(),
+            &format!(
+                r#"nix_grpc_sched_system{{features="lease",kind="{kind}",system="{}"}}"#,
+                system()
+            ),
+        )
+    };
+    succeed(
+        CLIENT,
+        &[
+            "systemd-run",
+            "--unit",
+            "lease",
+            "nix",
+            "build",
+            "--store",
+            &envoy(),
+            "--eval-store",
+            "auto",
+            "--option",
+            "grpc-linger",
+            "60",
+            "--option",
+            "grpc-lease",
+            lease,
+            "-f",
+            &expr("JOB"),
+            "--argstr",
+            "tag",
+            "lease",
+            "--arg",
+            "features",
+            r#"["lease"]"#,
+        ],
+    );
+    retry(60, "the build waits in the queue", || series("queued") > 0);
+    succeed(CLIENT, &["systemctl", "kill", "-s", "KILL", "lease"]);
+    retry(10, "the queued build is kept", || series("lingering") > 0);
+    let release = format!("{}&release-lease=true", envoy());
+    let o = run_t(
+        CLIENT,
+        &[
+            "nix",
+            "store",
+            "info",
+            "--store",
+            &release,
+            "--option",
+            "grpc-lease",
+            lease,
+        ],
+        60,
+    );
+    let out = o.combined();
+    assert!(
+        o.code == 0 && out.contains("released lease e2e-chai on ") && out.contains(": 1 builds"),
+        "{out}"
+    );
+    retry(10, "the released build is forgotten", || {
+        series("lingering") == 0
+    });
+}
