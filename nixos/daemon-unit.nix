@@ -12,6 +12,12 @@ let
   # A socket unit is not restarted when its listen address changes, and an
   # idle node would never register with the scheduler.
   socketActivated = cfg.idleTimeout != null;
+  # Its own scheduler's only builder: while it drains nobody takes new builds,
+  # and systemd starts no new process from the socket until the old one has
+  # exited. So a reload hands the socket to a new process instead, see
+  # src/daemon/takeover.hh.
+  handOver = socketActivated && builder && lib.elem "scheduler" cfg.roles && cfg.scheduler == null;
+  daemonArgs = import ./daemon-args.nix { inherit cfg lib pkgs; };
 in
 {
   inherit socketActivated;
@@ -52,7 +58,7 @@ in
       # not wait. A unit that shares the socket must set the same
       # (systemd.service(5), NonBlocking=).
       NonBlocking = true;
-      ExecStart = lib.escapeShellArgs (import ./daemon-args.nix { inherit cfg lib pkgs; });
+      ExecStart = lib.escapeShellArgs daemonArgs;
     }
     // lib.optionalAttrs (!socketActivated) {
       # Binds listen itself, which may be a port below 1024.
@@ -60,7 +66,12 @@ in
       CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
     }
     // lib.optionalAttrs builder {
-      ExecReload = "${pkgs.coreutils}/bin/kill -TERM $MAINPID";
+      # The new generation forks: this exits once it is the main process.
+      ExecReload =
+        if handOver then
+          "${lib.escapeShellArgs daemonArgs} --take-over $MAINPID"
+        else
+          "${pkgs.coreutils}/bin/kill -TERM $MAINPID";
       # stop drains too, and niks3 push must live on to publish.
       KillMode = "mixed";
       NoNewPrivileges = true;
@@ -72,6 +83,13 @@ in
         "AF_INET"
         "AF_INET6"
       ];
+    }
+    // lib.optionalAttrs handOver {
+      # Where the main process offers a reload to take it over. Only the
+      # unit's user may enter it. Its own: a listen address may be under
+      # /run/${name}, which this would make 0700 and remove at stop.
+      RuntimeDirectory = "${name}-takeover";
+      RuntimeDirectoryMode = "0700";
     };
   };
 

@@ -126,6 +126,14 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     module = nixosModule;
   };
 
+  # A reload hands a node that is its own only builder over to its successor.
+  handover = import ../tests/handover.nix {
+    e2eTests = pkgs.callPackage ../tests/e2e { };
+    inherit pkgs;
+    nixPkgs = nixPackages;
+    module = nixosModule;
+  };
+
   vm-upload = import ../tests/nixos-test.nix {
     e2eTests = pkgs.callPackage ../tests/e2e { };
     mockOidc = niks3.packages.${pkgs.stdenv.hostPlatform.system}.mock-oidc-server;

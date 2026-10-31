@@ -108,6 +108,7 @@
 #include "upload-claims.hh"
 #include "parse-int.hh"
 #include "sandbox.hh"
+#include "generation.hh"
 #include "upload-spool.hh"
 
 using GrpcStream = grpc::ServerReaderWriter<nix::remote::Chunk, nix::remote::Chunk>;
@@ -121,6 +122,15 @@ volatile std::sig_atomic_t nixgrpc::stopSignal = 0;
 
 namespace {
 using nixgrpc::stopSignal;
+// A successor took the node over (generation.hh): the handlers answer as
+// after a SIGTERM.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): read by the RPC handlers.
+std::atomic<bool> nodeHandedOver{false};
+
+auto stopping() -> bool
+{
+    return stopSignal != 0 || nodeHandedOver;
+}
 
 static_assert(static_cast<int>(nixgrpc::SpillKind::line) == static_cast<int>(nixgrpc::BuildEvent::Kind::line));
 static_assert(static_cast<int>(nixgrpc::SpillKind::phase) == static_cast<int>(nixgrpc::BuildEvent::Kind::phase));
@@ -244,7 +254,7 @@ private:
         } catch (Unavailable & err) {
             return {grpc::StatusCode::UNAVAILABLE, err.what()};
         } catch (std::exception & err) {
-            if (stopSignal != 0) {
+            if (stopping()) {
                 return {grpc::StatusCode::UNAVAILABLE, std::string("worker shutting down: ") + err.what()};
             }
             if (dynamic_cast<const nixgrpc::ClientGone *>(&err) != nullptr
@@ -986,7 +996,17 @@ public:
         }
         std::array<uint64_t, 3> const settings{static_cast<uint64_t>(mode), limits.buildTimeout, limits.maxSilentTime};
         if (adm->attach) {
-            return attached(caller, *adm->shared, settings, done);
+            // A build in an older generation outlives its first caller for
+            // this one too.
+            builder.waiting(drvName, adm->shared, true);
+            try {
+                auto status = attached(caller, *adm->shared, settings, done);
+                builder.waiting(drvName, adm->shared, false);
+                return status;
+            } catch (...) {
+                builder.waiting(drvName, adm->shared, false);
+                throw;
+            }
         }
 
         // From here on we own the Expect and must report Done exactly once.
@@ -1271,9 +1291,29 @@ auto idledOut(const nixgrpc::Options & options, nixgrpc::IdleTracker const & idl
     return false;
 }
 
-// Returns on idle timeout or SIGTERM. A builder's first SIGTERM only stops
-// taking builds and this returns once those in flight have reported. The
-// supervisor's stop timeout or a second signal bounds that.
+// A generation that handed over is not the unit's main process.
+void pingWatchdog(const nixgrpc::Generation & gen, std::chrono::microseconds watchdog)
+{
+    if (watchdog.count() != 0 && !gen.handedOver()) {
+        nixgrpc::sdNotify("WATCHDOG=1");
+    }
+}
+
+void announceExit(const nixgrpc::Generation & gen)
+{
+    if (gen.handedOver()) {
+        nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "handed_over_exit"}});
+        return;
+    }
+    nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", stopSignal != 0 ? "signal_exit" : "idle_exit"}});
+    nixgrpc::sdNotify("STOPPING=1");
+}
+
+// Returns on idle timeout or SIGTERM, or after a takeover. A builder's first
+// SIGTERM, or a successor taking over, only stops it taking builds, and this
+// returns once those in flight have reported. The supervisor's stop timeout
+// or a second signal bounds that. The main process returns only once no
+// older generation lives.
 void serve(
     grpc::Server const & server,
     NixRemoteService & service,
@@ -1281,20 +1321,26 @@ void serve(
     nixgrpc::IdleTracker const & idle,
     nixgrpc::Coordinator & coord,
     nixgrpc::Metrics & metrics,
-    nixgrpc::Acceptor * accepting)
+    nixgrpc::Acceptor * accepting,
+    nixgrpc::Generation & gen)
 {
     auto const watchdog = nixgrpc::sdWatchdogInterval();
-    std::chrono::nanoseconds const tick =
+    auto const tick = std::chrono::duration_cast<std::chrono::milliseconds>(
         watchdog.count() != 0 ? std::min<std::chrono::nanoseconds>(watchdog, std::chrono::seconds(1))
-                              : std::chrono::seconds(1);
+                              : std::chrono::seconds(1));
     bool draining = false;
     for (;;) {
+        bool const mayEnd = gen.mayEnd();
         // Every pass, serving or draining: gives back unclaimed leases and
         // expires sessions, whose temp roots a drain would otherwise keep.
-        coord.tick();
+        // Not while a successor starts: the builder is unavailable then, and
+        // would give back what it serves on if the takeover fails.
+        if (!gen.paused()) {
+            coord.tick();
+        }
         service.tick();
-        if (stopSignal == 0) {
-            if (idledOut(options, idle, accepting)) {
+        if (!stopping()) {
+            if (mayEnd && idledOut(options, idle, accepting)) {
                 return;
             }
         } else {
@@ -1306,14 +1352,12 @@ void serve(
                 }
                 server.GetHealthCheckService()->SetServingStatus("", false);
             }
-            if (stopSignal >= nixgrpc::kCancelBuilds || drained(coord, metrics)) {
+            if (stopSignal >= nixgrpc::kCancelBuilds || (drained(coord, metrics) && mayEnd)) {
                 return;
             }
         }
-        if (watchdog.count() != 0) {
-            nixgrpc::sdNotify("WATCHDOG=1");
-        }
-        std::this_thread::sleep_for(tick);
+        pingWatchdog(gen, watchdog);
+        gen.wait(metrics, tick);
     }
 }
 } // namespace
@@ -1343,8 +1387,9 @@ auto lookupCache() -> std::unique_ptr<nix::AutoDelete>
 }
 
 // What the daemon may write, execute, connect to and listen on after startup.
-auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty) -> nixgrpc::sandbox::Policy
+auto sandboxPolicy(const nixgrpc::Options & options, const nixgrpc::Generation & gen) -> nixgrpc::sandbox::Policy
 {
+    bool const listenFdsEmpty = gen.listenFds().empty();
     using nixgrpc::sandbox::CanonicalPath;
     namespace fs = std::filesystem;
     nixgrpc::sandbox::Policy policy;
@@ -1357,6 +1402,10 @@ auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty) -> nix
         policy.writePaths.push_back(CanonicalPath::from(path));
     }
     policy.connectSockets.push_back(CanonicalPath::from(options.socketPath));
+    // Removed at the takeover.
+    if (auto const offer = gen.offerPath()) {
+        policy.listenSockets.push_back(CanonicalPath::from(*offer));
+    }
 
     // Only what the daemon binds itself: systemd hands over the main listener.
     // An address we cannot read a TCP port from leaves binding unrestricted.
@@ -1433,16 +1482,19 @@ try {
 
     const std::span args(argv, static_cast<size_t>(argc));
     auto options = nixgrpc::parseOptions({args.begin(), args.end()});
-    auto const listenFds = nixgrpc::systemdListenFds();
+    // Before the sandbox, and before any thread: the forks of a takeover.
+    nixgrpc::Generation gen(options, nodeHandedOver);
+    auto const & listenFds = gen.listenFds();
     if (options.sandbox) {
-        nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty()));
+        nixgrpc::sandbox::apply(sandboxPolicy(options, gen));
     }
     if (listenFds.empty() && options.idleTimeout) {
         // Nobody would restart us on the next connection.
         throw nix::Error("--idle-timeout requires systemd socket activation");
     }
 
-    nixgrpc::Metrics metrics(options.metricsListen);
+    // A successor serves /metrics once it is the main process.
+    nixgrpc::Metrics metrics(options.metricsListen, !options.takeOverFrom);
     metrics.buildInfo(
         NIX_GRPC_VERSION,
         options.workerName,
@@ -1523,11 +1575,16 @@ try {
     nixgrpc::logLine(
         nixgrpc::LogLevel::info,
         {{"event", "startup"}, {"listen", options.listen}, {"proxy_socket", options.socketPath}});
+    // Joined before the server goes: Shutdown() after a takeover.
+    std::jthread goaway;
     coord.start(*server);
+    // A successor accepts, and opens tunnels, only once it is the main
+    // process: until then its predecessor may serve on.
+    gen.becomeMain(coord, metrics);
     if (tunnelled && coord.builder) {
         startTunnels(tunnels, options, std::move(tunnelled), *coord.builder);
     }
-    nixgrpc::sdNotify("READY=1");
+    gen.announceReady();
 
     {
         // Accepts until this block ends, before the server shuts down: a
@@ -1537,11 +1594,11 @@ try {
             accepting.emplace(listenFds, acceptor, idle);
             accepting->start();
         }
-        serve(*server, service, options, idle, coord, metrics, accepting ? &*accepting : nullptr);
+        gen.start(accepting ? &*accepting : nullptr, coord, *server, tunnels, goaway);
+        serve(*server, service, options, idle, coord, metrics, accepting ? &*accepting : nullptr, gen);
     }
-    nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", stopSignal != 0 ? "signal_exit" : "idle_exit"}});
+    announceExit(gen);
     stopSignal = nixgrpc::kCancelBuilds;
-    nixgrpc::sdNotify("STOPPING=1");
     server->GetHealthCheckService()->SetServingStatus(false);
     if (tunnels) {
         tunnels->stop();
@@ -1554,7 +1611,7 @@ try {
         nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "shutdown_forced"}});
         std::_Exit(0);
     }).detach();
-    server->Shutdown(std::chrono::system_clock::now() + shutdownGrace);
+    gen.endCalls(*server, shutdownGrace);
     server->Wait();
     if (coord.builder) {
         // The builder outlives the tunnels and still reports changes.
