@@ -208,7 +208,7 @@ if build_server
     'src/daemon/tunnel.cc',
     'src/daemon/tunnels.cc',
     {'darwin': 'src/daemon/sandbox-darwin.cc', 'linux': 'src/daemon/sandbox-linux.cc'}.get(host_machine.system(), 'src/daemon/sandbox-unsupported.cc'),
-  ] + (host_machine.system() == 'darwin' ? ['src/daemon/sbpl.cc'] : [])
+  ] + (host_machine.system() == 'darwin' ? ['src/daemon/sbpl.cc'] : []) + (host_machine.system() == 'linux' ? ['src/daemon/takeover.cc'] : [])
 
   executable('nix-grpc-daemon',
     sources : daemon_sources + [gen, eds_gen],
