@@ -282,9 +282,14 @@ public:
       return queryValidPathsRouted(paths, maybeSubstitute, {});
     }
 
-    // RemoteStore would tunnel this. One RPC.
-    auto queryMissing(const std::vector<DerivedPath> & targets)
+    // RemoteStore would tunnel this. One RPC, or the client-side walk with
+    // an evaluation store the daemon cannot read.
+#if NIX_COMPAT_HAS_QUERY_MISSING_EVAL_STORE
+    auto queryMissing(const std::vector<DerivedPath> & targets, Store * evalStore = nullptr)
         -> MissingPaths override;
+#else
+    auto queryMissing(const std::vector<DerivedPath> & targets) -> MissingPaths override;
+#endif
 
     // RemoteStore would tunnel this, which only trusted callers may. Nothing
     // reads more than membership from it, so QueryMissing answers it.
