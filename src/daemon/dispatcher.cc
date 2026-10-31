@@ -108,8 +108,12 @@ void Dispatcher::tickLocked()
         dispatchLocked();
         placeabilityChangedLocked();
     }
-    for (const auto & [wid, drvPath] : revokes) {
-        revokeOn(wid, drvPath);
+    // A scheduler that handed its clients over lets their builds run on:
+    // each call still waits at its builder, which ends a build nobody calls.
+    if (!lettingGo) {
+        for (const auto & [wid, drvPath] : revokes) {
+            revokeOn(wid, drvPath);
+        }
     }
     if (core.wake(nowMs())) {
         membershipChangedLocked();

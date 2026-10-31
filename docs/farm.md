@@ -372,6 +372,25 @@ worker. A second SIGTERM cancels the builds immediately. `nixos-rebuild
 switch` only signals the worker, and the next connection starts the new
 generation.
 
+**Upgrade a single node.** A node that is its own scheduler's only
+builder (both roles, no `scheduler`, socket-activated) has no other
+builder to take new builds while it drains. There a reload, and so
+`nixos-rebuild switch`, starts the new generation at once instead: it
+takes over the sockets and the scheduler and becomes the unit's main
+process, and the old process finishes the builds it runs beside it and
+then exits (`event=handed_over`, later `event=predecessor_exited`, in
+the journal). New builds go to the new generation from the moment the
+reload returns; until the old one is done the node runs the builds of
+both, up to twice `max-jobs`. The new generation neither stops nor idles
+out before the old one has exited, so that systemd does not end the unit
+under the old one's builds. If the new generation cannot start, the
+reload fails and the old one serves on; one that hangs once it has the
+sockets is given up after 120 s. If it crashes after the takeover,
+systemd stops the unit and the old one's builds go with it. `stop` and
+`restart` still drain first and take no builds meanwhile. So does the
+first reload after an upgrade from a daemon without takeovers: its main
+process offers none, so the reload sends it SIGTERM as it did before.
+
 **Restart the scheduler.** This is safe at any time, see [How it
 works](#how-it-works). New builds wait until it is back, or until
 another scheduler node has taken over.

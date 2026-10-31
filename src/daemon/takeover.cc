@@ -7,26 +7,34 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
-#include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include <sys/poll.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <sys/un.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <sys/types.h> // NOLINT(misc-include-cleaner): pid_t; darwin declares it in <sys/_types/_pid_t.h>.
 
+#include <signal.h> // NOLINT(modernize-deprecated-headers): kill is POSIX, not in <csignal>.
 #include <stdlib.h> // NOLINT(modernize-deprecated-headers): setenv is POSIX, not in <cstdlib>.
 
 #include <nix/util/environment-variables.hh>
 #include <nix/util/error.hh>
-#include <nix/util/file-descriptor.hh>
 
-#include "socket-activation.hh"
+// For the handshake, which is built on Linux only.
+#ifdef __linux__
+#  include <iterator>
+
+#  include <sys/poll.h>
+#  include <sys/socket.h>
+#  include <sys/un.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+
+#  include <nix/util/file-descriptor.hh>
+
+#  include "socket-activation.hh"
+#endif
 
 namespace nixgrpc::takeover {
 
@@ -59,6 +67,23 @@ void applyNotifyEnv(std::string_view env)
         ::setenv(std::string(line.substr(0, sep)).c_str(), std::string(line.substr(sep + 1)).c_str(), 1);
     }
 }
+
+// NOLINTNEXTLINE(misc-include-cleaner): pid_t comes from <sys/types.h>.
+auto takeOverOrDrain(pid_t pid, Detached & reload) -> std::optional<Predecessor>
+{
+    try {
+        return std::optional<Predecessor>(std::in_place, pid, &reload);
+    } catch (NoOffer &) {
+        // NOLINTNEXTLINE(misc-include-cleaner): <signal.h> forwards kill and SIGTERM.
+        if (::kill(pid, SIGTERM) != 0) {
+            throw nix::SysError("takeover: SIGTERM to process %d", pid);
+        }
+        reload.report();
+        return std::nullopt;
+    }
+}
+
+#ifdef __linux__
 
 namespace {
 constexpr std::string_view readyMsg = "ready";
@@ -223,7 +248,11 @@ Predecessor::Predecessor(pid_t pid, const Detached * reload)
     auto const [addr, len] = address(pid);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr API.
     if (::connect(sock.get(), reinterpret_cast<const sockaddr *>(&addr), len) != 0) {
-        throw nix::SysError("process %d offers no takeover", pid);
+        // Nobody listens on the name.
+        if (errno == ECONNREFUSED) {
+            throw NoOffer("process %d offers no takeover", pid);
+        }
+        throw nix::SysError("takeover: connecting to process %d", pid);
     }
     // The name is no proof: anyone can listen on it while that process does not.
     if (auto const cred = peerCred(sock.get()); cred.pid != pid) {
@@ -309,5 +338,57 @@ void Detached::report()
     char const byte = 0;
     static_cast<void>(::write(verdict.get(), &byte, 1));
 }
+
+#else
+
+// The handshake is written for Linux: elsewhere no offer is made, and
+// --take-over is refused. No object exists, as the constructors throw; the
+// members keep the signatures of the Linux ones, which use the object.
+// NOLINTBEGIN(readability-convert-member-functions-to-static)
+Offer::Offer()
+{
+    throw nix::Error("a takeover needs Linux");
+}
+
+auto Offer::wait(std::chrono::milliseconds /*timeout*/) -> Event
+{
+    return Event::none;
+}
+
+void Offer::send(const std::vector<int> & /*fds*/, std::string_view /*env*/, std::chrono::milliseconds /*patience*/) {}
+
+auto Offer::makeMain(std::chrono::milliseconds /*timeout*/) -> bool
+{
+    return false;
+}
+
+void Offer::accept() {}
+
+void Offer::reject() {}
+
+Predecessor::Predecessor(pid_t pid, const Detached * /*reload*/)
+    : pid_(pid)
+{
+    throw nix::Error("--take-over needs Linux");
+}
+
+void Predecessor::ready(std::chrono::milliseconds /*patience*/) {}
+
+auto Predecessor::alive() -> bool
+{
+    return false;
+}
+
+Detached::Detached()
+{
+    throw nix::Error("--take-over needs Linux");
+}
+
+void Detached::ensureReloadWaits() const {}
+
+void Detached::report() {}
+
+// NOLINTEND(readability-convert-member-functions-to-static)
+#endif
 
 } // namespace nixgrpc::takeover
