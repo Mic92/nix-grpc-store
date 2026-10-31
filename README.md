@@ -409,6 +409,13 @@ access rules, set `trustClients` (see above).
     and turns on gRPC's TCP/TLS handshake tracing on stderr.
     `NIX_GRPC_DEBUG=1` does the same and also applies to the build hook.
 
+One Nix setting, not a URI parameter, asks the scheduler to keep this
+client's queued builds in their place once it leaves: `grpc-linger`
+(seconds; the scheduler grants at most 60). Set it per invocation
+(`--option grpc-linger 60`) or in `NIX_CONFIG`. A build that runs still
+ends with its last client. A build hook gets the setting only from a
+trusted user.
+
 ## Server flags
 
   * `--listen ADDR` defaults to `0.0.0.0:50051`.

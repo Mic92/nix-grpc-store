@@ -92,6 +92,12 @@
 
 using GrpcStream = grpc::ClientReaderWriter<nix::remote::Chunk, nix::remote::Chunk>;
 
+namespace nixgrpc {
+// The `grpc-linger` setting (store.cc): seconds every Want asks the scheduler
+// to keep its build once this client leaves (Want.linger_s).
+auto lingerSeconds() -> unsigned;
+} // namespace nixgrpc
+
 namespace nix {
 
 // Follows Nix's own StoreConfig pattern (e.g. DummyStoreConfig).
