@@ -119,6 +119,48 @@ void dropPlacesItsWorkElsewhere()
     farm.disp.workerGone(other.conn);
 }
 
+// A worker that reconnects says Hello on a new session while its old one is
+// still open here. The old session's end, reported later, must not take the
+// new one down, and the Hello ends the old one.
+void endOfAReplacedSessionKeepsTheNewOne()
+{
+    Farm farm;
+    Session old;
+    farm.hello(old.conn, "w:1");
+    Session fresh;
+    farm.hello(fresh.conn, "w:1");
+
+    farm.disp.workerGone(old.conn);
+    farm.want("a.drv");
+    assert(fresh.expected == std::vector<std::string>{"a.drv"});
+    assert(old.ended);
+    farm.disp.workerGone(fresh.conn);
+}
+
+// What a replaced session still sends is older than the new session's Hello:
+// a Load in it must not stop the worker from taking builds. It is refused.
+void aReplacedSessionIsNoLongerHeard()
+{
+    Farm farm;
+    Session old;
+    farm.hello(old.conn, "w:1");
+    Session fresh;
+    farm.hello(fresh.conn, "w:1");
+
+    nix::remote::WorkerMsgs late;
+    late.add_msgs()->mutable_load()->set_draining(true);
+    bool refused = false;
+    try {
+        farm.disp.workerMsgs(old.conn, late);
+    } catch (std::exception &) {
+        refused = true;
+    }
+    farm.want("a.drv");
+    assert(fresh.expected == std::vector<std::string>{"a.drv"});
+    assert(refused);
+    farm.disp.workerGone(fresh.conn);
+}
+
 // A worker in the scheduler's own process answers from inside the delivery
 // of a command, here by giving an Expect back as a draining builder does.
 void loopbackWorkerMayAnswerACommand()
@@ -305,6 +347,8 @@ try {
     aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker();
     loopbackWorkerMayAnswerACommand();
     endOfADroppedSessionKeepsTheNewOne();
+    endOfAReplacedSessionKeepsTheNewOne();
+    aReplacedSessionIsNoLongerHeard();
     dropPlacesItsWorkElsewhere();
     return 0;
 } catch (std::exception &) {
