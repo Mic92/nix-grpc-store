@@ -768,6 +768,52 @@ void testOwnersShareTheirPlace()
     assert(out.size() == 1 && shard.entry(out[0].drv)->drvPath == "5a");
 }
 
+auto statsOf(const Core & shard) -> Core::Stats
+{
+    return shard.stats()[{.system = "x", .features = ""}];
+}
+
+// A client that asked to have its builds kept (Want.linger_s) leaves while
+// its build waits for a slot. Kept, the build is in no queue, so no
+// dispatch pass counts or places it: the slot that frees goes to the drv
+// queued after it. The client back gets the next slot ahead of a drv that
+// came meanwhile. One nobody comes back for is forgotten once the last of
+// its clients' lingers is over, each counted from that client's leaving.
+void testLingerKeepsAQueuedPlace()
+{
+    auto const want = [](std::string_view drv) -> Core::WantInfo {
+        return {.drvPath = drv, .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0};
+    };
+    Core shard;
+    std::vector<Assign> out;
+    std::vector<std::pair<WorkerId, std::string>> revokes;
+    std::vector<std::pair<WorkerId, std::string>> held;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(7, want("busy.drv"), 0);
+    shard.dispatch(out);
+    shard.want(1, want("kept.drv"), 1000);
+    shard.want(8, want("after.drv"), 2000);
+    shard.clientGone(1, 45e3, 600e3);
+    auto const kept = shard.findDrv("kept.drv");
+    assert(kept && statsOf(shard).lingering == 1 && statsOf(shard).queued == 1 && shard.queued() == 1);
+    shard.done(lease(shard, w0, "busy.drv"), {});
+    shard.dispatch(out);
+    assert(out.size() == 2 && shard.entry(out[1].drv)->drvPath == "after.drv");
+    shard.want(9, want("later.drv"), 50e3);
+    assert(!shard.want(2, want("kept.drv"), 65e3).assigned);
+    shard.done(lease(shard, w0, "after.drv"), {});
+    shard.dispatch(out);
+    assert(out.size() == 3 && out[2].drv == *kept && out[2].clients == std::vector<ClientId>{2});
+    for (ClientId client = 3; client <= 5; client++) {
+        shard.want(client, want("gone.drv"), 70e3);
+    }
+    shard.clientGone(3, 71e3, 10e3);
+    shard.clientGone(4, 71e3, 20e3);
+    shard.clientGone(5, 80e3, 5e3);
+    assert(!shard.expireLingers(91e3 - 1, revokes, held) && shard.findDrv("gone.drv"));
+    assert(shard.expireLingers(91e3, revokes, held) && !shard.findDrv("gone.drv") && revokes.empty() && held.empty());
+}
+
 } // namespace
 // NOLINTEND(*-magic-numbers, *-avoid-unchecked-container-access, bugprone-unchecked-optional-access, readability-identifier-length)
 
@@ -786,6 +832,7 @@ try {
     testHelloSupersedes();
     testCancelAndClientGone();
     testRunningFollowsTheWorker();
+    testLingerKeepsAQueuedPlace();
     testDraining();
     testFeatures();
     testStuckFeatureSet();

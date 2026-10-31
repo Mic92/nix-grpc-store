@@ -173,6 +173,17 @@ message Want {
   // The assignment this client got for the drv and whose worker would not
   // serve it. The scheduler places the drv on another worker.
   uint64 refused = 11;
+  // Seconds the scheduler keeps this client's builds once its stream ended,
+  // because it will ask for them again; this stream's latest Want says.
+  // With no client left, a kept build waits in no queue and the next Want
+  // has its place back; an assigned one stays assigned, at least as long
+  // as any build is held for a client's return (its builder still ends
+  // the build once the last call for it ended). Honoured only from a
+  // trusted caller. A trusted caller's Cancel ends the keeping of that
+  // build; any other caller's Cancel ends only its own interest in it, so
+  // a Cancel by the last client ends the build unless it is kept. 0:
+  // nothing is kept.
+  uint32 linger_s = 9;
 }
 
 message Cancel {
