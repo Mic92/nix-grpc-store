@@ -4,7 +4,9 @@
 // ourselves.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstring>
 #include <optional>
 #include <cstdint>
 #include <memory>
@@ -14,7 +16,9 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -54,8 +58,9 @@ inline auto systemdListenFds() -> std::vector<int>
     return fds;
 }
 
-// sd_notify(3) without libsystemd. Best effort, errors are ignored.
-inline void sdNotify(std::string_view state)
+// sd_notify(3) without libsystemd. Best effort, errors are ignored. `passFd`,
+// if not -1, goes along as SCM_RIGHTS.
+inline void sdNotify(std::string_view state, int passFd = -1)
 {
     auto path = nix::getEnv("NOTIFY_SOCKET");
     if (!path || path->size() < 2 || path->size() >= sizeof(sockaddr_un::sun_path)) {
@@ -72,8 +77,39 @@ inline void sdNotify(std::string_view state)
     if (!sock) {
         return;
     }
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr API.
-    ::sendto(sock.get(), state.data(), state.size(), 0, reinterpret_cast<const sockaddr *>(&addr), addrLen);
+    iovec iov{.iov_base = const_cast<char *>(state.data()), .iov_len = state.size()}; // NOLINT(cppcoreguidelines-pro-type-const-cast): sendmsg only reads it.
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
+    msghdr msg{};
+    msg.msg_name = &addr;
+    msg.msg_namelen = addrLen;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    if (passFd != -1) {
+        msg.msg_control = control.data();
+        msg.msg_controllen = control.size();
+        cmsghdr * cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+        std::memcpy(CMSG_DATA(cmsg), &passFd, sizeof(int));
+    }
+    ::sendmsg(sock.get(), &msg, 0);
+}
+
+// sd_notify_barrier(3): true once systemd has processed everything sent
+// before. False after `timeout` (negative: no limit) or without systemd.
+inline auto sdNotifyBarrier(std::chrono::milliseconds timeout) -> bool
+{
+    if (!nix::getEnv("NOTIFY_SOCKET")) {
+        return false;
+    }
+    nix::Pipe pipe;
+    pipe.create();
+    sdNotify("BARRIER=1", pipe.writeSide.get());
+    pipe.writeSide.close();
+    // systemd closes its copy of the write side, which hangs the read side up.
+    pollfd pfd{.fd = pipe.readSide.get(), .events = 0, .revents = 0};
+    return ::poll(&pfd, 1, static_cast<int>(timeout.count())) == 1;
 }
 
 // Half of WatchdogSec=, or zero if the watchdog is off.
