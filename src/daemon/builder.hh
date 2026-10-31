@@ -144,6 +144,14 @@ public:
         return unavailable_ != 0;
     }
 
+    // Builds taken at once: Config::maxJobs, then the last setMaxJobs().
+    [[nodiscard]] auto maxJobs() const -> uint32_t
+    {
+        return maxJobs_;
+    }
+    // A change is also sent to the scheduler, in a Load.
+    void setMaxJobs(uint32_t maxJobs);
+
     // Give back unclaimed Expects nobody came for. Called from the serve loop.
     void tick();
 
@@ -164,6 +172,7 @@ private:
     mutable nix::Sync<State> state;
     mutable nix::Sync<SendFn> sendFn;
     std::atomic<uint8_t> unavailable_{0};
+    std::atomic<uint32_t> maxJobs_;
     // Orders the Load messages of concurrent setUnavailable() calls, and
     // keeps them behind the Hello of their session.
     std::mutex unavailableMutex;

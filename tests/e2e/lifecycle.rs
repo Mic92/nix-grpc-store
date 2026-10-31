@@ -190,3 +190,26 @@ fn sighup_does_not_end_the_daemon() {
     succeed(&["nix", "store", "info", "--store", &cert_store("client")]);
     assert_eq!(main_pid(), pid, "{unit} restarted");
 }
+
+/// Two daemons that must not read max-jobs again: `strict` was started with
+/// `--max-jobs`, `spiffe` is no builder (nixos-test.nix).
+#[test]
+fn sighup_rereads_nothing_with_max_jobs_or_without_a_builder() {
+    let units = ["nix-grpc-daemon-strict.service", "nix-grpc-daemon-spiffe.service"];
+    let state = |unit: &str| {
+        (
+            query(MACHINE, &["systemctl", "show", "-P", "MainPID", unit]),
+            crate::harness::journal_count(MACHINE, unit, "event=max_jobs"),
+        )
+    };
+    for unit in units {
+        wait_for_unit(unit);
+    }
+    let before = units.map(|unit| state(unit));
+    for unit in units {
+        succeed(&["systemctl", "kill", "--kill-whom=main", "-s", "HUP", unit]);
+    }
+    // The serve loop looks at the signal once a second.
+    sleep(3);
+    assert_eq!(units.map(|unit| state(unit)), before, "a daemon restarted or read max-jobs again");
+}

@@ -120,6 +120,9 @@ volatile std::sig_atomic_t nixgrpc::stopSignal = 0;
 
 namespace {
 using nixgrpc::stopSignal;
+// SIGHUP count: each one asks the builder to read nix's max-jobs anew.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): signal handler.
+volatile std::sig_atomic_t reloadSignal = 0;
 
 static_assert(static_cast<int>(nixgrpc::SpillKind::line) == static_cast<int>(nixgrpc::BuildEvent::Kind::line));
 static_assert(static_cast<int>(nixgrpc::SpillKind::phase) == static_cast<int>(nixgrpc::BuildEvent::Kind::phase));
@@ -1256,10 +1259,15 @@ void serve(
         watchdog.count() != 0 ? std::min<std::chrono::nanoseconds>(watchdog, std::chrono::seconds(1))
                               : std::chrono::seconds(1);
     bool draining = false;
+    std::sig_atomic_t reloaded = 0;
     for (;;) {
         if (stopSignal == 0) {
             if (options.idleTimeout && idle.idleFor() >= *options.idleTimeout) {
                 return;
+            }
+            if (reloadSignal != reloaded) {
+                reloaded = reloadSignal;
+                coord.reloadNixConfig();
             }
             coord.tick();
             service.tick();
@@ -1386,15 +1394,15 @@ try {
     // NOLINTBEGIN(misc-include-cleaner): darwin's <signal.h> forwards these.
     struct sigaction act{};
     act.sa_handler = SIG_IGN;
-    // SIGHUP too: its default would end the daemon at once, without a drain.
-    for (int const sig : {SIGPIPE, SIGHUP}) {
-        sigaction(sig, &act, nullptr);
-    }
+    sigaction(SIGPIPE, &act, nullptr);
     // Polled by the main loop so in-flight RPCs get the shutdown grace.
     act.sa_handler = [](int) -> void { stopSignal = stopSignal + 1; };
     for (int const sig : {SIGTERM, SIGINT}) {
         sigaction(sig, &act, nullptr);
     }
+    // Picked up by the main loop too, in place of being ignored.
+    act.sa_handler = [](int) -> void { reloadSignal = reloadSignal + 1; };
+    sigaction(SIGHUP, &act, nullptr);
     // NOLINTEND(misc-include-cleaner)
 
     // Required before nix::openStore() in the native RPC handlers.
@@ -1444,7 +1452,7 @@ try {
          {"scheduler_addr", options.schedulerAddr},
          {"advertise", options.advertise},
          {"niks3", options.niks3.url},
-         {"max_jobs", std::to_string(options.maxJobs)}});
+         {"max_jobs", std::to_string(coord.builder ? coord.builder->maxJobs() : 0)}});
     NixRemoteService service(
         options.socketPath, options.storeUri, options.workerName, metrics, idle, options.logLevel, auth, coord);
 
