@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -169,6 +170,19 @@ void Coordinator::restarting()
     // finish, and a peer that misses the message just reconnects the old way.
 }
 
+auto Coordinator::handOver(const std::function<bool(Builder &)> & handOff) -> bool
+{
+    // First, so that no client who leaves revokes a build.
+    if (builder && !handOff(*builder)) {
+        return false;
+    }
+    if (loopback) {
+        dispatcher->workerGone(*loopback); // NOLINT(bugprone-unchecked-optional-access): set iff loopback
+    }
+    restarting();
+    return true;
+}
+
 Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics, IdleTracker & idle)
     : cache(options.niks3)
     , options(options)
@@ -204,14 +218,14 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
         eds = std::make_unique<EdsService>(*dispatcher, auth, idle);
     }
     if (builder && dispatcher && options.schedulerAddr.empty()) {
-        auto const worker = dispatcher->loopbackWorker([this](const SchedCmd & cmd) -> void {
+        loopback = dispatcher->loopbackWorker([this](const SchedCmd & cmd) -> void {
             if (cmd.has_expect()) {
                 builder->onExpect(cmd.expect());
             } else if (cmd.has_revoke()) {
                 builder->onRevoke(cmd.revoke());
             }
         });
-        builder->setSend([this, worker](const WorkerMsg & msg) -> bool {
+        builder->setSend([this, worker = loopback](const WorkerMsg & msg) -> bool {
             WorkerMsgs one;
             *one.add_msgs() = msg;
             dispatcher->workerMsgs(*worker, one);

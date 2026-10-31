@@ -375,6 +375,36 @@ worker. A second SIGTERM cancels the builds immediately. `nixos-rebuild
 switch` only signals the worker, and the next connection starts the new
 generation.
 
+**Upgrade a single node.** On a Linux node that is its own scheduler's
+only builder (both roles, no `scheduler`, socket-activated) a reload,
+and so `nixos-rebuild switch`, starts the new generation at once: it
+takes over the sockets and becomes the unit's main process, and the old
+process finishes its running builds beside it and then exits
+(`event=handed_over`, later `event=predecessor_exited`, in the
+journal). The new generation's scheduler places those builds where they
+run: they count against `maxJobs`, and a client that asks for one waits
+for its result. The new generation neither stops nor idles out while an
+older one lives, so that systemd does not end the unit under that one's
+builds.
+Both generations run in the unit and share its `MemoryMax`.
+If the new generation cannot start before the reload's timeout
+(`TimeoutStartSec`), the reload fails and the old one serves on. A
+timeout that falls after the old process has last checked that the
+reload still runs, just before it asks systemd to make the new one the
+main process, and before the new one reports, fails the reload although
+the takeover went through: `event=handed_over` in the journal says so.
+A build that a client had claimed but not started when the reload came
+waits in the new generation for that client for 60 s, a stop
+meanwhile included; a client that comes later asks again. A generation
+out of file descriptors or memory can lose a message to another one
+(`event=takeover_record_unsent`): a build may then be built twice, or
+run to its end with nobody waiting, and a client waiting for it waits
+until the old generation exits or the build ends. If the new generation
+crashes after the takeover, systemd stops the unit and the old one's
+builds go with it. `stop` and `restart` still drain first. A reload of a
+daemon without takeovers, as on the first upgrade, stops it as before:
+it drains, and the next connection starts the new generation.
+
 **Restart the scheduler.** This is safe at any time, see [How it
 works](#how-it-works). New builds wait until it is back, or until
 another scheduler node has taken over.
