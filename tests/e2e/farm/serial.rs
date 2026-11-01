@@ -956,3 +956,144 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
         "no user missed {input}"
     );
 }
+
+/// Until this is dropped, the cache (port 5751) resets worker2's downloads
+/// of one NAR as root, which its nix-daemon runs as.
+struct NarRefusedOnWorker2(String);
+
+impl NarRefusedOnWorker2 {
+    fn new(nar: &str) -> Self {
+        let refused = Self(format!("GET /{nar}"));
+        for tables in ["iptables", "ip6tables"] {
+            succeed(WORKER2, &refused.rule(tables, "-I"));
+        }
+        refused
+    }
+
+    fn rule<'a>(&'a self, tables: &'a str, op: &'a str) -> Vec<&'a str> {
+        vec![
+            tables,
+            op,
+            "OUTPUT",
+            "-p",
+            "tcp",
+            "--dport",
+            "5751",
+            "-m",
+            "owner",
+            "--uid-owner",
+            "0",
+            "-m",
+            "string",
+            "--algo",
+            "bm",
+            "--string",
+            self.0.as_str(),
+            "-j",
+            "REJECT",
+            "--reject-with",
+            "tcp-reset",
+        ]
+    }
+}
+
+impl Drop for NarRefusedOnWorker2 {
+    fn drop(&mut self) {
+        for tables in ["iptables", "ip6tables"] {
+            run_t(WORKER2, &self.rule(tables, "-D"), 60);
+        }
+    }
+}
+
+/// A user that misses an input again after the client built it is placed
+/// again, and gets the input once its worker can fetch it: here worker2's
+/// download of the rebuilt NAR is reset until worker2 missed it twice.
+#[test]
+fn a_user_that_misses_a_rebuilt_input_again_is_placed_again() {
+    farm_ready();
+    let (tag, dep) = ("missedagain", expr("DEP"));
+    // vip pins it to worker1; copying it there publishes it to niks3.
+    let input = succeed(
+        CLIENT,
+        &[
+            "nix-build",
+            "--no-out-link",
+            "--option",
+            "extra-system-features",
+            "vip",
+            &dep,
+            "-A",
+            "input",
+            "--argstr",
+            "tag",
+            tag,
+            "--arg",
+            "features",
+            r#"["vip"]"#,
+        ],
+    )
+    .trim()
+    .to_string();
+    succeed(
+        CLIENT,
+        &[
+            "nix",
+            "copy",
+            "--no-check-sigs",
+            "--to",
+            &direct(WORKER1),
+            &input,
+        ],
+    );
+    succeed(CLIENT, &["nix-store", "--delete", &input]);
+    succeed(WORKER1, &["nix-store", "--delete", &input]);
+    let hash = &input["/nix/store/".len()..][..32];
+    let url = format!("{}/{hash}.narinfo", env("NGS_NIKS3_URL"));
+    let narinfo = succeed(LB, &["curl", "-sf", &url]);
+    let nar = narinfo.lines().find_map(|l| l.strip_prefix("URL: "));
+    let refused = NarRefusedOnWorker2::new(nar.expect("no URL in the narinfo"));
+    lose_nar(&input);
+    let missed = || events(WORKER2, "input_not_substitutable");
+    let missed0 = missed();
+    // The user builds on worker2 alone (w2), the input on worker1 alone (vip).
+    let user = format!(
+        r#"(import {dep} {{ tag = "{tag}"; features = [ "vip" ]; jobFeatures = [ "w2" ]; }}).job"#
+    );
+    let (o, dropped_at) = std::thread::scope(|s| {
+        let client = s.spawn(|| {
+            run_t(
+                CLIENT,
+                &[
+                    "nix",
+                    "build",
+                    "-L",
+                    "--no-link",
+                    "--store",
+                    &envoy(),
+                    "--eval-store",
+                    "auto",
+                    "--impure",
+                    "--expr",
+                    &user,
+                ],
+                300,
+            )
+        });
+        // Once with the NAR lost, before the input's build; once after it.
+        retry(240, "worker2 missed the input twice", || {
+            client.is_finished() || missed() >= missed0 + 2
+        });
+        drop(refused);
+        let dropped_at = Instant::now();
+        (client.join().expect("the client"), dropped_at)
+    });
+    // nix shuns the cache 60 s on worker2's reset connections: leave the farm as later tests expect.
+    std::thread::sleep(std::time::Duration::from_secs(65).saturating_sub(dropped_at.elapsed()));
+    assert_eq!(o.code, 0, "{}", o.combined());
+    assert!(
+        o.stderr.contains(&format!("farm lacks '{input}'")),
+        "{}",
+        o.stderr
+    );
+    assert!(o.stderr.contains("is still missing on the farm"), "{}", o.stderr);
+}
