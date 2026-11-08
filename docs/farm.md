@@ -312,6 +312,19 @@ The CI certificate needs the `trusted` role, since the hook uploads
 locally built, unsigned store paths. The farm does not build impure
 derivations: the hook refuses them.
 
+Floating content-addressed derivations build on the farm through the
+hook only: `nix build --store grpc://…` (Step 4) turns them down. The
+CI host and the builders need the `ca-derivations` experimental
+feature, and the `buildMachines` entry must list `ca-derivations`,
+which Nix requires of these derivations. Impure derivations require it
+too, so leave it out on a CI host that builds those itself. The CI host
+records the realisations of what the farm built. The farm answers no
+realisation query, so a CI host without the realisation substitutes it
+by build trace or hands the derivation to the farm again. niks3 uploads
+the build traces of floating outputs, so the cache can hold traces of
+two builds of a multi-output derivation that does not build
+reproducibly, and Nix can then substitute outputs of both.
+
 If `nix.firewall` restricts what `nix-daemon.service` may connect to,
 port 50051 is already allowed. For a balancer on another port set
 `programs.nix-grpc-store.daemonEgressPorts`.
