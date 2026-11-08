@@ -808,10 +808,13 @@ public:
         return grpc::Status::OK;
     }
 
-    static auto missingFeature(nix::Store & store, const nix::BasicDerivation & drv) -> std::optional<std::string>
+    // Of those the builder offers the scheduler.
+    static auto missingFeature(
+        nix::Store & store, const nix::BasicDerivation & drv, const std::vector<std::string> & offered)
+        -> std::optional<std::string>
     {
         for (const auto & feature : nixcompat::requiredSystemFeatures(store, drv)) {
-            if (!nix::settings.systemFeatures.get().contains(feature)) {
+            if (!std::ranges::contains(offered, feature)) {
                 return feature;
             }
         }
@@ -945,7 +948,7 @@ public:
         if (outPaths.size() != drv.outputs.size()) {
             return {grpc::StatusCode::UNIMPLEMENTED, "builds need statically known output paths"};
         }
-        if (auto feature = missingFeature(localStore, drv)) {
+        if (auto feature = missingFeature(localStore, drv, builder.features())) {
             return {grpc::StatusCode::FAILED_PRECONDITION, "lacks system feature '" + *feature + "'"};
         }
         auto const drvName = std::string(drvPath.to_string());
@@ -1414,7 +1417,7 @@ try {
         NIX_GRPC_VERSION,
         options.workerName,
         nix::settings.thisSystem.get(),
-        nix::concatStringsSep(",", nix::settings.systemFeatures.get()));
+        nix::concatStringsSep(",", nix::StoreConfig::getDefaultSystemFeatures()));
     nixgrpc::IdleTracker idle;
     if (options.storeUri.empty()) {
         options.storeUri = "unix://" + options.socketPath;
