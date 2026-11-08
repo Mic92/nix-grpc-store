@@ -700,6 +700,9 @@ auto GrpcStore::dispatchBuild(const std::vector<DerivedPath> & reqs, BuildMode b
 
 auto GrpcStore::buildOne(const StorePath & drvPath, const BasicDerivation & drv, BuildMode buildMode,
               Store * evalStore) -> BuildResult {
+  if (nixcompat::drvType(drv).isImpure()) {
+    throw Error("'%s' is impure, and the farm does not build impure derivations", printStorePath(drvPath));
+  }
   std::shared_ptr<Store> local;
   if (evalStore == nullptr || evalStore == this) {
     local = localEvalStore({drvPath});
