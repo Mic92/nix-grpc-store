@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -84,6 +85,13 @@ public:
     static auto outOfInodes(const struct statvfs & vfs) -> bool
     {
         return vfs.f_files > 0 && vfs.f_favail == 0;
+    }
+
+    // The filesystem has no room for `need` more bytes, as an unprivileged
+    // user sees it. One that counts no blocks has no limit.
+    static auto tooSmallFor(const struct statvfs & vfs, uint64_t need) -> bool
+    {
+        return vfs.f_blocks > 0 && need >= static_cast<uint64_t>(vfs.f_bavail) * vfs.f_frsize;
     }
 
     // A restarted nix-daemon leaves the pool full of dead connections that

@@ -773,6 +773,22 @@ public:
         return coord.cache.offered(store, path);
     }
 
+    // A fetch of `path` failed, and nix does not say why. Without a free
+    // inode, or with less room than the cache's NAR of it, it is this node's
+    // disk, not the path.
+    auto noRoomFor(nix::Store & store, const nix::StorePath & path) const -> bool
+    {
+        if (coord.outOfInodes()) {
+            return true;
+        }
+        try {
+            auto const offered = offeredIfRemote(store, path);
+            return offered.has_value() && coord.tooSmallFor(offered->info->narSize);
+        } catch (nix::Error &) {
+            return false;
+        }
+    }
+
     static auto parseTargets(nix::Store & store, const auto & strings) -> std::vector<nix::DerivedPath>
     {
         std::vector<nix::DerivedPath> targets;
@@ -810,9 +826,7 @@ public:
             counted.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - before).count();
             metrics.inputs(counted);
         } catch (nix::Error & err) {
-            // Nix does not say why a fetch failed. Without a free inode it
-            // is this node's disk, not the input.
-            if (coord.outOfInodes()) {
+            if (missing.empty() ? coord.outOfInodes() : noRoomFor(localStore, localStore.parseStorePath(missing))) {
                 return noSpace(err.what());
             }
             // Another worker may still hold it locally. UNAVAILABLE makes the client retry elsewhere.
@@ -940,8 +954,8 @@ public:
     };
 
     // The drv here, fetched if need be. NOT_FOUND makes the client upload it.
-    // Without a free inode the upload would find no room here either, so a
-    // drv this node expected is given back.
+    // Without room the upload would find none here either, so a drv this
+    // node expected is given back.
     auto ensureDrv(
         nix::Store & localStore, const nix::StorePath & drvPath, nixgrpc::Builder & builder, bool expected) const
         -> grpc::Status
@@ -952,7 +966,7 @@ public:
         try {
             nixcompat::ensurePath(localStore, drvPath);
         } catch (nix::Error & err) {
-            if (!coord.outOfInodes()) {
+            if (!noRoomFor(localStore, drvPath)) {
                 return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
             }
             if (expected) {

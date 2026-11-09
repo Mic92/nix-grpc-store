@@ -389,6 +389,12 @@ auto Coordinator::outOfInodes() const -> bool
     return statvfs(options.storeDir.c_str(), &vfs) == 0 && LocalStore::outOfInodes(vfs);
 }
 
+auto Coordinator::tooSmallFor(uint64_t need) const -> bool
+{
+    struct statvfs vfs{};
+    return statvfs(options.storeDir.c_str(), &vfs) == 0 && LocalStore::tooSmallFor(vfs, need);
+}
+
 void Coordinator::tick()
 {
     if (!builder) {
