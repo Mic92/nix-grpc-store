@@ -142,6 +142,12 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     extraValues = [ k3s.chartValues ];
   };
 
+  disk-room = import ../tests/disk-room-test.nix {
+    inherit pkgs niks3;
+    nixPkgs = nixPackages;
+    module = nixosModule;
+  };
+
   flakelet = import ../tests/flakelet.nix {
     inherit pkgs flakeletDaemon;
     module = nixosModule;
