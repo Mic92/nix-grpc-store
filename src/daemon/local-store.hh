@@ -13,6 +13,8 @@
 #include <system_error>
 #include <utility>
 
+#include <sys/statvfs.h>
+
 #include <nix/store/store-api.hh>
 #include <nix/store/store-open.hh>
 #include <nix/util/error.hh>
@@ -75,6 +77,13 @@ public:
     static auto outOfSpace(const std::exception & err) -> bool
     {
         return std::string_view(err.what()).contains(std::system_category().message(ENOSPC));
+    }
+
+    // The filesystem takes no new file. One that counts no files (btrfs, a
+    // tmpfs without a limit) reports none free and has no limit on them.
+    static auto outOfInodes(const struct statvfs & vfs) -> bool
+    {
+        return vfs.f_files > 0 && vfs.f_favail == 0;
     }
 
     // A restarted nix-daemon leaves the pool full of dead connections that

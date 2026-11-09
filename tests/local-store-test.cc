@@ -165,6 +165,11 @@ auto run() -> int
         std::println("FAIL a write into a missing directory counts as out of space");
         status = EXIT_FAILURE;
     }
+    // What statvfs reports for a filesystem that counts no files: all zero.
+    if (LocalStore::outOfInodes({})) {
+        std::println("FAIL a filesystem that counts no files counts as out of inodes");
+        status = EXIT_FAILURE;
+    }
 
     if (endedUploadIsLost()) {
         std::println("FAIL an upload that ends early counts as a lost nix-daemon");
