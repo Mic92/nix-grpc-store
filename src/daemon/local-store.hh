@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include <nix/store/store-api.hh>
@@ -67,6 +68,13 @@ public:
         // nix colours parts of its messages, in the middle of a phrase too.
         auto const what = nix::filterANSIEscapes(err.what(), true);
         return std::ranges::any_of(cannotOpen, [&](std::string_view needle) -> bool { return what.contains(needle); });
+    }
+
+    // The error means this node's disk is full. The nix-daemon sends its
+    // errors as text, so the words of ENOSPC are all there is to go by.
+    static auto outOfSpace(const std::exception & err) -> bool
+    {
+        return std::string_view(err.what()).contains(std::system_category().message(ENOSPC));
     }
 
     // A restarted nix-daemon leaves the pool full of dead connections that

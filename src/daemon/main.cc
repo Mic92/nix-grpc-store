@@ -144,6 +144,12 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
         using nix::Error::Error;
     };
 
+    // The answer for this node's full disk: another worker may have room.
+    static auto noSpace(std::string_view what) -> grpc::Status
+    {
+        return {grpc::StatusCode::UNAVAILABLE, "out of space: " + std::string(what)};
+    }
+
     // Publishing makes our paths everyone's. Without it the client may not rely on them.
     // Returns the paths the cache took from us.
     auto publish(
@@ -255,6 +261,9 @@ private:
             }
             nixgrpc::logLine(
                 nixgrpc::LogLevel::info, {{"event", "handler_error"}, {"error", std::string(err.what())}});
+            if (nixgrpc::LocalStore::outOfSpace(err)) {
+                return noSpace(err.what());
+            }
             return {grpc::StatusCode::INTERNAL, err.what()};
         }
     }

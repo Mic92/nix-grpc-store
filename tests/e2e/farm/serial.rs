@@ -855,6 +855,56 @@ fn low_disk_drains_a_worker_and_builds_go_to_the_other() {
     retry(30, "the scheduler counts the worker's slots again", || slots() == slots0);
 }
 
+/// Worker2's store takes no new file while it has bytes to spare, so the
+/// free space that `minFree` looks at does not show it.
+struct NoInodes(String);
+
+impl NoInodes {
+    fn new() -> Self {
+        let df = succeed(WORKER2, &["df", "--output=itotal,iused", "/nix/.rw-store"]);
+        let mut cols = df.lines().last().unwrap().split_whitespace().map(String::from);
+        let (total, used) = (cols.next().unwrap(), cols.next().unwrap());
+        let opts = format!("remount,nr_inodes={used}");
+        succeed(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"]);
+        let guard = NoInodes(total);
+        let out = fail(WORKER2, &["touch", "/nix/.rw-store/probe"]);
+        assert!(out.contains("No space left on device"), "{out}");
+        guard
+    }
+}
+
+impl Drop for NoInodes {
+    fn drop(&mut self) {
+        let opts = format!("remount,nr_inodes={}", self.0);
+        run_t(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"], 60);
+    }
+}
+
+fn instantiate(attr: &str, tag: &str, extra: &[&str]) -> String {
+    let dep = expr("DEP");
+    let mut cmd = vec!["nix-instantiate", dep.as_str(), "-A", attr, "--argstr", "tag", tag];
+    cmd.extend_from_slice(extra);
+    succeed(CLIENT, &cmd).trim().to_string()
+}
+
+/// A worker without room for an upload answers that it is unavailable, which
+/// the client retries: behind the balancer the next try can reach a worker
+/// that has room. A client that names the worker gives up when its
+/// `restart-grace` is spent.
+#[test]
+fn an_upload_its_worker_has_no_disk_for_is_retried() {
+    farm_ready();
+    let drv = instantiate("input", "nodiskup", &[]);
+    let store = format!("{}&restart-grace=1", direct(WORKER2));
+    let _lack = NoInodes::new();
+    let o = run_t(CLIENT, &["nix", "copy", "--to", &store, &drv], 60);
+    let out = o.combined();
+    assert!(
+        o.code != 0 && out.contains("out of space: ") && out.contains(", retrying"),
+        "{out}"
+    );
+}
+
 /// The balancer sends a request to the worker in its `x-nix-worker` header,
 /// for a system both workers build for and for one that nobody builds for.
 /// Any other worker would refuse the build as "not scheduled here".
