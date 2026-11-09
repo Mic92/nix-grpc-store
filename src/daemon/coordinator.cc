@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stop_token>
@@ -44,6 +45,7 @@
 #include "client/retry-pause.hh"
 #include "daemon-probe.hh"
 #include "keepalive.hh"
+#include "local-store.hh"
 #include "logfmt.hh"
 #include "metrics.hh"
 #include "nix_remote.grpc.pb.h"
@@ -380,6 +382,15 @@ void Coordinator::watchLocalDaemon(Builder & bld, const std::stop_token & stop)
     while (!wake.wait_for(lock, stop, every, [&] -> bool { return stop.stop_requested(); })) {
         askLocalDaemon(bld);
     }
+}
+
+auto Coordinator::room() const -> uint64_t
+{
+    struct statvfs vfs{};
+    if (statvfs(options.storeDir.c_str(), &vfs) != 0) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return LocalStore::room(vfs);
 }
 
 void Coordinator::tick()
