@@ -125,6 +125,9 @@ public:
     void setUnavailable(Unavailable why, bool holds);
     // `changed` hears whether the worker takes builds, now and on every change.
     void onAvailability(std::function<void(bool)> changed);
+    // Every publish to the cache reports how it went. The scheduler hears
+    // when that changes, see Load.publish_failing.
+    void published(bool works);
     // The `reason` label of nix_grpc_unavailable.
     [[nodiscard]] static constexpr auto name(Unavailable why) -> std::string_view
     {
@@ -156,6 +159,9 @@ private:
     // Reports the builds a client came for and forgets the Expects nobody
     // claimed. Only greet() sends it, so it never goes without the drain.
     auto hello() -> nix::remote::WorkerMsg;
+    // The builder's whole state, as every Load states it. Under
+    // unavailableMutex.
+    [[nodiscard]] auto load() const -> nix::remote::WorkerMsg;
 
     Config config;
     Metrics & metrics;
@@ -169,11 +175,12 @@ private:
     mutable nix::Sync<State> state;
     mutable nix::Sync<SendFn> sendFn;
     std::atomic<uint8_t> unavailable_{0};
-    // Orders the Load messages of concurrent setUnavailable() calls, and
-    // keeps them behind the Hello of their session.
+    // Orders the Load messages of concurrent changes, and keeps them behind
+    // the Hello of their session.
     std::mutex unavailableMutex;
     std::function<void(bool)> availability_;
     bool greeted_ = false;
+    std::atomic<bool> publishFailing_{false};
     static constexpr std::chrono::seconds expectTimeout{60};
     // How long a call waits for an Expect the scheduler has sent but this
     // worker has not read yet.
