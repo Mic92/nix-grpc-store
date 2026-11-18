@@ -188,6 +188,7 @@ auto Builder::hello() -> WorkerMsg
         hel->add_features(feat);
     }
     hel->set_max_jobs(config.maxJobs);
+    hel->set_publish_failing(publishFailing_);
     auto lck = state.lock();
     lck->newestExpect = 0; // a new session, maybe of a new scheduler, counts anew
     // A slot nobody claimed is dropped, not reported: the scheduler would
@@ -209,7 +210,7 @@ auto Builder::greet() -> bool
     WorkerMsgs msgs;
     *msgs.add_msgs() = hello();
     if (draining()) {
-        msgs.add_msgs()->mutable_load()->set_draining(true);
+        *msgs.add_msgs() = load();
     }
     greeted_ = send(msgs);
     return greeted_;
@@ -242,11 +243,29 @@ void Builder::setUnavailable(Unavailable why, bool holds)
     if (was == draining || !greeted_) {
         return;
     }
-    WorkerMsg msg;
-    msg.mutable_load()->set_draining(draining);
-    send(msg);
+    send(load());
     if (draining) {
         giveBack(takeUnclaimed([](const Expected &) -> bool { return true; }), nix::remote::Done::DRAINING);
+    }
+}
+
+auto Builder::load() const -> WorkerMsg
+{
+    WorkerMsg msg;
+    msg.mutable_load()->set_draining(draining());
+    msg.mutable_load()->set_publish_failing(publishFailing_);
+    return msg;
+}
+
+void Builder::published(bool works)
+{
+    std::scoped_lock const lock(unavailableMutex);
+    if (publishFailing_.exchange(!works) == !works) {
+        return;
+    }
+    logLine(LogLevel::info, {{"event", works ? "publishing" : "publish_failing"}});
+    if (greeted_) {
+        send(load());
     }
 }
 

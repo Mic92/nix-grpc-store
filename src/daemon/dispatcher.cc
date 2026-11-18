@@ -281,15 +281,28 @@ void Dispatcher::unwatchMembership(uint64_t watcher)
 void Dispatcher::membershipChangedLocked()
 {
     auto next = std::make_shared<Membership>();
+    // A name without a port is a builder behind a tunnel. The balancer
+    // finds it by that name and has nothing to dial.
+    auto const listed = [](const sched::Worker & wkr) -> bool { return wkr.up && wkr.addr.contains(':'); };
+    std::set<std::string_view> publishing;
     for (size_t wid = 0; wid < core.workerCount(); wid++) {
         const auto & wkr = core.worker(static_cast<sched::WorkerId>(wid));
-        // A name without a port is a builder behind a tunnel. The balancer
-        // finds it by that name and has nothing to dial.
-        if (!wkr.up || !wkr.addr.contains(':')) {
+        if (listed(wkr) && wkr.takesWork() && !wkr.faulty) {
+            publishing.insert(wkr.systems.begin(), wkr.systems.end());
+        }
+    }
+    for (size_t wid = 0; wid < core.workerCount(); wid++) {
+        const auto & wkr = core.worker(static_cast<sched::WorkerId>(wid));
+        if (!listed(wkr)) {
             continue;
         }
         for (const auto & system : wkr.systems) {
-            (*next)[system].push_back({.addr = wkr.addr, .draining = !wkr.takesWork()});
+            // A worker that cannot publish fails uploads and queries too: they
+            // go elsewhere while another worker of the system can take them,
+            // and to it otherwise, where the first that publishes lifts it.
+            // Builds still reach it, the balancer routes those by name.
+            bool const faulty = wkr.faulty && publishing.contains(system);
+            (*next)[system].push_back({.addr = wkr.addr, .draining = !wkr.takesWork() || faulty});
         }
     }
     {
@@ -769,7 +782,8 @@ void Dispatcher::onHello(Worker & worker, const nix::remote::Hello & hel)
          .systems = std::move(systems),
          .features = {hel.features().begin(), hel.features().end()},
          .maxJobs = hel.max_jobs(),
-         .running = std::move(running)},
+         .running = std::move(running),
+         .faulty = hel.publish_failing()},
         superseded);
     workers[*worker.id] = &worker;
     membershipChangedLocked();
@@ -863,6 +877,12 @@ void Dispatcher::workerMsgLocked(Worker & worker, const nix::remote::WorkerMsg &
         onDone(*worker.id, msg.done());
     } else if (msg.has_load()) {
         core.setDraining(*worker.id, msg.load().draining());
+        if (core.setFaulty(*worker.id, msg.load().publish_failing())) {
+            log(
+                LogLevel::info,
+                {{"event", msg.load().publish_failing() ? "publish_failing" : "publishing"},
+                 {"addr", core.worker(*worker.id).addr}});
+        }
         membershipChangedLocked();
         placeabilityChangedLocked();
     }
