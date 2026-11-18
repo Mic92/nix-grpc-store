@@ -1274,6 +1274,8 @@ struct Generation
     std::optional<takeover::Predecessor> predecessor;
     // Shutdown() since the takeover: GOAWAY, then it waits for the calls.
     std::thread goaway;
+    // Stopped at the takeover: our server takes none after it.
+    nixgrpc::tunnel::Tunnels * tunnels = nullptr;
     // A successor took the node over: drain like after a SIGTERM.
     bool handedOver = false;
 
@@ -1434,6 +1436,11 @@ void takeOverStep(
             logLine(LogLevel::info, {{"event", "takeover_failed"}, {"pid", peer}});
             resume(next, metrics);
             return;
+        }
+        // The idle tunnels close, so the balancer uses the successor's.
+        // First: the server, still running, took every tunnel it was handed.
+        if (gen.tunnels != nullptr) {
+            gen.tunnels->stop();
         }
         // New calls on our connections go to new ones, which the successor
         // accepts. Calls in flight here go on.
@@ -1756,6 +1763,9 @@ try {
     coord.start(*server);
     if (tunnelled && coord.builder) {
         startTunnels(tunnels, options, std::move(tunnelled), *coord.builder);
+        if (tunnels) {
+            gen.tunnels = &*tunnels;
+        }
     }
     announceReady(detached, gen);
 
