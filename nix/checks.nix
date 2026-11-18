@@ -87,6 +87,48 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
   };
 }
 // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+  # tests/lazy-plugin-test.cc on the installed dispatcher, opened through a
+  # symlink (as from a profile) that is switched to an install with a broken
+  # client after the plugin is loaded: the client must come from the output
+  # the plugin was mapped from. That client's entry calls a function nothing
+  # defines and is linked lazily, so only RTLD_NOW makes it the store's error,
+  # whose reason must name the client's file (as glibc and musl word it). Then:
+  # under another Nix version there is no store type; a plugin whose file is
+  # gone, or for which dladdr() fails (a preload shim), says so at open.
+  lazy-plugin =
+    pkgs.runCommandCC "nix-grpc-store-lazy-plugin"
+      {
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [ nixPackages.nix-store ];
+      }
+      ''
+        $CXX -std=c++23 -UNDEBUG -o lazy-plugin-test ${../tests/lazy-plugin-test.cc} \
+          $(pkg-config --cflags --libs nix-store) -ldl
+        versions=lib/nix/nix-grpc-store-versions/$(basename ${packages.default}/lib/nix/nix-grpc-store-versions/*)
+        mkdir -p other/lib/nix/plugins other/$versions
+        cp ${packages.default}/lib/nix/plugins/nix-grpc-store-loader.so other/lib/nix/plugins/
+        cp ${packages.default}/$versions/nix-grpc-store.so other/$versions/
+        echo 'void absent(void); void nix_grpc_store_open(void) { absent(); }' > client.c
+        $CC -shared -fPIC -Wl,-z,lazy -o other/$versions/nix-grpc-store-impl.so client.c
+        readelf -d other/$versions/nix-grpc-store-impl.so > dynamic
+        if grep NOW dynamic; then exit 1; fi
+        ln -s ${packages.plugin-dispatcher} current
+        export HOME=$TMPDIR NIX_STATE_DIR=$TMPDIR/state
+        ./lazy-plugin-test current/lib/nix/plugins/nix-grpc-store-loader.so current other
+        fails() { local status=0; "$@" 2> log || status=$?; echo "exit status $status"; [ $status = 1 ]; }
+        fails ./lazy-plugin-test other/lib/nix/plugins/nix-grpc-store-loader.so
+        grep "could not load '.*nix-grpc-store-impl.so': .*nix-grpc-store-impl.so: [[:alpha:]]" log
+        ./lazy-plugin-test other/lib/nix/plugins/nix-grpc-store-loader.so other-nix
+        cp other/$versions/nix-grpc-store.so gone.so
+        fails ./lazy-plugin-test ./gone.so gone
+        grep "could not resolve the plugin's own file: .*gone.so': [[:alpha:]]" log
+        echo 'int dladdr(const void *address, void *info) { return 0; }' > no-dladdr.c
+        $CC -shared -fPIC -o no-dladdr.so no-dladdr.c
+        fails env LD_PRELOAD=$PWD/no-dladdr.so ./lazy-plugin-test other/$versions/nix-grpc-store.so
+        grep "could not resolve the plugin's own file: dladdr() names no file" log
+        touch $out
+      '';
+
   sanitize-smoke = import ../tests/sanitize-smoke.nix {
     inherit pkgs;
     nix = nixPackages.nix-everything;
