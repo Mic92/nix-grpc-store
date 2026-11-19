@@ -282,8 +282,7 @@ public:
       return queryValidPathsRouted(paths, maybeSubstitute, {});
     }
 
-    // RemoteStore would tunnel this. One RPC, with a fallback to the
-    // client-side walk for servers without QueryMissing.
+    // RemoteStore would tunnel this. One RPC.
     auto queryMissing(const std::vector<DerivedPath> & targets)
         -> MissingPaths override;
 
