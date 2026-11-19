@@ -127,6 +127,11 @@ auto anyUnavailable() -> nixgrpc::RetryPolicy
     };
 }
 
+auto budgetOf(std::chrono::milliseconds budget) -> nixgrpc::RetryPolicy
+{
+    return {.retryable = anyUnavailable().retryable, .budget = [budget] -> std::chrono::milliseconds { return budget; }};
+}
+
 auto fetch(nixgrpc::NarFetcher & fetcher, const nix::StorePath & path) -> std::string
 {
     nix::StringSink sink;
@@ -146,6 +151,7 @@ auto fetchFails(nixgrpc::NarFetcher & fetcher, const nix::StorePath & path) -> b
 
 auto pathA() -> nix::StorePath { return {"00000000000000000000000000000000-a"}; }
 auto pathB() -> nix::StorePath { return {"11111111111111111111111111111111-b"}; }
+auto pathC() -> nix::StorePath { return {"22222222222222222222222222222222-c"}; }
 
 // A starved client misses the connect deadline once; the copy must survive.
 void connectFailureIsRetried()
@@ -184,6 +190,51 @@ void midStreamBreakRefetchesUntouchedPaths()
     auto const requests = fix.service.requests();
     assert(requests.size() == 2);
     assert(requests.at(1) == std::vector<std::string>{std::string(pathB().to_string())});
+}
+
+// A stream cut off later than the retry budget, twice, still gets the paths
+// it had not started: an attempt that delivered gets the budget anew.
+void lateCutsAreRetried()
+{
+    constexpr std::chrono::seconds budget{1};
+    Fixture fix([&](int, const auto & request, auto & writer) -> grpc::Status {
+        sendNar(writer, 0, narOf(request.paths(0)));
+        if (request.paths_size() == 1) {
+            return grpc::Status::OK;
+        }
+        std::this_thread::sleep_for(budget);
+        return {grpc::StatusCode::UNAVAILABLE, "Stream removed (Socket closed)"};
+    });
+    auto fetcher = fix.fetcher(budgetOf(budget));
+    fetcher->recordOrder({pathA(), pathB(), pathC()}, {{pathA(), 3}, {pathB(), 2}, {pathC(), 1}});
+
+    assert(fetch(*fetcher, pathA()) == narOf(std::string(pathA().to_string())));
+    assert(!fetchFails(*fetcher, pathB()));
+    assert(!fetchFails(*fetcher, pathC()));
+    assert(fix.service.calls() == 3);
+}
+
+// Attempts that deliver nothing get the budget once, from the first failure,
+// even one that came later than the budget. The server would deliver at call
+// `delivers`: a client that never gave up stops there.
+void unproductiveAttemptsEnd()
+{
+    constexpr std::chrono::seconds budget{1};
+    constexpr int delivers = 3;
+    Fixture fix([&](int call, const auto & request, auto & writer) -> grpc::Status {
+        if (call == 0) {
+            std::this_thread::sleep_for(budget);
+        }
+        if (call < delivers) {
+            return {grpc::StatusCode::UNAVAILABLE, "Stream removed (Socket closed)"};
+        }
+        sendNar(writer, 0, narOf(request.paths(0)));
+        return grpc::Status::OK;
+    });
+    auto fetcher = fix.fetcher(budgetOf(budget));
+
+    assert(fetchFails(*fetcher, pathA()));
+    assert(fix.service.calls() == 2);
 }
 
 void nonRetryableFailsAtOnce()
@@ -286,6 +337,8 @@ try {
     failedFetchIsRetried();
     connectFailureIsRetried();
     midStreamBreakRefetchesUntouchedPaths();
+    lateCutsAreRetried();
+    unproductiveAttemptsEnd();
     nonRetryableFailsAtOnce();
     rerecordedPathIsFetchedOnce();
     finishedSessionsGo();
