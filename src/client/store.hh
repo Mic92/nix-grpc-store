@@ -330,9 +330,7 @@ public:
     static constexpr int minReconnectBackoffMs = 2000;
     template<typename F>
     void retrying(const char * what, const F & attempt) {
-      // From the first failure, not the call's start: a long upload cut
-      // off late still gets the whole budget.
-      std::optional<nixgrpc::Backoff> backoff;
+      nixgrpc::Backoff backoff([this] -> std::chrono::milliseconds { return retryBudget(); });
       for (;;) {
         auto const status = attempt();
         checkInterrupt();
@@ -343,15 +341,12 @@ public:
           checkStatus(status, what);
           return;
         }
-        if (!backoff) {
-          backoff.emplace(retryBudget());
-        }
-        if (backoff->exhausted()) {
+        if (backoff.exhausted()) {
           checkStatus(status, what);
           return;
         }
         printError("%s: %s, retrying", config->authority.to_string(), firstLine(status.error_message()));
-        std::this_thread::sleep_for(backoff->next());
+        std::this_thread::sleep_for(backoff.next());
       }
     }
 
