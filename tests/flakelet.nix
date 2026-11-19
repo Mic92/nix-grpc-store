@@ -25,7 +25,7 @@ let
         roles = [ "builder" ];
         scheduler = "lb.example.org:443";
         listen = "[::]:50051";
-        maxJobs = 16;
+        maxJobs = 128;
         tls = {
           certFile = "/etc/farm/worker.crt";
           keyFile = "/run/secrets/worker.key";
@@ -65,7 +65,7 @@ assert host.config.users.users ? ${name};
 # defaults are left to the flakelet's revision
 assert !(entry.settings.daemon ? minFree);
 assert has "--scheduler lb.example.org:443";
-assert has "--max-jobs 16";
+assert has "--max-jobs 128";
 assert has "--tls-key /run/secrets/worker.key";
 assert has "--niks3 https://niks3.example.org";
 assert has "bin/niks3 push";
