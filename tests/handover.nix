@@ -59,6 +59,8 @@ pkgs.testers.runNixOSTest {
         trustClients = true;
         # The VM disk is small.
         minFree = "0";
+        # The first test fills the node with two builds.
+        maxJobs = 2;
         package = config.programs.nix-grpc-store.package;
         # The old process has to free the port for its successor.
         metricsListen = "127.0.0.1:9464";
