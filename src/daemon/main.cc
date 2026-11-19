@@ -876,8 +876,12 @@ public:
         if (wire->empty()) {
             return {grpc::StatusCode::UNAVAILABLE, "the build this call attached to did not finish, retry"};
         }
-        // Its result (a timeout, or no check) is not ours. Retrying after it finished builds anew.
-        if (shared.settings != settings) {
+        // Outputs are valid whatever limits built them, and Nix reuses them too. A failure (a
+        // timeout), a check, or another mode's result is not ours: retrying builds anew.
+        auto const mode = std::get<0>(settings);
+        bool const reusable = shared.built && mode == std::get<0>(shared.settings)
+                              && mode != static_cast<uint64_t>(nix::bmCheck);
+        if (shared.settings != settings && !reusable) {
             return {grpc::StatusCode::UNAVAILABLE, "the build this call attached to ran with other mode or limits, retry"};
         }
         if (!done.ParseFromString(*wire)) {

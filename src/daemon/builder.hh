@@ -48,8 +48,9 @@ struct Expected
         std::atomic<unsigned> attached{0};  // callers waiting in attach(); the build outlives its first caller for them
         bool finished = false;
         std::string resultWire; // BuildDerivationDone serialised
-        // Written before `finished`.
+        // The build mode and limits it ran with, and whether it built. Written before `finished`.
         std::array<uint64_t, 3> settings{};
+        bool built = false;
         LogSpill spill; // the owner's build log, replayed to whoever attaches
 
         // Owner only. Waking under the lock keeps an attacher that just
