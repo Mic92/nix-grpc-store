@@ -385,10 +385,10 @@ if build_server
   ))
 
   test('retry', executable('retry-test',
-    sources : ['tests/retry-test.cc'],
-    include_directories : [src_inc, include_directories('src/client')],
+    sources : ['tests/retry-test.cc', gen],
+    include_directories : [gen_inc, src_inc, include_directories('src/client')],
     cpp_args : ['-UNDEBUG'],
-    dependencies : [grpc_dep],
+    dependencies : common_deps,
   ))
 
   test('call', executable('call-test',

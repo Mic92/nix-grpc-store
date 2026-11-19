@@ -1,9 +1,16 @@
 // Which failures the client retries, and the backoff under a deadline.
 
 #include <cassert>
+#include <future>
+#include <string>
 
+#include <grpcpp/grpcpp.h>
+#include <grpcpp/security/credentials.h>
+#include <grpcpp/security/server_credentials.h>
 #include <grpcpp/support/status.h>
 
+#include "nix_remote.grpc.pb.h"
+#include "nix_remote.pb.h"
 #include "retry.hh"
 
 namespace {
@@ -46,11 +53,60 @@ void classifiesFarmErrors()
     assert(!nixgrpc::streamBroken(unavailable("Getting metadata from plugin failed with error: token file '/run/Stream removed/token' is empty or multi-line")));
 }
 
+// A server on which no handler ever takes QueryValidPaths.
+class StoreInfoOnly final : public nix::remote::NixRemote::WithAsyncMethod_QueryValidPaths<nix::remote::NixRemote::Service>
+{
+public:
+    auto StoreInfo(grpc::ServerContext * /*ctx*/, const nix::remote::StoreInfoRequest * /*request*/,
+                   nix::remote::StoreInfoReply * /*reply*/) -> grpc::Status override
+    {
+        return grpc::Status::OK;
+    }
+};
+
+// A daemon that exits idle or is stopped calls Shutdown(). A call that had
+// arrived but that no handler had taken yet never ran, so it is retried.
+void retriesACallNoHandlerTookAtShutdown()
+{
+    StoreInfoOnly service;
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service);
+    auto const queue = builder.AddCompletionQueue();
+    auto const server = builder.BuildAndStart();
+    assert(server);
+    auto const stub = nix::remote::NixRemote::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials()));
+    grpc::ClientContext ctx;
+    nix::remote::QueryValidPathsRequest const request;
+    nix::remote::QueryValidPathsReply reply;
+    std::promise<grpc::Status> ended;
+    stub->async()->QueryValidPaths(&ctx, &request, &reply,
+                                   [&ended](const grpc::Status & status) -> void { ended.set_value(status); });
+    // Same connection, so the server has the query once it answers this.
+    grpc::ClientContext infoCtx;
+    nix::remote::StoreInfoReply info;
+    assert(stub->StoreInfo(&infoCtx, nix::remote::StoreInfoRequest{}, &info).ok());
+
+    server->Shutdown();
+    auto const status = ended.get_future().get();
+    assert(status.error_code() == grpc::StatusCode::CANCELLED);
+    assert(nixgrpc::goneAway(status));
+
+    queue->Shutdown();
+    void * tag = nullptr;
+    bool okay = false;
+    while (queue->Next(&tag, &okay)) {
+    }
+}
+
 } // namespace
 
 auto main() -> int
 try {
     classifiesFarmErrors();
+    retriesACallNoHandlerTookAtShutdown();
     return 0;
 } catch (...) {
     return 1;
