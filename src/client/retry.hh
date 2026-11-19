@@ -64,8 +64,10 @@ inline auto goneAway(const grpc::Status & status) -> bool
     case grpc::StatusCode::UNAVAILABLE:
         return !credentialsFailed(status) && (transportError(msg) || !tlsRejected(msg));
     case grpc::StatusCode::CANCELLED:
-        // Empty: the daemon shut down before a handler took the call.
-        return msg.empty() || msg.contains("Cancelling all calls");
+        // A daemon shutting down or a peer that stopped reading, in whatever
+        // words gRPC uses. Our own cancel looks the same: callers rule it out
+        // first by the interrupt, the stop or the restart that caused it.
+        return true;
     default:
         return false;
     }
