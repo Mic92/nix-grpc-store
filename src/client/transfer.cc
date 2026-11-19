@@ -374,6 +374,7 @@ auto GrpcStore::topoSortPaths(const StorePathSet &paths) -> StorePaths {
   // client holds its info, Nix's sort reads it as absent without a round
   // trip, and Nix remembers that as it would the daemon's answer.
   auto const outer = std::exchange(sortAbsent, {.store = this, .paths = &absent});
+  debug("sorting %d paths, %d of them absent", paths.size(), absent.size());
   StorePaths sorted;
   try {
     sorted = Store::topoSortPaths(paths);
