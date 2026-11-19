@@ -180,6 +180,28 @@ fn two_clients_wanting_the_same_drv_build_it_once() {
     assert_eq!(attached() - before, 1);
 }
 
+/// A client attached to a build that ran with other limits takes its outputs,
+/// valid whatever limits built them, and does not ask the scheduler again.
+#[test]
+fn a_client_with_other_limits_takes_the_outputs_of_the_build_it_attached_to() {
+    farm_ready();
+    let before = attached();
+    spawn_build("limits1", "limits");
+    wait_building();
+    let (store, slow) = (envoy(), expr("SLOW"));
+    let mut other = vec!["systemd-run", "--unit", "limits2", "nix", "build"];
+    other.extend_from_slice(&["--store", &store, "--eval-store", "auto", "-f", &slow]);
+    other.extend_from_slice(&["--argstr", "tag", "limits", "--max-silent-time", "1200"]);
+    succeed(CLIENT, &other);
+    wait_attached(before);
+    release_slow();
+    wait_unit_done("limits1 limits2", 60);
+    for unit in ["limits1", "limits2"] {
+        assert_unit_success(unit);
+        assert_no_journal(CLIENT, unit, "asking the scheduler again");
+    }
+}
+
 #[test]
 fn timeout_and_max_silent_time_reach_the_builder() {
     farm_ready();
