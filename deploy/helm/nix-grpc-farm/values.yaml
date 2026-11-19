@@ -113,7 +113,8 @@ workerDefaults:
   # requiredSystemFeatures a worker has.
   features: []
   # Concurrent builds per worker. "auto" is one per CPU of the node, which
-  # nix counts without regard to the pod's CPU limit.
+  # nix counts without regard to the pod's CPU limit. At most 64, the
+  # image's build users.
   maxJobs: auto
   cores: 0
   # Below this the worker tells the scheduler to stop assigning to it.

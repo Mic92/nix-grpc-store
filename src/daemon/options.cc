@@ -39,7 +39,6 @@
 #include "logfmt.hh"
 #include "niks3-client.hh"
 #include "parse-int.hh"
-#include "scheduler.hh"
 #include "tunnel-protocol.hh"
 #include "tunnel.hh"
 #include "tunnels.hh"
@@ -297,8 +296,8 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
             options.extraSystems.emplace_back(next());
         } else if (arg == "--max-jobs") {
             auto jobs = parseInt<unsigned>(next());
-            if (!jobs || *jobs < 1 || *jobs > static_cast<unsigned>(sched::FreeIndex::maxSlots)) {
-                throw nix::Error("--max-jobs expects an integer in 1..%d", sched::FreeIndex::maxSlots);
+            if (!jobs || *jobs < 1) {
+                throw nix::Error("--max-jobs expects a positive integer");
             }
             options.maxJobs = *jobs;
         } else if (arg == "--lookup-threads") {
@@ -333,10 +332,7 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
         options.maxJobs = 0;
     } else {
         options.maxJobs = servable(
-            options.maxJobs != 0
-                ? options.maxJobs
-                : std::clamp(nixcompat::maxBuildJobs(), 1U, static_cast<unsigned>(sched::FreeIndex::maxSlots)),
-            options.socketPath);
+            options.maxJobs != 0 ? options.maxJobs : std::max(nixcompat::maxBuildJobs(), 1U), options.socketPath);
     }
     if (options.schedulerAddr.empty() && !options.scheduler) {
         throw nix::Error("--role builder without --scheduler has nobody to take work from");
