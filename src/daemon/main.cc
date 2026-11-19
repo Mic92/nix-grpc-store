@@ -991,8 +991,12 @@ public:
         if (wire->empty()) {
             return {grpc::StatusCode::UNAVAILABLE, "the build this call attached to did not finish, retry"};
         }
-        // Its result (a timeout, or no check) is not ours. Retrying after it finished builds anew.
-        if (shared.settings != settings) {
+        // Limits do not affect the outputs of a successful build. A failure may come from the
+        // other caller's limits, and a check must run itself.
+        auto const mode = std::get<0>(settings);
+        bool const reusable = shared.built && mode == std::get<0>(shared.settings)
+                              && mode != static_cast<uint64_t>(nix::bmCheck);
+        if (shared.settings != settings && !reusable) {
             return {grpc::StatusCode::UNAVAILABLE, "the build this call attached to ran with other mode or limits, retry"};
         }
         if (!done.ParseFromString(*wire)) {
