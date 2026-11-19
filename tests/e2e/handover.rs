@@ -166,13 +166,28 @@ fn logged(pid: &str, event: &str) -> bool {
     journal.contains(event)
 }
 
+// How many clients the scheduler behind the metrics port has; 0 while
+// nothing answers there.
+fn sched_clients() -> f64 {
+    let url = format!("http://127.0.0.1:{METRICS_PORT}/metrics");
+    let out = run_t(&["curl", "-sf", &url], STEP_SECS);
+    let count = out
+        .stdout
+        .lines()
+        .find_map(|l| l.strip_prefix(r#"nix_grpc_sched{kind="clients"} "#))
+        .and_then(|n| n.trim().parse().ok());
+    count.unwrap_or(0.0)
+}
+
 #[test]
 fn a_reload_hands_the_node_over_while_a_build_runs() {
     quick_build("warm");
     assert_eq!(unit_state(UNIT), "active");
+    // Two builds: every slot of the node is taken (tests/handover.nix).
     start_build("long");
-    let reasked = "event=assigned drv=.*-slow-long.drv";
-    let asked = journal_count(MACHINE, UNIT, reasked);
+    start_build("fill");
+    let placed = "event=assigned drv=.*-slow-long.drv";
+    let before = journal_count(MACHINE, UNIT, placed);
     let (old, new) = hand_over_to("specialisation/next");
     assert!(exe(&new).contains("nix-grpc-daemon-next"), "{}", exe(&new));
 
@@ -187,23 +202,36 @@ fn a_reload_hands_the_node_over_while_a_build_runs() {
     );
     assert_eq!(main_pid(), new, "the unit was restarted");
 
-    // The new generation takes a build while the first one still runs at
-    // the old one, and serves the metrics on the port the old one had.
-    quick_build("after");
-    assert_eq!(
-        unit_state("long"),
-        "active",
-        "the first build was over before the second, so the second proves nothing"
+    // The old scheduler sent its clients over: the new one, which serves
+    // the metrics on the port the old one had, has both.
+    retry(
+        STEP_SECS,
+        "the clients of the running builds came to the new scheduler",
+        || sched_clients() >= 2.0,
     );
-    assert!(!metrics(MACHINE, METRICS_PORT).is_empty());
 
-    // The old scheduler sent its client over: the new one is asked for the
-    // build that still runs at the old process.
-    wait_journal_above(UNIT, reasked, asked, STEP_SECS);
+    // They ask it for the builds that still run at the old process, and
+    // say so: those take no slot here, and the new generation takes a
+    // build while the old one runs as many as the node has slots.
+    quick_build("after");
+    for tag in ["long", "fill"] {
+        assert_eq!(
+            unit_state(tag),
+            "active",
+            "{tag} was over before the build after it, which then proves nothing"
+        );
+    }
+    assert_eq!(
+        journal_count(MACHINE, UNIT, placed),
+        before,
+        "the new scheduler placed a build that runs at the old process"
+    );
 
-    // The first build completes, once, and its output is valid.
-    release("long");
-    finished_once("long");
+    // Both builds complete, once, and their outputs are valid.
+    for tag in ["long", "fill"] {
+        release(tag);
+        finished_once(tag);
+    }
 
     // The old process goes once its build is over, and the new one sees it go.
     retry(STEP_SECS, "the old generation exited", || !alive(&old));
