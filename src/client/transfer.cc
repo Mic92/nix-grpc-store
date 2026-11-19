@@ -77,21 +77,12 @@ auto GrpcStore::queryMissing(const std::vector<DerivedPath> & targets)
     }
   }
   remote::QueryMissingReply reply;
-  bool unimplemented = false;
   if (request.targets_size() > 0 || producers.empty()) {
     retrying("QueryMissing", [&] -> grpc::Status {
       nixgrpc::Call call;
       reply.Clear();
-      auto const status = stub->QueryMissing(&call.ctx(), request, &reply);
-      unimplemented = status.error_code() == grpc::StatusCode::UNIMPLEMENTED;
-      return unimplemented ? grpc::Status::OK : status;
+      return stub->QueryMissing(&call.ctx(), request, &reply);
     });
-  }
-  if (unimplemented) {
-    // Deliberate: RemoteStore::queryMissing would tunnel, the generic
-    // Store walk works with native path queries.
-    // NOLINTNEXTLINE(bugprone-parent-virtual-call)
-    return Store::queryMissing(targets);
   }
   MissingPaths res;
   res.willBuild = std::move(producers);
