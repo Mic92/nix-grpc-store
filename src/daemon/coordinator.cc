@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -44,6 +45,7 @@
 #include "client/retry-pause.hh"
 #include "daemon-probe.hh"
 #include "keepalive.hh"
+#include "local-store.hh"
 #include "logfmt.hh"
 #include "metrics.hh"
 #include "nix_remote.grpc.pb.h"
@@ -266,6 +268,18 @@ void Coordinator::start(grpc::Server & server)
     auto & bld = *builder;
     askLocalDaemon(bld);
     probeThread = std::jthread([this, &bld](const std::stop_token & stop) -> void { watchLocalDaemon(bld, stop); });
+    // Placements nobody claims are settled from this store, each batch of
+    // asks on a connection of its own: one the nix-daemon never answers on
+    // is shut down at the bound (RemoteStore::shutdownConnections), which
+    // ends the ask. A store without connections has nothing to end.
+    bld.checkBuiltWith([uri = options.storeUri] -> Builder::Asker {
+        auto const store = LocalStore(uri).scoped();
+        return {
+            .ask = [store](const std::string & drv) -> std::optional<LocalStore::Outputs> {
+                return LocalStore::builtHereIn(*store, drv);
+            },
+            .end = [store] -> void { LocalStore::shutDown(*store); }};
+    });
     if (options.schedulerAddr.empty()) {
         bld.greet();
     } else {

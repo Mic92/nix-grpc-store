@@ -363,7 +363,7 @@ if build_server
     sources : ['tests/local-store-test.cc', gen],
     include_directories : [gen_inc, src_inc, include_directories('src/daemon')],
     dependencies : common_deps + [nix_store_dep, nix_util_dep],
-    cpp_args : ['-UNDEBUG'],
+    cpp_args : nix_compat_args + ['-UNDEBUG'],
   ))
 
   test('tunnel', executable('tunnel-test',
