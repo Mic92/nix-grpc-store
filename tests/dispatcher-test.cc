@@ -1,11 +1,14 @@
 // The Dispatcher driven through the calls its transports make, without gRPC.
 
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -337,7 +340,14 @@ struct Successor
         Dispatcher::Config{
             .defaultSystem = "x", .present = {}, .lookupThreads = 0, .nowMs = [this] -> double { return nowMs; }},
         metrics};
-    nixgrpc::Builder node{{.advertise = "n:1", .systems = {"x"}, .features = {}, .maxJobs = 1}, metrics};
+    nixgrpc::Clock::time_point clock = nixgrpc::Clock::now(); // the builder's
+    nixgrpc::Builder node{
+        {.advertise = "n:1",
+         .systems = {"x"},
+         .features = {},
+         .maxJobs = 1,
+         .now = [this] -> nixgrpc::Clock::time_point { return clock; }},
+        metrics};
     std::vector<std::string> expected; // what the new process's builder was told to expect
     std::shared_ptr<Dispatcher::Worker> session = disp.loopbackWorker([this](const nix::remote::SchedCmd & cmd) -> void {
         if (cmd.has_expect()) {
@@ -550,6 +560,38 @@ void aWantForAPlacedBuildEndsWhatItsClientSaidBefore()
     assert((suc.expected == std::vector<std::string>{"b.drv", "a.drv", "a.drv"}));
 }
 
+// A client that does not say where its build runs: a.drv is placed here for
+// nobody to claim and holds the node's one slot. The old process has built
+// it into the node's store: once the placement is unclaimed for longer
+// than the builder waits for a call, the builder finishes it as BUILT
+// (Builder::checkBuiltWith), and the slot goes to b.drv while the client
+// still waits for its build at the old process.
+void aPlacementNobodyClaimsWhoseOutputsTheNodeHasFreesItsSlot()
+{
+    Successor suc(false);
+    suc.node.checkBuiltWith(
+        [] -> nixgrpc::Builder::Asker {
+            return {
+                .ask = [](const std::string & drv) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
+                    if (drv == "a.drv") {
+                        return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/22222222222222222222222222222222-a", 1}};
+                    }
+                    return std::nullopt;
+                },
+                .end = [] -> void {}};
+        },
+        [](const auto & task) -> void { task(); }); // asked at once, on this thread
+    suc.flush();
+    assert(suc.expected == std::vector<std::string>{"a.drv"});
+    suc.clock += nixgrpc::Builder::unclaimedFor();
+    suc.node.tick();
+    assert(suc.expected == std::vector<std::string>{"a.drv"} && suc.node.holding() == 1);
+    suc.clock += nixgrpc::Clock::duration{1}; // one tick of the clock
+    suc.node.tick();
+    assert(std::holds_alternative<nixgrpc::exec::state::Running>(suc.exe.at(suc.jobA)));
+    assert((suc.expected == std::vector<std::string>{"a.drv", "b.drv"}));
+}
+
 } // namespace
 
 auto main() -> int
@@ -571,6 +613,7 @@ try {
     loopbackWorkerMayAnswerACommand();
     endOfADroppedSessionKeepsTheNewOne();
     dropPlacesItsWorkElsewhere();
+    aPlacementNobodyClaimsWhoseOutputsTheNodeHasFreesItsSlot();
     return 0;
 } catch (std::exception &) {
     return 1;

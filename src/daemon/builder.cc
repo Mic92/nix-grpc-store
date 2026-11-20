@@ -5,11 +5,13 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -278,14 +280,161 @@ auto Builder::send(const WorkerMsg & msg) const -> bool
     return cur && cur(msg);
 }
 
+void Builder::checkBuiltWith(NewAsker asker, Spawn spawnWith)
+{
+    newAsker = std::move(asker);
+    spawn = std::move(spawnWith);
+}
+
+void Builder::detached(std::function<void()> task)
+{
+    std::thread(std::move(task)).detach();
+}
+
+// A placement nobody claimed for expectTimeout is given back, unless this
+// node's store has its outputs, all of them: then its build ran on this
+// node outside this process, as one of a predecessor's for a client that
+// never calls here. Finished as BUILT, it is not placed again, and it frees
+// its slot. A call that late finds no placement either way (docs/farm.md,
+// Upgrade a single node). The store is asked off this thread, one batch at
+// a time, and waited for as long as the call was: a placement it has not
+// answered for by then is given back, and an ask still out is ended.
+auto Builder::dueForStore(const Expected & ent, Clock::time_point now) -> bool
+{
+    return !ent.claimed && now - ent.since > expectTimeout;
+}
+
+void Builder::askBuiltHere(Clock::time_point now)
+{
+    std::vector<std::pair<std::string, uint64_t>> toAsk;
+    {
+        std::scoped_lock const lock(asks->mutex);
+        if (!asks->inFlight) {
+            auto lck = state.lock();
+            for (const auto & [drv, ent] : lck->expected) {
+                if (dueForStore(ent, now) && !asks->answers.contains(ent.assignId)) {
+                    toAsk.emplace_back(drv, ent.assignId);
+                }
+            }
+            asks->inFlight = !toAsk.empty();
+            asks->ended = false;
+        }
+    }
+    if (toAsk.empty()) {
+        return;
+    }
+    auto asker = newAsker();
+    {
+        std::scoped_lock const lock(asks->mutex);
+        asks->end = std::move(asker.end);
+    }
+    spawn([ask = std::move(asker.ask), shared = asks, toAsk = std::move(toAsk)] mutable -> void {
+        // A failed ask ends its batch, so a batch holds one connection at
+        // most (the one `end` shuts down); what it did not answer is asked
+        // in the next batch.
+        for (const auto & [drv, assignId] : toAsk) {
+            try {
+                if (std::scoped_lock const lock(shared->mutex); shared->ended) {
+                    break;
+                }
+                auto outputs = ask(drv);
+                std::scoped_lock const lock(shared->mutex);
+                shared->answers.insert_or_assign(assignId, std::move(outputs));
+            } catch (const std::exception & err) {
+                logLine(LogLevel::info, {{"event", "built_here_failed"}, {"drv", drv}, {"error", err.what()}});
+                break;
+            }
+        }
+        // Over: `end` and the store go under the lock endAsk calls it under.
+        std::scoped_lock const lock(shared->mutex);
+        shared->inFlight = false;
+        shared->end = nullptr;
+        ask = nullptr;
+    });
+}
+
+void Builder::settleBuiltHere(Clock::time_point now)
+{
+    struct Settled
+    {
+        decltype(State::expected)::node_type held;
+        std::optional<Outputs> outputs;
+    };
+    std::vector<Settled> settled;
+    bool overdue = false;
+    {
+        std::scoped_lock const lock(asks->mutex);
+        auto lck = state.lock();
+        std::vector<std::string> settling;
+        for (const auto & [drv, ent] : lck->expected) {
+            if (dueForStore(ent, now)) {
+                settling.push_back(drv);
+            }
+        }
+        for (const auto & drv : settling) {
+            auto & ent = lck->expected.at(drv);
+            if (auto const answer = asks->answers.find(ent.assignId); answer != asks->answers.end()) {
+                auto outputs = std::move(answer->second);
+                settled.push_back({.held = lck->expected.extract(drv), .outputs = std::move(outputs)});
+            } else if (now - ent.since > expectTimeout + expectTimeout) {
+                settled.push_back({.held = lck->expected.extract(drv), .outputs = std::nullopt});
+                overdue = true;
+            }
+        }
+        // The rest are for placements claimed or placed anew meanwhile.
+        asks->answers.clear();
+    }
+    if (overdue) {
+        endAsk();
+    }
+    for (auto & [held, outputs] : settled) {
+        auto const & drv = held.key();
+        auto const assignId = held.mapped().assignId;
+        try {
+            if (outputs) {
+                sendDone(drv, assignId, nix::remote::Done::BUILT, *outputs);
+            } else {
+                sendDone(drv, assignId, nix::remote::Done::GIVEN_BACK, {}, nix::remote::Done::UNREACHABLE);
+            }
+            metrics.event(outputs ? "expect_built_here" : "give_back");
+        } catch (const std::exception & err) {
+            // Not sent: held as before, for the next round, unless placed anew.
+            logLine(LogLevel::info, {{"event", "built_here_failed"}, {"drv", drv}, {"error", err.what()}});
+            state.lock()->expected.insert(std::move(held));
+        }
+    }
+}
+
+// The ask still out is past its bound: it returns, and its batch asks no
+// more. Its thread ends with it. `end` runs under the lock the ask's thread
+// clears it under, so it never runs on a batch that is over. It takes the
+// store's own lock only, never this one.
+void Builder::endAsk()
+{
+    std::scoped_lock const lock(asks->mutex);
+    if (!asks->inFlight || asks->ended) {
+        return;
+    }
+    asks->ended = true;
+    if (asks->end) {
+        asks->end();
+    }
+}
+
 void Builder::tick()
 {
     const auto now = config.now();
     // While draining, also what an Expect racing setUnavailable() left behind.
     bool const draining = this->draining();
     giveBack(
-        takeUnclaimed([&](const Expected & ent) -> bool { return draining || now - ent.since > expectTimeout; }),
+        takeUnclaimed([&](const Expected & ent) -> bool {
+            return draining || (!newAsker && now - ent.since > expectTimeout);
+        }),
         draining ? nix::remote::Done::DRAINING : nix::remote::Done::UNREACHABLE);
+    if (newAsker) {
+        askBuiltHere(now);
+        settleBuiltHere(now);
+    }
 }
 
 } // namespace nixgrpc
