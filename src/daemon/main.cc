@@ -1404,6 +1404,11 @@ try {
     if (options.sandbox) {
         nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty()));
     }
+    // How long Shutdown() waits for handlers stuck in nix, and a crash for
+    // the stderr writer.
+    static constexpr std::chrono::seconds shutdownGrace{5};
+    // Not before the sandbox, which refuses to apply once a second thread runs.
+    nixgrpc::startStderrWriter(shutdownGrace);
     if (listenFds.empty() && options.idleTimeout) {
         // Nobody would restart us on the next connection.
         throw nix::Error("--idle-timeout requires systemd socket activation");
@@ -1510,10 +1515,10 @@ try {
     }
     coord.restarting();
     // Shutdown() then waits for handlers stuck in nix. Clients already got CANCELLED.
-    static constexpr std::chrono::seconds shutdownGrace{5};
     std::thread([] -> void {
         std::this_thread::sleep_for(shutdownGrace + std::chrono::seconds(1));
         nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "shutdown_forced"}});
+        nixgrpc::flushLog();
         std::_Exit(0);
     }).detach();
     server->Shutdown(std::chrono::system_clock::now() + shutdownGrace);
@@ -1525,8 +1530,12 @@ try {
     tunnels.reset();
     return 0;
 } catch (const std::exception & err) {
-    // Formatting or logging could itself throw and escape main; use plain
-    // C stdio which cannot.
+    // After the lines logged before it. Formatting or logging could itself
+    // throw and escape main; use plain C stdio which cannot.
+    try {
+        nixgrpc::flushLog();
+    } catch (...) { // NOLINT(bugprone-empty-catch): the error is written all the same
+    }
     static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
     static_cast<void>(std::fputs(err.what(), stderr));
     static_cast<void>(std::fputc('\n', stderr));
