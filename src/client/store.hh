@@ -279,7 +279,9 @@ private:
 public:
     auto queryValidPaths(const StorePathSet & paths, SubstituteFlag maybeSubstitute)
         -> StorePathSet override {
-      return queryValidPathsRouted(paths, maybeSubstitute, {});
+      // For our session: a worker keeps what it answers present, such as
+      // the inputs a build's plan leaves out.
+      return queryValidPathsRouted(paths, maybeSubstitute, {{"x-nix-session", session}});
     }
 
     // RemoteStore would tunnel this. One RPC, with a fallback to the
