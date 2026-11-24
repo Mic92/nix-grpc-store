@@ -8,14 +8,19 @@
 #include <cstdint>
 #include <exception>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "dispatcher.hh"
+#include "executor.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
 
@@ -448,6 +453,129 @@ void aClientsMessagesAreAppliedInTheirOrder()
     disp.workerGone(worker);
 }
 
+// The client's executor and a scheduler that does not keep one client's
+// messages in order, joined as the client joins them. Such a scheduler
+// applies a stream message without a Want before it reads the next one, but
+// two messages with Wants in either order: here the test applies the later
+// first. A job that bounced while a more urgent one took its thread is
+// cancelled and wanted again in the next message; that Want must not be
+// applied before the Cancel, or the job is left wanted without an entry.
+void aCancelIsNotPassedByALaterWant()
+{
+    using nixgrpc::exec::Executor;
+    using nixgrpc::exec::JobId;
+    Farm farm;
+    std::map<std::string, uint64_t> ids; // the assignment of each Expect
+    Dispatcher::Worker only{
+        .send = [&](const nix::remote::SchedCmd & cmd) -> bool {
+            if (cmd.has_expect()) {
+                ids[cmd.expect().drv_path()] = cmd.expect().assign_id();
+            }
+            return true;
+        },
+        .abort = [] -> void {},
+        .id = {}};
+    farm.hello(only, "w:1");
+
+    Executor exe({.threads = 2, .rescheduleRetries = Executor::defaultRescheduleRetries, .keepGoing = true});
+    const std::vector<std::string> names{"other.drv", "slow.drv", "urgent.drv"};
+    auto const other = exe.add(5, {});
+    auto const slow = exe.add(1, {});
+    std::vector<nix::remote::Assigned> inbox;
+    auto const client = farm.disp.connectClient(
+        [&](const nix::remote::SchedMsg & msg) -> bool {
+            if (msg.has_assigned()) {
+                inbox.push_back(msg.assigned());
+            }
+            return true;
+        },
+        [] -> void {});
+    auto const answers = [&] -> void {
+        for (auto const & asg : std::exchange(inbox, {})) {
+            for (JobId jid = 0; jid < names.size(); jid++) {
+                if (names.at(jid) == asg.drv_path()) {
+                    exe.onAssigned(jid, {.addr = asg.worker_addr(), .assignId = asg.assign_id(), .system = {}});
+                }
+            }
+        }
+    };
+    auto const apply = [&](const nix::remote::ClientMsgs & msgs) -> void {
+        farm.disp.clientMsgs(client, msgs);
+        answers();
+    };
+    // One stream message per batch; those with Wants wait in `late`. As the
+    // client, a flush takes two batches (Cancels, then Wants); none is left.
+    std::vector<nix::remote::ClientMsgs> late;
+    auto const flush = [&] -> void {
+        for (int call = 0; call < 2; call++) {
+            auto const part = exe.takeBatch();
+            nix::remote::ClientMsgs msgs;
+            for (auto const jid : part.cancels) {
+                msgs.add_msgs()->mutable_cancel()->set_drv_path(names.at(jid));
+            }
+            for (auto const jid : part.wants) {
+                auto * want = msgs.add_msgs()->mutable_want();
+                want->set_drv_path(names.at(jid));
+                want->set_system("x");
+            }
+            if (part.wants.empty()) {
+                apply(msgs);
+            } else {
+                late.push_back(msgs);
+            }
+        }
+        auto const rest = exe.takeBatch();
+        assert(rest.wants.empty() && rest.cancels.empty());
+    };
+    auto const applyLate = [&] -> void {
+        for (auto const & msgs : std::views::reverse(late)) {
+            apply(msgs);
+        }
+        late.clear();
+    };
+    auto const ends = [&](const std::string & drv, nix::remote::Done::Outcome outcome) -> void {
+        nix::remote::WorkerMsgs msgs;
+        auto * done = msgs.add_msgs()->mutable_done();
+        done->set_drv_path(drv);
+        done->set_assign_id(ids.at(drv));
+        done->set_outcome(outcome);
+        farm.disp.workerMsgs(only, msgs);
+        answers();
+    };
+
+    exe.connected();
+    flush();
+    applyLate(); // other and slow are placed
+    assert(exe.next() && exe.next());
+    farm.want("q1.drv"); // another client's builds wait for a slot
+    farm.want("q2.drv");
+    exe.add(3, {}); // urgent
+    // slow's stream breaks: the worker ends the build, the slot goes on.
+    ends("slow.drv", nix::remote::Done::CANCELLED);
+    exe.bounced(slow, nixgrpc::exec::Clock::now());
+    flush(); // the urgent job takes the free thread
+    ends("other.drv", nix::remote::Done::BUILT);
+    exe.finished(other, true);
+    flush(); // a thread is free for slow again
+    applyLate();
+    ends("q1.drv", nix::remote::Done::BUILT);
+    ends("q2.drv", nix::remote::Done::BUILT);
+    for (int round = 0; round < 4; round++) {
+        auto const work = exe.next();
+        if (!work) {
+            break;
+        }
+        ends(names.at(work->first), nix::remote::Done::BUILT);
+        exe.finished(work->first, true);
+        flush();
+        applyLate();
+    }
+    const auto * done = std::get_if<nixgrpc::exec::state::Done>(&exe.at(slow));
+    assert(done != nullptr && done->succeeded);
+    farm.disp.clientGone(client);
+    farm.disp.workerGone(only);
+}
+
 } // namespace
 
 auto main() -> int
@@ -464,6 +592,7 @@ try {
     dropPlacesItsWorkElsewhere();
     aMessageThatFailsLeavesTheQueue();
     aClientsMessagesAreAppliedInTheirOrder();
+    aCancelIsNotPassedByALaterWant();
     return 0;
 } catch (std::exception &) {
     return 1;
