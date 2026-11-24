@@ -255,11 +255,10 @@ pub fn wait_for_unit(node: Node, unit: &str) {
 }
 
 pub fn wait_for_open_port(node: Node, port: u16) {
-    wait_until_succeeds(
-        node,
-        &["bash", "-c", &format!(": < /dev/tcp/127.0.0.1/{port}")],
-        60,
-    );
+    // Not a connect: on loopback it can self-connect to an ephemeral port
+    // nothing listens on.
+    let listening = format!("ss -Hltn 'sport = :{port}' | grep -q .");
+    wait_until_succeeds(node, &["bash", "-c", &listening], 60);
 }
 
 pub fn unit_state(node: Node, unit: &str) -> String {
