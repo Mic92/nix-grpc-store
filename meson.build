@@ -353,6 +353,16 @@ if build_server
     cpp_args : ['-UNDEBUG'],
   ))
 
+  # It reads its tasks' states from /proc and holds glibc's time-zone lock.
+  if host_machine.system() == 'linux'
+    test('log-time', executable('log-time-test',
+      sources : ['tests/log-time-test.cc'],
+      include_directories : [src_inc],
+      dependencies : [grpc_dep, threads_dep],
+      cpp_args : ['-UNDEBUG'],
+    ))
+  endif
+
   test('push', executable('push-test',
     sources : ['tests/push-test.cc'],
     include_directories : [src_inc, include_directories('src/daemon')],

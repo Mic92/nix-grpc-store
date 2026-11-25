@@ -65,6 +65,7 @@ stdenv.mkDerivation {
         ../../tests/acl-test.cc
         ../../tests/build-log-test.cc
         ../../tests/xfcc-test.cc
+        ../../tests/log-time-test.cc
         ../../tests/sbpl-test.cc
         ../../tests/sandbox-test.cc
         ../../tests/log-spill-test.cc
