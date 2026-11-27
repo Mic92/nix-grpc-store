@@ -245,7 +245,7 @@ auto opaquePaths(Store & build, std::size_t count) -> std::vector<DerivedPath>
         if (idx % 2 == 0) {
             add(build, path);
         }
-        targets.push_back(DerivedPath::Opaque{path});
+        targets.emplace_back(DerivedPath::Opaque{path});
     }
     return targets;
 }
@@ -363,9 +363,9 @@ auto topoSortAbsent(const ClientArgs & args, Graph & graph, Store & build, std::
     auto const grpc = openStore("grpc://" + args.target + "?insecure=true");
     auto const sorted = grpc->topoSortPaths(asked);
     auto const found = std::ranges::count_if(asked, [&grpc](const StorePath & path) -> bool { return finds(*grpc, path); });
-    auto const at = [&sorted](const StorePath & path) -> StorePaths::const_iterator { return std::ranges::find(sorted, path); };
+    auto const position = [&sorted](const StorePath & path) -> StorePaths::const_iterator { return std::ranges::find(sorted, path); };
     std::cout << "SORTED " << sorted.size() << " of " << asked.size() << ", FOUND " << found << "\n";
-    return StorePathSet(sorted.begin(), sorted.end()) == asked && found == 2 && at(high) < at(low) ? 0 : differ;
+    return StorePathSet(sorted.begin(), sorted.end()) == asked && found == 2 && position(high) < position(low) ? 0 : differ;
 }
 
 // While the grpc store sorts a path its prefetch found absent, the path
