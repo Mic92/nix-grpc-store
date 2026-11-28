@@ -9,6 +9,13 @@ bandwidth.
 
 What gRPC changes compared to `ssh-ng://`:
 
+  * It scales to a build farm and has run on clusters of 400 to 500
+    machines. Point `builders =` or `--store` at a `grpc://` address and
+    the daemons behind it spread the derivations over all nodes, like
+    Hydra's queue runner but for any Nix client and without a database.
+    A free slot goes to the user with the fewest builds running, so
+    small builds get through while a large one is queued. See
+    [docs/farm.md](docs/farm.md).
   * `nix copy` tolerates latency. An RPC batches the path queries for a
     whole closure, and each connection downloads its NARs as a
     server-driven stream after one request. Copying 200 small paths at
@@ -26,13 +33,6 @@ What gRPC changes compared to `ssh-ng://`:
   * All traffic is zstd-compressed. A batch of paths shares a zstd
     stream, so the compression window spans all its NARs. ssh's optional
     zlib made the benchmark below slower.
-  * It scales to a build farm and has run on clusters of 400 to 500
-    machines. Point `builders =` or `--store` at a `grpc://` address and
-    the daemons behind it spread the derivations over all nodes, like
-    Hydra's queue runner but for any Nix client and without a database.
-    A free slot goes to the user with the fewest builds running, so
-    small builds get through while a large one is queued. See
-    [docs/farm.md](docs/farm.md).
 
 It is a full replacement for `ssh-ng://`. The gRPC layer is a thin
 tunnel to the `nix-daemon` on the other side, with dedicated RPCs for
