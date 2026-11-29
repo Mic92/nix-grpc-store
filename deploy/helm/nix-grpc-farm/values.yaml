@@ -15,6 +15,13 @@ niks3:
   # other's outputs from it. Clients use the same cache, possibly by another name.
   cacheURL: ""
   publicKeys: []
+  # Where more of the cache's public keys come from, separated by spaces: a
+  # container env's valueFrom, such as
+  #   {secretKeyRef: {name: niks3-signing, key: public_key}}
+  # for a signing key made outside the chart, whose public half is kept
+  # beside it. At least one of publicKeys and this is required. A changed
+  # Secret or ConfigMap reaches a worker when its pod restarts.
+  publicKeysFrom: {}
   pushFlags: [] # extra `niks3 push` flags, e.g. [--max-concurrent-uploads, "8"]
   auth:
     # Secret with key `token`, or
@@ -140,6 +147,9 @@ workerDefaults:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  # PriorityClass of the group's pods, e.g. so they schedule before, or
+  # preempt, the batch jobs that share their nodes.
+  priorityClassName: ""
   spread: true # prefer one pod per node, "required" to insist, false to turn off
   podAnnotations: {}
   # Node port for a balancer that cannot reach pod IPs.
@@ -175,6 +185,7 @@ scheduler:
   nodeSelector: {}
   tolerations: []
   affinity: {} # replaces the default anti-affinity between replicas
+  priorityClassName: ""
   podAnnotations: {}
   extraArgs: []
 
@@ -224,6 +235,11 @@ lb:
   # tls.clientCA.
   tunnel:
     enabled: false
+    # Systems that only tunnelled builders build for, e.g. [x86_64-linux].
+    # Path queries and uploads for these systems are sent to such a builder
+    # instead of the default group. Systems of this release's own worker
+    # groups are ignored here.
+    systems: []
     # One Service per balancer replica, <release>-nix-grpc-farm-lb-<i>, on
     # this port. Builders outside the cluster need the address of each.
     port: 9443
@@ -238,6 +254,7 @@ lb:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  priorityClassName: ""
   spread: true # as workerDefaults.spread
   podAnnotations: {}
 

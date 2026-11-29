@@ -189,6 +189,15 @@ def test_runtime_class_is_set_only_on_request() -> None:
     assert pod("runtime-class", "worker-x86")["runtimeClassName"] == "cgroup-writable"
 
 
+def test_priority_class_is_set_per_component_and_group_only_on_request() -> None:
+    for name in ("worker-x86", "worker-arm", "scheduler-0", "lb"):
+        assert "priorityClassName" not in pod("default", name)
+    assert pod("priority-class", "worker-x86")["priorityClassName"] == "builds"
+    assert pod("priority-class", "worker-arm")["priorityClassName"] == "arm-builds"
+    assert pod("priority-class", "scheduler-0")["priorityClassName"] == "farm"
+    assert pod("priority-class", "lb")["priorityClassName"] == "farm"
+
+
 @pytest.mark.parametrize("name", ["default", "cert-manager", "in-cluster"])
 def test_worker_is_not_ready_once_its_nix_daemon_container_died(name: str) -> None:
     probe = container(name, "worker-x86", "nix-grpc-daemon")["readinessProbe"]
@@ -260,6 +269,21 @@ def test_envoy_config_with_tunnels_is_that_of_the_nixos_module() -> None:
     nixos = json.loads((RENDERS / "envoy-nixos-tunnel.json").read_text())
     assert normalized(envoy("tunnel")) == normalized(nixos)
     assert envoy("tunnel")["bootstrap_extensions"] == nixos["bootstrap_extensions"]
+
+
+def test_store_queries_reach_a_system_that_only_tunnelled_builders_offer() -> None:
+    farm = named(envoy("tunnel")["static_resources"]["listeners"], "farm")
+    manager = dig(farm, "filter_chains", 0, "filters", 0, "typed_config")
+    routes = manager["route_config"]["virtual_hosts"][0]["routes"]
+    through_tunnels = [
+        header["string_match"]["exact"]
+        for route in routes
+        if dig(route, "route", "cluster") == "tunnelled-system"
+        for header in route["match"]["headers"]
+        if header["name"] == "x-nix-system"
+    ]
+    # aarch64-linux has a worker group, so it gets no tunnel route.
+    assert through_tunnels == ["riscv64-linux"]
 
 
 def test_every_balancer_replica_has_an_address_for_tunnels() -> None:
@@ -463,6 +487,24 @@ def test_long_streams_are_not_capped_at_envoys_default() -> None:
 def test_worker_settings_reach_nix_daemon() -> None:
     conf = pick("default", "ConfigMap", "-worker-x86")["data"]["farm.conf"]
     assert "build-dir = /build" in conf.splitlines()
+
+
+def test_public_keys_from_a_secret_reach_both_nix_daemons() -> None:
+    for which in ("nix-daemon", "nix-grpc-daemon"):
+        env = container("public-keys-from", "worker-x86", which)["env"]
+        keys = named(env, "NIKS3_PUBLIC_KEYS")
+        assert dig(keys, "valueFrom") == {
+            "secretKeyRef": {"name": "niks3-signing", "key": "public_key"},
+        }
+        names = [var["name"] for var in env]
+        # $(VAR) expands only variables defined before it.
+        assert names.index("NIKS3_PUBLIC_KEYS") < names.index("NIX_CONFIG")
+        assert named(env, "NIX_CONFIG")["value"] == (
+            "extra-trusted-public-keys = $(NIKS3_PUBLIC_KEYS)"
+        )
+    for which in ("nix-daemon", "nix-grpc-daemon"):
+        env = container("default", "worker-x86", which)["env"]
+        assert named(env, "NIX_CONFIG") is None
 
 
 def test_changed_upstream_cache_rolls_the_workers() -> None:

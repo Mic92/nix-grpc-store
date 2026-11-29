@@ -113,11 +113,29 @@ let
   };
   # Builders elsewhere connect to the balancer and get their builds over
   # that connection.
-  valuesTunnel = lib.recursiveUpdate values { lb.tunnel.enabled = true; };
+  valuesTunnel = lib.recursiveUpdate values {
+    lb.tunnel = {
+      enabled = true;
+      systems = tunnelSystems;
+    };
+  };
+  # riscv64-linux has no worker group, aarch64-linux has one.
+  tunnelSystems = [
+    "riscv64-linux"
+    "aarch64-linux"
+  ];
   # Such builders, in a cluster of their own.
   valuesTunnelled = lib.recursiveUpdate values {
     scheduler.external = "farm.example.com:50051";
     workers.x86.tunnel.balancers = [ "farm.example.com:9443" ];
+  };
+  # The cache's public key from a Secret, and none in the values.
+  valuesPublicKeysFrom = lib.recursiveUpdate values {
+    niks3.publicKeys = [ ];
+    niks3.publicKeysFrom.secretKeyRef = {
+      name = "niks3-signing";
+      key = "public_key";
+    };
   };
   # A Secret mounted into the build container of every group.
   valuesExtraVolumes = lib.recursiveUpdate values {
@@ -146,6 +164,10 @@ let
       inherit values;
       set = "sandbox.runtimeClassName=cgroup-writable";
     };
+    priority-class = {
+      inherit values;
+      set = "workerDefaults.priorityClassName=builds,workers.arm.priorityClassName=arm-builds,scheduler.priorityClassName=farm,lb.priorityClassName=farm";
+    };
     other-upstream-cache = {
       inherit values;
       set = "upstreamCaches.urls={https://other}";
@@ -163,6 +185,7 @@ let
       inherit values;
       set = "workerDefaults.store.hostPath=/mnt/local/nix/";
     };
+    public-keys-from.values = valuesPublicKeysFrom;
   }
   // lib.listToAttrs (
     lib.imap0 (idx: extra: {
@@ -264,7 +287,12 @@ pkgs.runCommand "nix-grpc-farm-helm-check"
     mkdir renders
     ${lib.concatStrings (lib.mapAttrsToList render renders)}
     cp ${nixosJson { }} renders/envoy-nixos.json
-    cp ${nixosJson { listen = "[::]:9443"; }} renders/envoy-nixos-tunnel.json
+    cp ${
+      nixosJson {
+        listen = "[::]:9443";
+        systems = tunnelSystems;
+      }
+    } renders/envoy-nixos-tunnel.json
     pytest -vv -p no:cacheprovider ${./helm_test.py}
     touch $out
   ''
