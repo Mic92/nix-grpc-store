@@ -23,7 +23,7 @@ void aLogDoesNotWaitForTheChild()
     gate.create();
     // The child inherits the read side: startProcess passes on what is not
     // close-on-exec. The `:` keeps the shell, and with it the ack pipe.
-    assert(fcntl(gate.readSide.get(), F_SETFD, 0) != -1); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    assert(fcntl(gate.readSide.get(), F_SETFD, 0) != -1); // NOLINT(cppcoreguidelines-pro-type-vararg,misc-include-cleaner): its header differs per platform
     nixgrpc::PushProcess push(
         {"sh", "-c", "read -r _ < /dev/fd/" + std::to_string(gate.readSide.get()) + "; cat > /dev/null; :"});
     ::alarm(room);
