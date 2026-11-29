@@ -20,6 +20,7 @@
 namespace nixgrpc {
 
 using nix::remote::WorkerMsg;
+using nix::remote::WorkerMsgs;
 
 Builder::Builder(Config config, Metrics & metrics)
     : config(std::move(config))
@@ -204,16 +205,15 @@ auto Builder::hello() -> WorkerMsg
 auto Builder::greet() -> bool
 {
     std::scoped_lock const lock(unavailableMutex);
-    if (!send(hello())) {
-        return false;
-    }
-    greeted_ = true;
+    // One message, or the scheduler could place builds on a draining builder
+    // between the Hello and the Load.
+    WorkerMsgs msgs;
+    *msgs.add_msgs() = hello();
     if (draining()) {
-        WorkerMsg msg;
-        msg.mutable_load()->set_draining(true);
-        return send(msg);
+        msgs.add_msgs()->mutable_load()->set_draining(true);
     }
-    return true;
+    greeted_ = send(msgs);
+    return greeted_;
 }
 
 void Builder::onAvailability(std::function<void(bool)> changed)
@@ -276,8 +276,15 @@ void Builder::setSend(SendFn send)
 
 auto Builder::send(const WorkerMsg & msg) const -> bool
 {
+    WorkerMsgs one;
+    *one.add_msgs() = msg;
+    return send(one);
+}
+
+auto Builder::send(const WorkerMsgs & msgs) const -> bool
+{
     const SendFn cur = *sendFn.lock(); // copy: do not hold the lock across stream I/O
-    return cur && cur(msg);
+    return cur && cur(msgs);
 }
 
 void Builder::tick()
