@@ -738,7 +738,18 @@ void Dispatcher::onCancel(Client & client, const nix::remote::Cancel & cancel)
 void Dispatcher::clientGone(const ClientPtr & clientPtr)
 {
     auto & client = *clientPtr;
+    const absl::MutexLock order(client.order);
     const Lock lock(*this);
+    // Its Cancels that still wait behind a lookup count: the builds they
+    // name are revoked now. Left to the hold below, they would run on for
+    // a client that said it does not want them.
+    for (const auto & pending : client.pending) {
+        for (const auto & msg : pending.msgs.msgs()) {
+            if (msg.has_cancel()) {
+                onCancel(client, msg.cancel());
+            }
+        }
+    }
     client.gone = true;
     clients.erase(client.id);
     core.clientGone(client.id, nowMs());

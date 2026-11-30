@@ -600,6 +600,107 @@ void aCancelIsNotPassedByALaterWant()
     farm.disp.workerGone(only);
 }
 
+// A client that leaves sends its Cancels and ends its stream. A Cancel that
+// still waits behind the lookup of an earlier message when the stream ends
+// revokes its build then, not when the hold of a client that left ends.
+void aCancelBehindALookupCountsWhenTheStreamEnds()
+{
+    constexpr std::chrono::minutes bound{1}; // no wait below is without end
+    nixgrpc::Metrics metrics{""};
+    std::mutex mtx;
+    std::condition_variable cond;
+    std::vector<std::string> asked; // of the cache; under mtx, as the next two
+    bool answer = false;            // the cache may answer for gate.drv
+    std::vector<std::string> told;  // what the worker was told
+    auto const has = [](const std::vector<std::string> & list, const std::string & item) -> bool {
+        return std::ranges::find(list, item) != list.end();
+    };
+    auto const seen = [&](const std::vector<std::string> & list, const std::string & item) -> bool {
+        std::unique_lock lock(mtx);
+        return cond.wait_for(lock, bound, [&] -> bool { return has(list, item); });
+    };
+    auto const revoked = [&] -> bool {
+        const std::scoped_lock lock(mtx);
+        return has(told, "revoke run.drv");
+    };
+    Dispatcher::Worker worker{
+        .send = [&](const nix::remote::SchedCmd & cmd) -> bool {
+            const std::scoped_lock lock(mtx);
+            if (cmd.has_expect()) {
+                told.push_back("expect " + cmd.expect().drv_path());
+            }
+            if (cmd.has_revoke()) {
+                told.push_back("revoke " + cmd.revoke().drv_path());
+            }
+            cond.notify_all();
+            return true;
+        },
+        .abort = [] -> void {},
+        .id = {}};
+    Dispatcher disp{
+        Dispatcher::Config{
+            .defaultSystem = "x",
+            .present = [&](const std::vector<std::string> & keys) -> std::unordered_set<std::string> {
+                std::unique_lock lock(mtx);
+                asked.insert(asked.end(), keys.begin(), keys.end());
+                cond.notify_all();
+                if (has(keys, "gate.drv")) {
+                    cond.wait_for(lock, bound, [&] -> bool { return answer; });
+                }
+                return {};
+            },
+            .lookupThreads = 1,
+            .nowMs = [] -> double { return 0; }},
+        metrics};
+    {
+        nix::remote::WorkerMsgs msgs;
+        auto * hel = msgs.add_msgs()->mutable_hello();
+        hel->set_addr("w:1");
+        hel->add_systems("x");
+        hel->set_max_jobs(2);
+        disp.workerMsgs(worker, msgs);
+    }
+    auto const quiet = [](const nix::remote::SchedMsg & /*msg*/) -> bool { return true; };
+    auto const client = disp.connectClient(quiet, [] -> void {});
+    auto const other = disp.connectClient(quiet, [] -> void {});
+    // The cache key of a Want is its name.
+    auto const wants = [&](const Dispatcher::ClientPtr & from, const std::string & drv) -> void {
+        nix::remote::ClientMsgs msgs;
+        auto * want = msgs.add_msgs()->mutable_want();
+        want->set_drv_path(drv);
+        want->set_system("x");
+        want->add_out_keys(drv);
+        disp.clientMsgs(from, msgs);
+    };
+
+    wants(client, "run.drv"); // placed: the build the client will cancel
+    assert(seen(told, "expect run.drv"));
+    wants(client, "gate.drv"); // its lookup waits for `answer`
+    assert(seen(asked, "gate.drv"));
+    {
+        nix::remote::ClientMsgs msgs; // needs no lookup, waits behind gate.drv
+        msgs.add_msgs()->mutable_cancel()->set_drv_path("run.drv");
+        disp.clientMsgs(client, msgs);
+    }
+    assert(!revoked());
+    disp.clientGone(client); // the stream ends, as after WritesDone
+    assert(revoked());
+    {
+        const std::scoped_lock lock(mtx);
+        answer = true;
+    }
+    cond.notify_all();
+    // The one lookup thread comes to this when it is done with gate.drv.
+    wants(other, "marker.drv");
+    assert(seen(told, "expect marker.drv"));
+    {
+        const std::scoped_lock lock(mtx);
+        assert(!has(told, "expect gate.drv"));
+    }
+    disp.clientGone(other);
+    disp.workerGone(worker);
+}
+
 } // namespace
 
 auto main() -> int
@@ -618,6 +719,7 @@ try {
     aMessageThatFailsLeavesTheQueue();
     aClientsMessagesAreAppliedInTheirOrder();
     aCancelIsNotPassedByALaterWant();
+    aCancelBehindALookupCountsWhenTheStreamEnds();
     return 0;
 } catch (std::exception &) {
     return 1;
