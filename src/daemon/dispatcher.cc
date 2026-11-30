@@ -141,9 +141,9 @@ void Dispatcher::lookupLoop()
         try {
             auto const startMs = nowMs();
             lookupQueuedSeconds.Observe((startMs - job.sinceMs) / msPerSecond);
-            auto const cached = lookup(job.msgs);
+            auto cached = lookup(job.pending->msgs);
             lookupCacheSeconds.Observe((nowMs() - startMs) / msPerSecond);
-            applyClientMsgs(*job.client, job.msgs, cached);
+            looked(*job.client, *job.pending, std::move(cached));
         } catch (std::exception & err) {
             logLine(LogLevel::info, {{"event", "client_failed"}, {"client", std::to_string(job.client->id)}, {"error", err.what()}});
                     const Lock lock(*this);
@@ -610,12 +610,36 @@ void Dispatcher::clientMsgs(const ClientPtr & client, const nix::remote::ClientM
         config.present && std::ranges::any_of(msgs.msgs(), [](const nix::remote::ClientMsg & msg) -> bool {
             return msg.has_want() && wantsLookup(msg.want());
         });
-    if (needs && !lookupThreads.empty()) {
+    const bool aside = needs && !lookupThreads.empty(); // a lookup thread looks it up
+    Pending * pending = nullptr;
+    {
+        const absl::MutexLock lock(client->order);
+        if (!aside && client->pending.empty()) {
+            // Nothing of this client is before it: applied from where it is, without a copy.
+            applyClientMsgs(*client, msgs, lookup(msgs));
+            return;
+        }
+        client->pending.push_back({.msgs = msgs, .cached = {}, .ready = false});
+        pending = &client->pending.back(); // stays where it is while others come and go
+    }
+    if (aside) {
         const absl::MutexLock lock(lookupMutex);
-        lookupQueue.push_back({.client = client, .msgs = msgs, .sinceMs = nowMs()});
+        lookupQueue.push_back({.client = client, .pending = pending, .sinceMs = nowMs()});
         return;
     }
-    applyClientMsgs(*client, msgs, lookup(msgs));
+    looked(*client, *pending, lookup(msgs));
+}
+
+void Dispatcher::looked(Client & client, Pending & pending, std::vector<bool> cached)
+{
+    const absl::MutexLock lock(client.order);
+    pending.cached = std::move(cached);
+    pending.ready = true;
+    while (!client.pending.empty() && client.pending.front().ready) {
+        auto const first = std::move(client.pending.front());
+        client.pending.pop_front();
+        applyClientMsgs(client, first.msgs, first.cached);
+    }
 }
 
 void Dispatcher::applyClientMsgs(

@@ -1,11 +1,18 @@
 // The Dispatcher driven through the calls its transports make, without gRPC.
 
+#include <algorithm>
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <future>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "dispatcher.hh"
@@ -292,6 +299,155 @@ void aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes()
     farm.disp.workerGone(tunnelled.conn);
 }
 
+// A message whose answer cannot be sent fails, and on a lookup thread that
+// ends its client. It has left the queue by then: the client's next message
+// is applied from where it is, and the failed one is not applied again.
+void aMessageThatFailsLeavesTheQueue()
+{
+    constexpr size_t tooLong = 65; // a system this long is answered Unplaceable
+    nixgrpc::Metrics metrics{""};
+    Dispatcher disp{
+        Dispatcher::Config{
+            .defaultSystem = "x",
+            .present = [](const std::vector<std::string> & /*keys*/) -> std::unordered_set<std::string> { return {}; },
+            .lookupThreads = 1,
+            .nowMs = [] -> double { return 0; }},
+        metrics};
+    int answers = 0;
+    std::promise<void> ended;
+    auto const client = disp.connectClient(
+        [&](const nix::remote::SchedMsg & msg) -> bool {
+            answers += msg.has_unplaceable() ? 1 : 0;
+            if (answers == 1) {
+                throw std::runtime_error("the stream is gone");
+            }
+            return true;
+        },
+        [&] -> void { ended.set_value(); });
+    auto const sends = [&](bool lookedUp) -> bool {
+        nix::remote::ClientMsgs msgs;
+        auto * want = msgs.add_msgs()->mutable_want();
+        want->set_drv_path("a.drv");
+        want->set_system(std::string(tooLong, 'x'));
+        if (lookedUp) {
+            want->add_out_keys("a.drv");
+        }
+        try {
+            disp.clientMsgs(client, msgs);
+        } catch (std::runtime_error &) {
+            return false;
+        }
+        return true;
+    };
+    assert(sends(true)); // fails on the lookup thread
+    assert(ended.get_future().wait_for(std::chrono::minutes(1)) == std::future_status::ready);
+    assert(sends(false));
+    assert(answers == 2);
+    disp.clientGone(client);
+}
+
+// A scheduler with a cache to ask looks the Wants of a stream message up on
+// side threads, and the lookups return in any order. One client's messages
+// are applied in the order they came all the same. A Want does not pass an
+// earlier one. A Cancel, which needs no lookup, waits for the earlier Want of
+// its job: applied first it would cancel nothing, and the job would then be
+// placed for a client that no longer follows it.
+void aClientsMessagesAreAppliedInTheirOrder()
+{
+    constexpr std::chrono::minutes bound{1}; // no wait below is without end
+    constexpr uint32_t slots = 4;
+    nixgrpc::Metrics metrics{""};
+    std::mutex mtx;
+    std::condition_variable cond;
+    std::vector<std::string> asked; // of the cache; under mtx, as the next two
+    bool answer = false;            // the cache may answer for first.drv
+    std::vector<std::string> told;  // what the worker was told
+    auto const has = [](const std::vector<std::string> & list, const std::string & item) -> bool {
+        return std::ranges::find(list, item) != list.end();
+    };
+    auto const seen = [&](const std::vector<std::string> & list, const std::string & item) -> bool {
+        std::unique_lock lock(mtx);
+        return cond.wait_for(lock, bound, [&] -> bool { return has(list, item); });
+    };
+    Dispatcher::Worker worker{
+        .send = [&](const nix::remote::SchedCmd & cmd) -> bool {
+            const std::scoped_lock lock(mtx);
+            if (cmd.has_expect()) {
+                told.push_back("expect " + cmd.expect().drv_path());
+            }
+            if (cmd.has_revoke()) {
+                told.push_back("revoke " + cmd.revoke().drv_path());
+            }
+            cond.notify_all();
+            return true;
+        },
+        .abort = [] -> void {},
+        .id = {}};
+    Dispatcher disp{
+        Dispatcher::Config{
+            .defaultSystem = "x",
+            .present = [&](const std::vector<std::string> & keys) -> std::unordered_set<std::string> {
+                std::unique_lock lock(mtx);
+                asked.insert(asked.end(), keys.begin(), keys.end());
+                cond.notify_all();
+                if (has(keys, "first.drv")) {
+                    cond.wait_for(lock, bound, [&] -> bool { return answer; });
+                }
+                return {};
+            },
+            .lookupThreads = 2,
+            .nowMs = [] -> double { return 0; }},
+        metrics};
+    {
+        nix::remote::WorkerMsgs msgs;
+        auto * hel = msgs.add_msgs()->mutable_hello();
+        hel->set_addr("w:1");
+        hel->add_systems("x");
+        hel->set_max_jobs(slots);
+        disp.workerMsgs(worker, msgs);
+    }
+    auto const quiet = [](const nix::remote::SchedMsg & /*msg*/) -> bool { return true; };
+    auto const client = disp.connectClient(quiet, [] -> void {});
+    auto const other = disp.connectClient(quiet, [] -> void {});
+    // The cache key of a Want is its name.
+    auto const wants = [&](const Dispatcher::ClientPtr & from, const std::string & drv) -> void {
+        nix::remote::ClientMsgs msgs;
+        auto * want = msgs.add_msgs()->mutable_want();
+        want->set_drv_path(drv);
+        want->set_system("x");
+        want->add_out_keys(drv);
+        disp.clientMsgs(from, msgs);
+    };
+
+    wants(client, "first.drv"); // its lookup waits for `answer`
+    assert(seen(asked, "first.drv"));
+    wants(client, "second.drv"); // its lookup returns at once
+    // The one free lookup thread comes to this when it is done with second.drv.
+    wants(other, "marker.drv");
+    assert(seen(asked, "marker.drv"));
+    {
+        nix::remote::ClientMsgs msgs; // needs no lookup
+        msgs.add_msgs()->mutable_cancel()->set_drv_path("first.drv");
+        disp.clientMsgs(client, msgs);
+    }
+    {
+        const std::scoped_lock lock(mtx);
+        assert(!has(told, "expect second.drv"));
+        answer = true;
+    }
+    cond.notify_all();
+    wants(client, "last.drv");
+    assert(seen(told, "expect last.drv"));
+    {
+        const std::scoped_lock lock(mtx);
+        std::erase(told, "expect marker.drv");
+        assert((told == std::vector<std::string>{"expect first.drv", "expect second.drv", "revoke first.drv", "expect last.drv"}));
+    }
+    disp.clientGone(client);
+    disp.clientGone(other);
+    disp.workerGone(worker);
+}
+
 } // namespace
 
 auto main() -> int
@@ -306,6 +462,8 @@ try {
     loopbackWorkerMayAnswerACommand();
     endOfADroppedSessionKeepsTheNewOne();
     dropPlacesItsWorkElsewhere();
+    aMessageThatFailsLeavesTheQueue();
+    aClientsMessagesAreAppliedInTheirOrder();
     return 0;
 } catch (std::exception &) {
     return 1;
