@@ -300,6 +300,8 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
                 throw nix::Error("--max-jobs expects a positive integer");
             }
             options.maxJobs = *jobs;
+        } else if (arg == "--machines-file") {
+            options.machinesFile = next();
         } else if (arg == "--lookup-threads") {
             auto threads = parseInt<unsigned>(next());
             if (!threads || *threads < 1 || *threads > maxLookupThreads) {

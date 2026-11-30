@@ -246,6 +246,23 @@ message Hello {
   repeated RunningBuild running = 5;
   // See Load.
   bool publish_failing = 6;
+  // The machines its nix-daemon hands builds on to, if it says: it then
+  // gets a build only while, by the scheduler's count, one of them that
+  // can run it has a free slot. A build none can run is bounded by
+  // max_jobs alone.
+  repeated Machine machines = 7;
+}
+
+message Machine {
+  // The features it offers for each system it builds.
+  map<string, MachineFeatures> systems = 1;
+  // Builds it takes at once, of all its systems together; 0 while it takes
+  // none.
+  uint32 jobs = 2;
+}
+
+message MachineFeatures {
+  repeated string features = 1;
 }
 
 message Done {
@@ -280,6 +297,8 @@ message Load {
   // builds only if no other worker has a free slot, and the balancer sends
   // it nothing else, until a publish succeeds again. Every Load says it.
   bool publish_failing = 2;
+  // As Hello.machines, all of them. Every Load says them.
+  repeated Machine machines = 4;
 }
 
 message WorkerMsg {

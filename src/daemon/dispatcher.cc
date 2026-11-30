@@ -22,6 +22,7 @@
 #include <absl/base/thread_annotations.h>
 #include <absl/synchronization/mutex.h>
 #include <absl/time/time.h>
+#include <google/protobuf/repeated_ptr_field.h>
 #include <nix/util/error.hh>
 #include <nix/util/strings.hh>
 #include <nix/util/types.hh>
@@ -40,6 +41,24 @@ namespace {
 constexpr size_t maxSystemLen = 64;
 constexpr double statsEveryMs = 1000;
 constexpr double msPerSecond = 1000;
+
+auto machinesOf(const google::protobuf::RepeatedPtrField<nix::remote::Machine> & said) -> std::vector<sched::Machine>
+{
+    std::vector<sched::Machine> machines;
+    machines.reserve(static_cast<size_t>(said.size()));
+    for (const auto & machine : said) {
+        sched::Machine mach{.systems = {}, .jobs = machine.jobs()};
+        for (const auto & [system, offered] : machine.systems()) {
+            if (system.size() > maxSystemLen) {
+                throw nix::Error("WorkerSession: bad system '%s'", system);
+            }
+            mach.systems.emplace(system, std::vector<std::string>(offered.features().begin(), offered.features().end()));
+        }
+        machines.push_back(std::move(mach));
+    }
+    return machines;
+}
+
 // A client whose stream broke reconnects within its backoff and Wants its
 // assigned drvs again. Until then their builds keep running.
 } // namespace
@@ -699,7 +718,8 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
          .inputs = {want.inputs().begin(), want.inputs().end()}, // string_views into `want`
          .system = system,
          .features = {want.required_features().begin(), want.required_features().end()},
-         .cpHintMs = static_cast<double>(want.cp_hint_ms())},
+         .cpHintMs = static_cast<double>(want.cp_hint_ms()),
+         .builtin = want.system() == "builtin"},
         nowMs());
     if (res.assigned) {
         client.send(assignedMsg(res.drv));
@@ -772,6 +792,7 @@ void Dispatcher::onHello(Worker & worker, const nix::remote::Hello & hel)
         }
         systems.emplace_back(systemFor(name));
     }
+    auto machines = machinesOf(hel.machines());
     auto const wid = core.workerId(hel.addr());
     if (auto const old = workers.find(wid); old != workers.end() && old->second != &worker) {
         untrackLocked(wid);
@@ -782,6 +803,7 @@ void Dispatcher::onHello(Worker & worker, const nix::remote::Hello & hel)
          .systems = std::move(systems),
          .features = {hel.features().begin(), hel.features().end()},
          .maxJobs = hel.max_jobs(),
+         .machines = std::move(machines),
          .running = std::move(running),
          .faulty = hel.publish_failing()},
         superseded);
@@ -876,6 +898,7 @@ void Dispatcher::workerMsgLocked(Worker & worker, const nix::remote::WorkerMsg &
     } else if (msg.has_done()) {
         onDone(*worker.id, msg.done());
     } else if (msg.has_load()) {
+        core.setMachines(*worker.id, machinesOf(msg.load().machines()));
         core.setDraining(*worker.id, msg.load().draining());
         if (core.setFaulty(*worker.id, msg.load().publish_failing())) {
             log(

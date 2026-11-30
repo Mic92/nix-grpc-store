@@ -352,6 +352,21 @@ in
       default = null;
       description = "Concurrent builds. Defaults to `nix.settings.max-jobs`. No more than nix-daemon has build users.";
     };
+    machinesFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        The machines this builder's nix-daemon hands builds on to, as JSON:
+        `{"machines": [{"systems": {"<system>": [<features>]}, "jobs": N}]}`.
+        An entry must take every build of a system whose features it lists:
+        mandatory features cannot be stated. Read at start and whenever it
+        changes. The builder then gets a build only while, by the
+        scheduler's count, a machine that can run it has a free slot; a
+        build none of them can run is bounded by `maxJobs` alone. Absent or
+        unreadable from the start, it bounds nothing; unreadable later, the
+        last machines read stay.
+      '';
+    };
     lookupThreads = lib.mkOption {
       type = lib.types.nullOr (lib.types.ints.between 1 1024);
       default = null;
