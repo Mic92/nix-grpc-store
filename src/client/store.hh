@@ -299,6 +299,10 @@ public:
       if (evalStore != nullptr && evalStore != this) {
         return evalStore->queryStaticPartialDerivationOutputMap(path);
       }
+      // The derivation says as much as Store would: no realisation is known here.
+      if (isTrustedClient() != Trusted) {
+        return queryStaticPartialDerivationOutputMap(path);
+      }
       return RemoteStore::queryPartialDerivationOutputMap(path, nullptr);
     }
 
