@@ -419,6 +419,18 @@ public:
 
     [[nodiscard]] auto refused(JobId jid) const -> uint64_t { return jobs.at(jid).refused; }
 
+    // The user interrupted: every job ends now, so the scheduler hears a
+    // Cancel for each one we follow, whatever its state: a running one,
+    // whose call is cancelled, and one whose build goes on after a held
+    // bounce. The scheduler revokes their builds.
+    void interrupted()
+    {
+        stopping = true;
+        for (JobId jid = 0; jid < jobs.size(); jid++) {
+            settle(jid, {.outcome = Outcome::cancelled, .succeeded = false, .message = "interrupted"});
+        }
+    }
+
     // No scheduler any more. Placed jobs still build; everything else, now
     // or released later, fails as lost.
     void abandon()
