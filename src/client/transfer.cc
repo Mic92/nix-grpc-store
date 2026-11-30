@@ -256,14 +256,20 @@ void GrpcStore::addMultipleToStoreRouted(
     for (auto & [pathInfo, pathSource] : pathsToCopy) {
       paths.emplace_back(pathInfo, ReplayableNar(std::move(pathSource), spool, pathInfo.narSize));
     }
-    retrying("AddMultipleToStore", [&] -> grpc::Status {
-      return addMultipleToStoreOnce(paths, act, repair, checkSigs, headers);
+    // A builder that took the paths can be cut off before they reach the
+    // cache, which may take minutes: that time is not counted.
+    retryingAccepted("AddMultipleToStore", [&](bool & accepted) -> grpc::Status {
+      nixgrpc::Call call;
+      auto status = addMultipleToStoreOnce(paths, act, repair, checkSigs, headers, call);
+      // Read here, so whatever way the attempt left.
+      accepted = call.ctx().GetServerInitialMetadata().contains("x-nix-accepted");
+      return status;
     });
 }
 
 auto GrpcStore::addMultipleToStoreOnce(
     std::vector<std::pair<ValidPathInfo, ReplayableNar>> & paths, Activity & act, RepairFlag repair,
-    CheckSigsFlag checkSigs, const Metadata & headers) -> grpc::Status
+    CheckSigsFlag checkSigs, const Metadata & headers, nixgrpc::Call & call) -> grpc::Status
 {
     uint64_t bytesExpected = 0;
     for (auto & [pathInfo, nar] : paths) {
@@ -271,8 +277,9 @@ auto GrpcStore::addMultipleToStoreOnce(
     }
     act.setExpected(actCopyPath, bytesExpected);
 
-    nixgrpc::Call call;
     addHeaders(call.ctx(), headers);
+    // Asks the builder to say in early response headers that it took the call.
+    call.ctx().AddMetadata("x-nix-tell-accepted", "1");
     remote::AddMultipleReply reply;
     auto writer = stub->AddMultipleToStore(&call.ctx(), &reply);
 

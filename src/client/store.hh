@@ -331,29 +331,29 @@ public:
     static constexpr int minReconnectBackoffMs = 2000;
     template<typename F>
     void retrying(const char * what, const F & attempt) {
-      // From the first failure, not the call's start: a long upload cut
-      // off late still gets the whole budget.
-      std::optional<nixgrpc::Backoff> backoff;
-      for (;;) {
-        auto const status = attempt();
-        checkInterrupt();
-        if (status.ok()) {
-          everConnected = true;
-        }
-        if (!nixgrpc::goneAway(status)) {
-          checkStatus(status, what);
-          return;
-        }
-        if (!backoff) {
-          backoff.emplace(retryBudget());
-        }
-        if (backoff->exhausted()) {
-          checkStatus(status, what);
-          return;
-        }
-        printError("%s: %s, retrying", config->authority.to_string(), firstLine(status.error_message()));
-        std::this_thread::sleep_for(backoff->next());
-      }
+      retryingAccepted(what, [&](bool & /*accepted*/) -> grpc::Status { return attempt(); });
+    }
+
+    // `attempt` sets `accepted` once the server took the call: see
+    // nixgrpc::retryWithin().
+    template<typename F>
+    void retryingAccepted(const char * what, const F & attempt) {
+      auto const last = nixgrpc::retryWithin(
+          [&] -> std::chrono::milliseconds { return retryBudget(); },
+          [&](bool & accepted) -> grpc::Status {
+            auto status = attempt(accepted);
+            checkInterrupt();
+            if (status.ok()) {
+              everConnected = true;
+            }
+            return status;
+          },
+          std::chrono::steady_clock::now,
+          [&](const grpc::Status & failed, std::chrono::milliseconds pause) -> void {
+            printError("%s: %s, retrying", config->authority.to_string(), firstLine(failed.error_message()));
+            std::this_thread::sleep_for(pause);
+          });
+      checkStatus(last, what);
     }
 
     auto isTrustedClient() -> std::optional<TrustedFlag> override;
@@ -762,9 +762,10 @@ private:
         PathsSource pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs, const Metadata & headers)
 ;
 
+    // `call` is the caller's: it reads there what the worker answered early.
     auto addMultipleToStoreOnce(
         std::vector<std::pair<ValidPathInfo, ReplayableNar>> & paths, Activity & act, RepairFlag repair,
-        CheckSigsFlag checkSigs, const Metadata & headers) -> grpc::Status
+        CheckSigsFlag checkSigs, const Metadata & headers, nixgrpc::Call & call) -> grpc::Status
 ;
 
 public:

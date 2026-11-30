@@ -954,3 +954,99 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
         "not both users missed {input}"
     );
 }
+
+#[test]
+fn an_upload_cut_off_again_and_again_while_it_imports_is_retried() {
+    farm_ready();
+    let tag = "import-held";
+    let top = succeed(
+        CLIENT,
+        &["nix-instantiate", &expr("JOB"), "--argstr", "tag", tag],
+    )
+    .trim()
+    .to_string();
+    // In CI the builders spent minutes completing the derivations'
+    // references from a throttled cache, before they held the paths. A held
+    // lock on one of them keeps the import from finishing here.
+    let lock = format!("{top}.lock");
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            for w in WORKERS {
+                run_t(w, &["systemctl", "stop", "hold-import"], 60);
+            }
+        }
+    }
+    let release = Release;
+    for w in WORKERS {
+        // Like nix-daemon, in a mount namespace of its own with the store writable.
+        let hold = format!(
+            "mount -o remount,rw,bind /nix/store 2>/dev/null; exec flock {lock} sleep 900"
+        );
+        succeed(
+            w,
+            &[
+                "systemd-run",
+                "--unit",
+                "hold-import",
+                "--setenv=PATH=/run/current-system/sw/bin",
+                "unshare",
+                "-m",
+                "sh",
+                "-c",
+                &hold,
+            ],
+        );
+        let held = format!("flock -n -E 99 {lock} true; [ $? = 99 ]");
+        wait_until_succeeds(w, &["sh", "-c", &held], 30);
+    }
+    let pattern = "event=rpc_start method=AddMultipleToStore";
+    let started = || WORKERS.map(|w| journal_count(w, UNIT, pattern));
+    let mut seen = started();
+    succeed(
+        CLIENT,
+        &[
+            "systemd-run",
+            "--unit",
+            "held-import",
+            "nix",
+            "build",
+            "--store",
+            &format!("{}&restart-grace=10", envoy()),
+            "--eval-store",
+            "auto",
+            "-f",
+            &expr("JOB"),
+            "--argstr",
+            "tag",
+            tag,
+        ],
+    );
+    let retries = || journal_count(CLIENT, "held-import", ", retrying");
+    // In CI the builders holding it left one after the other, over longer
+    // than the restart grace in all. Before, the client gave up then.
+    for _ in 0..2 {
+        let mut busy = None;
+        retry(60, "an upload started", || {
+            let now = started();
+            busy = (0..WORKERS.len()).find(|&i| now[i] > seen[i]).map(|i| WORKERS[i]);
+            seen = now;
+            busy.is_some()
+        });
+        sleep(12);
+        let busy = busy.unwrap();
+        // Like the builder's tunnel going away: "reset reason: connection termination".
+        // Only the balancer's connection that carries the upload: the builder
+        // logs the balancer's end of it as the peer of the call counted above.
+        let calls = journal_matches(busy, UNIT, pattern);
+        let peer = calls.last().unwrap().split_whitespace().find(|t| t.starts_with("peer="));
+        let sport = format!(":{}", peer.unwrap().rsplit(':').next().unwrap());
+        let ip = env(&format!("NGS_{}_IP", busy.0.to_uppercase()));
+        let before = retries();
+        succeed(LB, &["ss", "-tK", "dst", &ip, "dport", "=", ":50051", "sport", "=", &sport]);
+        retry(30, "the client retried", || retries() > before);
+    }
+    drop(release);
+    wait_unit_done("held-import", 180);
+    assert_unit_success("held-import");
+}

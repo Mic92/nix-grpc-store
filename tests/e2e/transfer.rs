@@ -170,6 +170,26 @@ fn build_log_of_a_bad_name_is_invalid_argument() {
     );
 }
 
+/// A builder says in early response headers that it took an upload only to
+/// a client that asks: after such headers a proxy reports a cut in other
+/// words, which a client that does not know them does not retry.
+#[test]
+fn an_upload_is_said_to_be_taken_only_to_a_client_that_asks() {
+    // One empty first message; the upload then fails, after the headers.
+    let call = r#"printf '\000\000\000\000\000' > "/tmp/req.$$"
+curl -sS --http2-prior-knowledge -H 'content-type: application/grpc' -H 'te: trailers' "$@" \
+  --data-binary "@/tmp/req.$$" -D - -o /dev/null http://127.0.0.1:50051/nix.remote.NixRemote/AddMultipleToStore"#;
+    let told = |asks: &[&str]| {
+        let headers = succeed(&[&["sh", "-c", call, "sh"][..], asks].concat());
+        headers.to_ascii_lowercase().contains("x-nix-accepted: 1\r")
+    };
+    assert!(!told(&[]), "told a client that did not ask");
+    assert!(
+        told(&["-H", "x-nix-tell-accepted: 1"]),
+        "did not tell a client that asked"
+    );
+}
+
 #[test]
 fn copy_to_a_local_scratch_store() {
     let p = hello_path();
