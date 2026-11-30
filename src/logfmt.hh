@@ -100,14 +100,15 @@ public:
         return *lines;
     }
 
-    // `text` is whole lines, each with its newline.
+    // `text` is whole lines, each with its newline, or a piece of a line
+    // too long to hold. It is written as it is, by its length.
     void add(std::string text)
     {
         std::unique_lock lock(mutex);
         if (!running) {
             // No writer, not yet or no more: written by its caller, one
             // write at a time, after every line queued before.
-            static_cast<void>(std::fputs(text.c_str(), stderr));
+            static_cast<void>(std::fwrite(text.data(), 1, text.size(), stderr));
             return;
         }
         lines.push_back(std::move(text));
@@ -181,7 +182,7 @@ private:
             std::string const text = std::move(lines.front());
             lines.pop_front();
             lock.unlock();
-            static_cast<void>(std::fputs(text.c_str(), stderr));
+            static_cast<void>(std::fwrite(text.data(), 1, text.size(), stderr));
             lock.lock();
             ++written;
             drained.notify_all();
@@ -199,7 +200,8 @@ private:
     }
 };
 
-// Hands `text`, whole lines each with its newline, to the log writer.
+// Hands `text` to the log writer: whole lines each with its newline, or, of
+// a line too long to hold, a piece.
 inline void logText(std::string text)
 {
     StderrLines::get().add(std::move(text));
