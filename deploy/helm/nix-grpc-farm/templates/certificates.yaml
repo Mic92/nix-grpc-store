@@ -25,7 +25,12 @@ spec:
   commonName: {{ $name }}-ca
   secretName: {{ $name }}-ca
   duration: {{ .caDuration }}
-  privateKey: {algorithm: ECDSA, size: 256}
+  {{- /* Never: cert-manager can issue this Certificate a second time, and
+       every certificate the first one signed must still verify against
+       the second. Always, its default since 1.18, gives each issue a new
+       key.
+       https://cert-manager.io/docs/releases/release-notes/release-notes-1.18/ */}}
+  privateKey: {algorithm: ECDSA, size: 256, rotationPolicy: Never}
   issuerRef: {name: {{ $name }}-selfsigned, kind: Issuer}
 ---
 apiVersion: cert-manager.io/v1
