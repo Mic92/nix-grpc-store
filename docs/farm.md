@@ -95,9 +95,11 @@ scheduler keeps building. The scheduler waits a minute for it to
 reconnect before it starts those builds on another builder, or less if
 a client reports that it cannot reach the builder.
 
-When a client loses its connection, the builder keeps the build running
-for a minute so that the client can reattach. Ctrl-C stops the build
-immediately.
+When a client loses its connection to the builder, the builder stops
+the build once no other client is attached to it. The client asks the
+scheduler again. If it reaches the builder while the build still runs,
+it attaches to it. Otherwise the build starts from the beginning. Ctrl-C
+stops the build immediately.
 
 ## Before you begin
 
