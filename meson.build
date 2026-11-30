@@ -364,6 +364,12 @@ if build_server
     cpp_args : ['-UNDEBUG'],
   ))
 
+  test('drain-pass', executable('drain-pass-test',
+    sources : ['tests/drain-pass-test.cc'],
+    include_directories : [include_directories('src/daemon')],
+    cpp_args : ['-UNDEBUG'],
+  ))
+
   test('upload-spool', executable('upload-spool-test',
     sources : ['tests/upload-spool-test.cc'],
     include_directories : [src_inc, include_directories('src/daemon')],
