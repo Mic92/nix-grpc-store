@@ -244,6 +244,26 @@ message Hello {
   // Builds a client came for, so a restarted scheduler neither double-assigns
   // them nor counts their slots as free.
   repeated RunningBuild running = 5;
+  // The machines its nix-daemon hands builds on to, if it says: it then
+  // gets a build only while, by the scheduler's count, one of them that
+  // can run it has a free slot. A build none can run is bounded by
+  // max_jobs alone.
+  Machines machines = 7;
+}
+
+message Machines {
+  repeated Machine machines = 1;
+}
+
+message Machine {
+  // The features it offers for each system it builds.
+  map<string, MachineFeatures> systems = 1;
+  // Builds it takes at once, of all its systems together.
+  uint32 jobs = 2;
+}
+
+message MachineFeatures {
+  repeated string features = 1;
 }
 
 message Done {
@@ -276,6 +296,8 @@ message Load {
   bool draining = 1;
   // The worker's capacity changed: as Hello.max_jobs. Unset: as it was.
   optional uint32 max_jobs = 2;
+  // Its machines changed: as Hello.machines, all of them. Unset: as they were.
+  Machines machines = 4;
 }
 
 message WorkerMsg {

@@ -16,10 +16,26 @@
 #include "logfmt.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
+#include "scheduler.hh"
 
 namespace nixgrpc {
 
 using nix::remote::WorkerMsg;
+
+namespace {
+void addMachines(nix::remote::Machines & into, const std::vector<sched::Machine> & machines)
+{
+    for (const auto & machine : machines) {
+        auto * out = into.add_machines();
+        for (const auto & [system, offered] : machine.systems) {
+            nix::remote::MachineFeatures features;
+            features.mutable_features()->Add(offered.begin(), offered.end());
+            out->mutable_systems()->emplace(system, std::move(features));
+        }
+        out->set_jobs(machine.jobs);
+    }
+}
+} // namespace
 
 Builder::Builder(Config config, Metrics & metrics)
     : config(std::move(config))
@@ -187,6 +203,9 @@ auto Builder::hello() -> WorkerMsg
         hel->add_features(feat);
     }
     hel->set_max_jobs(maxJobs_);
+    if (!machines_.empty()) {
+        addMachines(*hel->mutable_machines(), machines_);
+    }
     auto lck = state.lock();
     lck->newestExpect = 0; // a new session, maybe of a new scheduler, counts anew
     // A slot nobody claimed is dropped, not reported: the scheduler would
@@ -225,6 +244,22 @@ void Builder::setMaxJobs(uint32_t maxJobs)
     WorkerMsg msg;
     msg.mutable_load()->set_draining(draining());
     msg.mutable_load()->set_max_jobs(maxJobs);
+    send(msg);
+}
+
+void Builder::setMachines(std::vector<sched::Machine> machines)
+{
+    std::scoped_lock const lock(unavailableMutex);
+    if (machines == machines_) {
+        return;
+    }
+    machines_ = std::move(machines);
+    if (!greeted_) {
+        return;
+    }
+    WorkerMsg msg;
+    msg.mutable_load()->set_draining(draining());
+    addMachines(*msg.mutable_load()->mutable_machines(), machines_);
     send(msg);
 }
 

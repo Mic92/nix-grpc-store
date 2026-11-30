@@ -193,6 +193,56 @@ void aLoadWithMaxJobsChangesTheSlots()
     farm.disp.workerGone(worker.conn);
 }
 
+// Hello.machines reaches the scheduler with the features a machine offers,
+// a Load that states none leaves them, and one that states machines, an
+// empty list too, replaces them.
+void aWorkersMachinesReachTheScheduler()
+{
+    Farm farm;
+    Session worker;
+    nix::remote::WorkerMsgs msgs;
+    auto * hel = msgs.add_msgs()->mutable_hello();
+    hel->set_addr("w:1");
+    hel->add_systems("x");
+    hel->add_features("kvm");
+    hel->set_max_jobs(3);
+    nix::remote::MachineFeatures offered;
+    offered.add_features("kvm");
+    auto * machine = hel->mutable_machines()->add_machines();
+    machine->mutable_systems()->emplace("x", offered);
+    machine->set_jobs(1);
+    farm.disp.workerMsgs(worker.conn, msgs);
+    // All need kvm: were the feature lost, no machine would build them and
+    // the worker's own slots would take all three.
+    for (auto const * drv : {"a.drv", "b.drv", "c.drv"}) {
+        nix::remote::ClientMsgs wants;
+        auto * wnt = wants.add_msgs()->mutable_want();
+        wnt->set_drv_path(drv);
+        wnt->set_system("x");
+        wnt->add_required_features("kvm");
+        farm.disp.clientMsgs(farm.client, wants);
+    }
+    assert(worker.expected == std::vector<std::string>{"a.drv"});
+
+    nix::remote::WorkerMsgs silent;
+    silent.add_msgs()->mutable_load()->set_max_jobs(3);
+    farm.disp.workerMsgs(worker.conn, silent);
+    assert(worker.expected.size() == 1);
+
+    nix::remote::WorkerMsgs some;
+    auto * again = some.add_msgs()->mutable_load()->mutable_machines()->add_machines();
+    again->mutable_systems()->emplace("x", offered);
+    again->set_jobs(2);
+    farm.disp.workerMsgs(worker.conn, some);
+    assert((worker.expected == std::vector<std::string>{"a.drv", "b.drv"}));
+
+    nix::remote::WorkerMsgs none;
+    none.add_msgs()->mutable_load()->mutable_machines();
+    farm.disp.workerMsgs(worker.conn, none);
+    assert(worker.expected.size() == 3);
+    farm.disp.workerGone(worker.conn);
+}
+
 // A worker that gives back build after build for a failure of its own gets
 // none for a while. Its client waits and is not told the build has no worker.
 void aFailingWorkerIsRested()
@@ -319,6 +369,7 @@ try {
     aClientThatCannotReachItsWorkerIsSentElsewhere();
     aWorkerThatRestedGetsItsDerivationBack();
     aLoadWithMaxJobsChangesTheSlots();
+    aWorkersMachinesReachTheScheduler();
     aFailingWorkerIsRested();
     aBuildGivenBackForAFailureOfItsWorkerWaitsForTheOther();
     aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker();

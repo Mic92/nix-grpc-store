@@ -23,6 +23,7 @@
 #include "eds.hh"
 #include "elector.hh"
 #include "idle.hh"
+#include "machines.hh"
 #include "metrics.hh"
 #include "nix_remote.grpc.pb.h"
 #include "nix_remote.pb.h"
@@ -97,6 +98,9 @@ private:
     std::optional<Elector> elector;
     grpc::HealthCheckServiceInterface * health = nullptr;
     std::atomic<bool> lastHealthy{true};
+    std::optional<MachinesFile> machinesFile; // --machines-file
+    // Hands the builder the file's machines when it has changed.
+    void readMachines(Builder & bld);
     void setSchedulerActive(bool active);
     void runRemoteSession(Builder & bld, const std::stop_token & stop);
     void askLocalDaemon(Builder & bld);
