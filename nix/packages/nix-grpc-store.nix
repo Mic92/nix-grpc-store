@@ -88,6 +88,7 @@ stdenv.mkDerivation {
         ../../tests/scheduler-grpc-bench.cc
         ../../tests/testdaemon.py
         ../../tests/startup-line-test.py
+        ../../tests/keepalive-test.py
       ]
     );
   };

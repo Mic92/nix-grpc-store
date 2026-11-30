@@ -415,6 +415,9 @@ if build_server
   # -B: importing the helper writes no bytecode into the source tree.
   python = find_program('python3')
   test('startup-line', python, args : ['-B', files('tests/startup-line-test.py'), daemon_exe], timeout : 180)
+  # Each waits for the keepalive's ping and then for the drop, about 80 s.
+  keepalive_test = ['-B', files('tests/keepalive-test.py')]
+  test('keepalive-daemon', python, args : keepalive_test + ['daemon', daemon_exe], timeout : 360)
 endif
 
 # --- fuzzers ----------------------------------------------------------------
