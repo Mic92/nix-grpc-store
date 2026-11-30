@@ -366,7 +366,8 @@ public:
     }
 
     // `refused`: the worker did not start on it, so going back there is no use.
-    void bounced(JobId jid, Clock::time_point now, bool refused = false)
+    // `cut`: the stream to the worker broke, and the worker may build on.
+    void bounced(JobId jid, Clock::time_point now, bool refused = false, bool cut = false)
     {
         auto & job = jobs.at(jid);
         auto * run = std::get_if<state::Running>(&job.state);
@@ -381,8 +382,9 @@ public:
         }
         // We take no placement until we want the job again (onAssigned): one
         // made meanwhile would hold a slot until it expires unclaimed. Not
-        // after a refusal: the scheduler hears that only from a follower.
-        if (!refused) {
+        // after a refusal: the scheduler hears that only from a follower. Not
+        // after a cut either: a Cancel would revoke the build we go back to.
+        if (!refused && !cut) {
             unfollow(jid);
         }
         if (++job.bounced > cfg.rescheduleRetries) {

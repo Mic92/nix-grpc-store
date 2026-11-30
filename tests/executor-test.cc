@@ -266,6 +266,23 @@ void interruptCancelsEveryFollow()
     assert((exe.takeCancels() == std::vector<JobId>{running}) && exe.remainingJobs() == 0);
 }
 
+// A job whose stream to the worker was cut stays followed while it rests:
+// a Cancel would have the scheduler revoke the build the worker kept.
+void cutBounceKeepsTheFollow()
+{
+    Executor exe({.threads = 1, .rescheduleRetries = Executor::defaultRescheduleRetries, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    exe.connected();
+    for (int round = 0; round < 2; round++) {
+        exe.takeWants();
+        exe.onAssigned(job, place("a"));
+        exe.next();
+        exe.bounced(job, Clock::now(), false, true);
+    }
+    assert(std::holds_alternative<st::Resting>(exe.at(job)));
+    assert(exe.takeWants().empty() && exe.takeCancels().empty());
+}
+
 // A dropped stream ends the scheduler's follows: nothing left to cancel.
 void disconnectForgetsFollows()
 {
@@ -375,6 +392,7 @@ auto main() -> int
         missingInput();
         everyEndCancels();
         interruptCancelsEveryFollow();
+        cutBounceKeepsTheFollow();
         disconnectForgetsFollows();
         bounceNotWantedAgainCancels();
         restingBounceCancels();
