@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <future>
 #include <print>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -67,6 +68,40 @@ auto staleCallIsRefusedAtOnce() -> bool
     return call.wait_for(atOnce) == std::future_status::ready && !call.get();
 }
 
+constexpr std::chrono::seconds unclaimedTooLong{61}; // an assignment nobody came for is given back after 60 s
+
+// A client that came for its build may still upload the closure before it
+// calls again. Its assignment is not one nobody came for.
+auto claimedAssignmentIsKept() -> bool
+{
+    nixgrpc::Metrics metrics{""};
+    auto now = nixgrpc::Clock::now();
+    Builder builder(
+        {.advertise = "w:0",
+         .systems = {"x86_64-linux"},
+         .features = {},
+         .maxJobs = 1,
+         .now = [&] -> nixgrpc::Clock::time_point { return now; }},
+        metrics);
+    std::vector<std::string> givenBack;
+    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
+        if (msg.has_done()) {
+            givenBack.push_back(msg.done().drv_path());
+        }
+        return true;
+    });
+    auto unclaimed = expectOf(3);
+    unclaimed.set_drv_path("b.drv");
+    builder.onExpect(expectOf(2));
+    builder.onExpect(unclaimed);
+    if (!builder.claim("a.drv", 2)) {
+        return false;
+    }
+    now += unclaimedTooLong;
+    builder.tick();
+    return givenBack == std::vector<std::string>{"b.drv"} && builder.holding() == 1;
+}
+
 auto run() -> int
 {
     if (!earlyCallWaits()) {
@@ -75,6 +110,10 @@ auto run() -> int
     }
     if (!staleCallIsRefusedAtOnce()) {
         std::println("FAIL a call for an assignment that is over waits for it");
+        return EXIT_FAILURE;
+    }
+    if (!claimedAssignmentIsKept()) {
+        std::println("FAIL an assignment a client came for is given back as one nobody came for");
         return EXIT_FAILURE;
     }
     if (!greetsFirst()) {
