@@ -13,14 +13,32 @@
 #include <utility>
 #include <vector>
 
+#include <google/protobuf/repeated_ptr_field.h>
+
 #include "logfmt.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
+#include "scheduler.hh"
 
 namespace nixgrpc {
 
 using nix::remote::WorkerMsg;
 using nix::remote::WorkerMsgs;
+
+namespace {
+void addMachines(google::protobuf::RepeatedPtrField<nix::remote::Machine> & into, const std::vector<sched::Machine> & machines)
+{
+    for (const auto & machine : machines) {
+        auto * out = into.Add();
+        for (const auto & [system, offered] : machine.systems) {
+            nix::remote::MachineFeatures features;
+            features.mutable_features()->Add(offered.begin(), offered.end());
+            out->mutable_systems()->emplace(system, std::move(features));
+        }
+        out->set_jobs(machine.jobs);
+    }
+}
+} // namespace
 
 Builder::Builder(Config config, Metrics & metrics)
     : config(std::move(config))
@@ -189,6 +207,7 @@ auto Builder::hello() -> WorkerMsg
     }
     hel->set_max_jobs(config.maxJobs);
     hel->set_publish_failing(publishFailing_);
+    addMachines(*hel->mutable_machines(), machines_);
     auto lck = state.lock();
     lck->newestExpect = 0; // a new session, maybe of a new scheduler, counts anew
     // A slot nobody claimed is dropped, not reported: the scheduler would
@@ -214,6 +233,18 @@ auto Builder::greet() -> bool
     }
     greeted_ = send(msgs);
     return greeted_;
+}
+
+void Builder::setMachines(std::vector<sched::Machine> machines)
+{
+    std::scoped_lock const lock(unavailableMutex);
+    if (machines == machines_) {
+        return;
+    }
+    machines_ = std::move(machines);
+    if (greeted_) {
+        send(load());
+    }
 }
 
 void Builder::onAvailability(std::function<void(bool)> changed)
@@ -254,6 +285,7 @@ auto Builder::load() const -> WorkerMsg
     WorkerMsg msg;
     msg.mutable_load()->set_draining(draining());
     msg.mutable_load()->set_publish_failing(publishFailing_);
+    addMachines(*msg.mutable_load()->mutable_machines(), machines_);
     return msg;
 }
 

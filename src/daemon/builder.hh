@@ -24,6 +24,7 @@
 #include "log-spill.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
+#include "scheduler.hh"
 
 namespace nixgrpc {
 
@@ -147,6 +148,10 @@ public:
         return unavailable_ != 0;
     }
 
+    // The machines its nix-daemon hands builds on to (Hello.machines), none
+    // at first. A change is also sent to the scheduler, in a Load.
+    void setMachines(std::vector<sched::Machine> machines);
+
     // Give back unclaimed Expects nobody came for. Called from the serve loop.
     void tick();
 
@@ -175,6 +180,7 @@ private:
     mutable nix::Sync<State> state;
     mutable nix::Sync<SendFn> sendFn;
     std::atomic<uint8_t> unavailable_{0};
+    std::vector<sched::Machine> machines_; // under unavailableMutex
     // Orders the Load messages of concurrent changes, and keeps them behind
     // the Hello of their session.
     std::mutex unavailableMutex;

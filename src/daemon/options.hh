@@ -25,6 +25,9 @@ struct Options
     std::string socketPath = "/nix/var/nix/daemon-socket/socket";
     // Store URI for the native bulk RPCs. Defaults to the proxy socket.
     std::string storeUri;
+    // The machines this builder's nix-daemon hands builds on to, as JSON
+    // (machines.hh). Read at start and whenever the file changes.
+    std::string machinesFile;
     std::string tlsCert;
     std::string tlsKey;
     std::string clientCA;
