@@ -210,7 +210,7 @@ if build_server
     {'darwin': 'src/daemon/sandbox-darwin.cc', 'linux': 'src/daemon/sandbox-linux.cc'}.get(host_machine.system(), 'src/daemon/sandbox-unsupported.cc'),
   ] + (host_machine.system() == 'darwin' ? ['src/daemon/sbpl.cc'] : [])
 
-  executable('nix-grpc-daemon',
+  daemon_exe = executable('nix-grpc-daemon',
     sources : daemon_sources + [gen, eds_gen],
     include_directories : [gen_inc, src_inc],
     cpp_pch : do_pch ? ['pch/daemon_pch.hh'] : [],
@@ -410,6 +410,11 @@ if build_server
     dependencies : [threads_dep],
     cpp_args : ['-UNDEBUG'],
   ))
+
+  # These start the daemon itself, on ports it picks (tests/testdaemon.py).
+  # -B: importing the helper writes no bytecode into the source tree.
+  python = find_program('python3')
+  test('startup-line', python, args : ['-B', files('tests/startup-line-test.py'), daemon_exe], timeout : 180)
 endif
 
 # --- fuzzers ----------------------------------------------------------------

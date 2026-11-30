@@ -86,6 +86,8 @@ stdenv.mkDerivation {
         ../../tests/http-test.cc
         ../../tests/dispatcher-bench.cc
         ../../tests/scheduler-grpc-bench.cc
+        ../../tests/testdaemon.py
+        ../../tests/startup-line-test.py
       ]
     );
   };
