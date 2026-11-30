@@ -23,6 +23,7 @@
 #include "executor.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
+#include "scheduler.hh"
 
 namespace {
 
@@ -239,6 +240,29 @@ auto backOnGiverWhileOtherBusy(nix::remote::Done::Reason reason) -> bool
     farm.disp.workerGone(giver.conn);
     farm.disp.workerGone(busy.conn);
     return back;
+}
+
+// The hold of a build that only its worker's Hello names runs from the Hello.
+void aBuildOnlyItsWorkerNamesIsRevokedAfterTheHold()
+{
+    constexpr double later = 5e3;
+    Farm farm;
+    Session lone;
+    farm.nowMs = later;
+    nix::remote::WorkerMsgs msgs;
+    auto * hel = msgs.add_msgs()->mutable_hello();
+    hel->set_addr("w:1");
+    hel->add_systems("x");
+    hel->set_max_jobs(1);
+    hel->add_running()->set_drv_path("a.drv");
+    farm.disp.workerMsgs(lone.conn, msgs);
+    farm.nowMs = later + nixgrpc::sched::Core::holdMs - 1;
+    farm.disp.tick();
+    assert(lone.revoked.empty());
+    farm.nowMs = later + nixgrpc::sched::Core::holdMs;
+    farm.disp.tick();
+    assert(lone.revoked == std::vector<std::string>{"a.drv"});
+    farm.disp.workerGone(lone.conn);
 }
 
 void aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker()
@@ -585,6 +609,7 @@ try {
     aClientThatCannotReachItsWorkerIsSentElsewhere();
     aWorkerThatRestedGetsItsDerivationBack();
     aFailingWorkerIsRested();
+    aBuildOnlyItsWorkerNamesIsRevokedAfterTheHold();
     aBuildGivenBackForAFailureOfItsWorkerWaitsForTheOther();
     aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker();
     loopbackWorkerMayAnswerACommand();
