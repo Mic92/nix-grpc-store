@@ -89,6 +89,7 @@ stdenv.mkDerivation {
         ../../tests/testdaemon.py
         ../../tests/startup-line-test.py
         ../../tests/keepalive-test.py
+        ../../tests/plugin-client.cc
       ]
     );
   };

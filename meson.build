@@ -150,7 +150,7 @@ else
   module_suffix = 'so'
 endif
 
-shared_module('nix-grpc-store',
+client_plugin = shared_module('nix-grpc-store',
   sources : ['src/client/store.cc', 'src/client/build.cc', 'src/client/transfer.cc', 'src/client/channel.cc', gen],
   include_directories : [gen_inc, src_inc],
   cpp_pch : do_pch ? ['pch/client_pch.hh'] : [],
@@ -419,6 +419,12 @@ if build_server
   keepalive_test = ['-B', files('tests/keepalive-test.py')]
   test('keepalive-daemon', python, args : keepalive_test + ['daemon', daemon_exe], timeout : 360)
   test('keepalive-builder', python, args : keepalive_test + ['builder', daemon_exe], timeout : 360)
+  # The plugin as nix loads it, with one store query.
+  plugin_client = executable('plugin-client',
+    sources : ['tests/plugin-client.cc'],
+    dependencies : common_deps + [nix_store_dep, nix_util_dep, dependency('dl')],
+  )
+  test('keepalive-client', python, args : keepalive_test + ['client', plugin_client, client_plugin], timeout : 360)
 endif
 
 # --- fuzzers ----------------------------------------------------------------

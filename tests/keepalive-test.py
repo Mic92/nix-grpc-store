@@ -2,15 +2,19 @@
 """A peer that goes silent without closing its connection is pinged and, when
 it does not answer, dropped: the HTTP/2 keepalive (src/keepalive.hh) of
   daemon   the daemon's server, towards a client;
-  builder  a builder's session, towards its scheduler.
+  builder  a builder's session, towards its scheduler;
+  client   the store plugin, towards the daemon.
 The silent peer is this test. It speaks HTTP/2 as far as a peer must before
 anything is asked of it, its own SETTINGS and the ack of the other side's,
 and answers nothing after that.
 
 usage: keepalive-test.py daemon|builder <nix-grpc-daemon>
+       keepalive-test.py client <plugin-client> <nix-grpc-store plugin>
 """
 
+import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -126,6 +130,20 @@ def builder(tmp, exe):
         testdaemon.stop(proc)
 
 
+def client(tmp, exe, plugin):
+    port, conns, dropped = server()
+    log = os.path.join(tmp, "client.log")
+    with open(log, "w") as out:
+        argv = [exe, plugin, f"grpc://127.0.0.1:{port}?insecure=true"]
+        proc = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT)
+    try:
+        dropped.wait(PATIENCE)
+        return verdict("client", conns, log)
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        sys.exit({"daemon": daemon, "builder": builder}[sys.argv[1]](tmp, *sys.argv[2:]))
+        sys.exit({"daemon": daemon, "builder": builder, "client": client}[sys.argv[1]](tmp, *sys.argv[2:]))
