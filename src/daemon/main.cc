@@ -1397,12 +1397,14 @@ void serve(
                               : std::chrono::seconds(1);
     bool draining = false;
     for (;;) {
+        // Also while draining: unclaimed leases and the temp roots of expired
+        // sessions must not last until exit.
+        coord.tick();
+        service.tick();
         if (stopSignal == 0) {
             if (options.idleTimeout && idle.idleFor() >= *options.idleTimeout) {
                 return;
             }
-            coord.tick();
-            service.tick();
         } else {
             if (!draining) {
                 draining = true;
@@ -1412,7 +1414,6 @@ void serve(
                 }
                 server.GetHealthCheckService()->SetServingStatus("", false);
             }
-            coord.tick(); // gives back unclaimed leases
             if (stopSignal >= nixgrpc::kCancelBuilds || drained(coord, metrics)) {
                 return;
             }
