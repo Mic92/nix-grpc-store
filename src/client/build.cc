@@ -460,12 +460,33 @@ struct GrpcStore::Run {
     }
   }
 
-  void attach(grpc::ClientReaderWriter<remote::ClientMsgs, remote::SchedMsgs> * fresh) {
+  // False after an interrupt: the run leaves, and writes nothing on a
+  // stream opened since.
+  auto attach(grpc::ClientReaderWriter<remote::ClientMsgs, remote::SchedMsgs> * fresh) -> bool {
     std::scoped_lock const lock(mutex);
+    if (isInterrupted()) {
+      return false;
+    }
     stream = fresh;
     closed = false;
     exe.connected();
     flushLocked();
+    return true;
+  }
+
+  // On SIGINT, with a live stream: every job ends, and the Cancels of
+  // those the stream follows go out before WritesDone (flushLocked, no job
+  // left), so the scheduler revokes their builds and closes the stream.
+  // Without a stream, or when the write fails, nothing more is sent. False
+  // without a stream: the call that would open one is to be cancelled.
+  auto leave() -> bool {
+    std::scoped_lock const lock(mutex);
+    if (stream == nullptr) {
+      return false;
+    }
+    exe.interrupted();
+    flushLocked();
+    return true;
   }
 
   auto detach() -> size_t {
@@ -568,13 +589,16 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
   grpc::Status status;
   nixgrpc::Backoff backoff([this] -> std::chrono::milliseconds { return restartGrace(); });
   bool handover = false;
+  nixgrpc::Leave leave([&run] -> bool { return run.leave(); });
   for (;;) {
-    nixgrpc::Call call;
+    nixgrpc::Call call(leave);
     addHeaders(call.ctx(), headers);
     auto const before = run.progress();
     auto const opened = std::chrono::steady_clock::now();
     auto stream = sched->Schedule(&call.ctx());
-    run.attach(stream.get());
+    if (!run.attach(stream.get())) {
+      call.ctx().TryCancel();
+    }
     debug("grpc: Schedule stream open, %d jobs", run.jobs.size());
     auto const [answered, restarting] = readSchedule(*stream, run, call.ctx());
     status = stream->Finish();
@@ -596,7 +620,9 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
     // retries after an announced restart belong to the same handover.
     handover = recovered ? restarting : handover || restarting;
     logReconnect(config->authority.to_string(), status, handover);
-    std::this_thread::sleep_for(backoff.next());
+    if (leave.pause(backoff.next())) {
+      return status;
+    }
   }
 }
 
