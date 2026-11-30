@@ -402,8 +402,13 @@ public:
             auto const substitute = request->substitute() && rpc.caller.role >= nixgrpc::Role::write;
             std::vector<std::string> valid;
             nixgrpc::Metrics::Phase phase(metrics, "QueryValidPaths", "query");
-            auto const here = localStore->queryValidPaths(paths, substitute ? nix::Substitute : nix::NoSubstitute);
+            auto here = localStore->queryValidPaths(paths, substitute ? nix::Substitute : nix::NoSubstitute);
                 holdForSession(rpc, {here.begin(), here.end()});
+            // Present only if still valid once held: the garbage collector
+            // may take a path between the query and the hold.
+            if (rpc.context->client_metadata().contains("x-nix-session")) {
+                here = localStore->queryValidPaths(here, nix::NoSubstitute);
+            }
             for (const auto & path : here) {
                 reply->add_paths(std::string(path.to_string()));
                 valid.push_back(localStore->printStorePath(path));

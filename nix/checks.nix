@@ -110,6 +110,12 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     touch $out
   '';
 
+  query-hold = import ../tests/query-hold.nix {
+    inherit pkgs;
+    nix = nixPackages.nix-everything;
+    package = packages.default;
+  };
+
   # Exercises the README ACME/step-ca substituter example.
   acme-vm = import ../tests/acme-substituter-test.nix {
     inherit pkgs;
