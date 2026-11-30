@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """A peer that goes silent without closing its connection is pinged and, when
 it does not answer, dropped: the HTTP/2 keepalive (src/keepalive.hh) of
-  daemon   the daemon's server, towards a client.
+  daemon   the daemon's server, towards a client;
+  builder  a builder's session, towards its scheduler.
 The silent peer is this test. It speaks HTTP/2 as far as a peer must before
 anything is asked of it, its own SETTINGS and the ack of the other side's,
 and answers nothing after that.
 
-usage: keepalive-test.py daemon <nix-grpc-daemon>
+usage: keepalive-test.py daemon|builder <nix-grpc-daemon>
 """
 
 import socket
 import sys
 import tempfile
+import threading
 import time
 
 import testdaemon
@@ -89,6 +91,41 @@ def daemon(tmp, exe):
         testdaemon.stop(proc)
 
 
+def server():
+    """A server that is the silent peer on every connection it gets. Returns
+    its port, the connections, and an event set once one of them was pinged
+    and then closed. Its threads print nothing: a thread still printing when
+    the interpreter exits aborts it."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    conns = []
+    dropped = threading.Event()
+
+    def serve(sock):
+        with sock:
+            conn = silent(sock, False, conns)
+        if conn["pings"] and conn["closed"] is not None:
+            dropped.set()
+
+    def accept():
+        while True:
+            sock, _ = listener.accept()
+            threading.Thread(target=serve, args=(sock,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return listener.getsockname()[1], conns, dropped
+
+
+def builder(tmp, exe):
+    port, conns, dropped = server()
+    scheduler = f"http://127.0.0.1:{port}"
+    proc, log = testdaemon.start(exe, tmp, "--listen", "127.0.0.1:0", "--role", "builder", "--scheduler", scheduler)
+    try:
+        dropped.wait(PATIENCE)
+        return verdict("builder", conns, log)
+    finally:
+        testdaemon.stop(proc)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        sys.exit({"daemon": daemon}[sys.argv[1]](tmp, *sys.argv[2:]))
+        sys.exit({"daemon": daemon, "builder": builder}[sys.argv[1]](tmp, *sys.argv[2:]))

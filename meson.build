@@ -418,6 +418,7 @@ if build_server
   # Each waits for the keepalive's ping and then for the drop, about 80 s.
   keepalive_test = ['-B', files('tests/keepalive-test.py')]
   test('keepalive-daemon', python, args : keepalive_test + ['daemon', daemon_exe], timeout : 360)
+  test('keepalive-builder', python, args : keepalive_test + ['builder', daemon_exe], timeout : 360)
 endif
 
 # --- fuzzers ----------------------------------------------------------------
