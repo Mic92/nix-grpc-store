@@ -1,6 +1,7 @@
 // Which failures the client retries, and the backoff under a deadline.
 
 #include <cassert>
+#include <chrono>
 
 #include <grpcpp/support/status.h>
 
@@ -46,11 +47,51 @@ void classifiesFarmErrors()
     assert(!nixgrpc::streamBroken(unavailable("Getting metadata from plugin failed with error: token file '/run/Stream removed/token' is empty or multi-line")));
 }
 
+constexpr std::chrono::seconds budget{10};
+constexpr std::chrono::seconds each{12};
+// Ends a loop that would not end.
+constexpr int most = 100;
+
+// The attempts retryWithin() makes on this test's own clock when every
+// attempt takes `each` and fails with `failure`. `accepts`: the server
+// accepted each.
+auto attemptsMade(bool accepts, const grpc::Status & failure) -> int
+{
+    std::chrono::steady_clock::time_point clock;
+    int made = 0;
+    auto const last = nixgrpc::retryWithin(
+        [] -> std::chrono::milliseconds { return budget; },
+        [&](bool & accepted) -> grpc::Status {
+            accepted = accepts;
+            clock += each;
+            return ++made < most ? failure : grpc::Status::OK;
+        },
+        [&] -> std::chrono::steady_clock::time_point { return clock; },
+        [&](const grpc::Status & /*failed*/, std::chrono::milliseconds pause) -> void { clock += pause; });
+    // What it gave up with is what the caller reports.
+    assert(last.error_code() == failure.error_code() && last.error_message() == failure.error_message());
+    return made;
+}
+
+void retriesEndWithinTheBudget()
+{
+    // A cut behind a proxy, once the server's headers are out.
+    grpc::Status const cut{grpc::StatusCode::INTERNAL, "Stream removed (RST_STREAM)"};
+    // Accepted and cut off every time: the attempts' own time never counts,
+    // the pauses do, and 0.5 + 1 + 2 + 4 s fit in 10 s where 4 s more do not.
+    assert(attemptsMade(true, cut) == 5);
+    // What the server answers counts as before, a failed publish too.
+    assert(attemptsMade(true, unavailable("publish failed: niks3 push exited with 1")) == 2);
+    // A stream that broke before the server accepted is not retried.
+    assert(attemptsMade(false, cut) == 1);
+}
+
 } // namespace
 
 auto main() -> int
 try {
     classifiesFarmErrors();
+    retriesEndWithinTheBudget();
     return 0;
 } catch (...) {
     return 1;

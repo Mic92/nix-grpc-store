@@ -115,4 +115,36 @@ struct RetryPolicy
     }
 };
 
+// Calls `attempt` again while it fails with goneAway(), or with a stream that
+// broke after the server accepted the call (`attempt` sets its argument
+// then), and returns the last status. `pause` waits before each retry. The
+// budget runs from the first failure, not the call's start, so a long upload
+// cut off late still gets all of it. The time of a later attempt that was
+// accepted and then broke does not count either. The pauses always count,
+// so the retries end. `now` and `pause` are the caller's: tests have a clock.
+template<typename Budget, typename Attempt, typename Now, typename Pause>
+auto retryWithin(const Budget & budget, const Attempt & attempt, const Now & now, const Pause & pause)
+    -> grpc::Status
+{
+    std::optional<std::chrono::steady_clock::time_point> deadline;
+    for (unsigned retry = 1;; retry++) {
+        bool accepted = false;
+        auto const began = now();
+        auto const status = attempt(accepted);
+        bool const cut = accepted && streamBroken(status);
+        if (!goneAway(status) && !cut) {
+            return status;
+        }
+        if (!deadline) {
+            deadline = now() + budget();
+        } else if (cut) {
+            *deadline += now() - began;
+        }
+        if (now() + retryPause(retry) > *deadline) {
+            return status;
+        }
+        pause(status, retryPause(retry));
+    }
+}
+
 } // namespace nixgrpc

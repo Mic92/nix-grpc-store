@@ -508,6 +508,15 @@ public:
             if (!reader->Read(&first)) {
                 return {grpc::StatusCode::INVALID_ARGUMENT, "empty AddMultipleToStore stream"};
             }
+            // Importing and publishing can take minutes. A client that asks
+            // is told now that its upload was taken, and does not count
+            // that time if the call is cut off. Only if it asks: after
+            // early headers a balancer reports a cut in other words, which
+            // a client that does not know them does not retry.
+            if (context->client_metadata().contains("x-nix-tell-accepted")) {
+                context->AddInitialMetadata("x-nix-accepted", "1");
+                reader->SendInitialMetadata();
+            }
             auto repair = first.repair() ? nix::Repair : nix::NoRepair;
             // The nix-daemon downgrades this to CheckSigs if we are not a
             // trusted user, same as for the tunnelled protocol.
