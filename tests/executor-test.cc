@@ -246,6 +246,26 @@ void everyEndCancels()
     assert(exe.takeCancels().empty());
 }
 
+// An interrupt ends every job that does not run, so the scheduler hears a
+// Cancel for each one we follow; a running one ends with its call, and is
+// not wanted again if that call ends as a bounce.
+void interruptCancelsEveryFollow()
+{
+    Executor exe({.threads = 2, .rescheduleRetries = Executor::defaultRescheduleRetries, .keepGoing = true});
+    auto const running = exe.add(0, {});
+    auto const wanted = exe.add(0, {});
+    exe.add(0, {wanted}); // blocked
+    exe.connected();
+    exe.takeWants();
+    exe.onAssigned(running, place("a"));
+    exe.next();
+    exe.interrupted();
+    assert(outcome(exe, wanted) == Outcome::cancelled);
+    assert((exe.takeCancels() == std::vector<JobId>{wanted}) && exe.remainingJobs() == 1);
+    exe.bounced(running, Clock::now());
+    assert((exe.takeCancels() == std::vector<JobId>{running}) && exe.remainingJobs() == 0);
+}
+
 // A dropped stream ends the scheduler's follows: nothing left to cancel.
 void disconnectForgetsFollows()
 {
@@ -354,6 +374,7 @@ auto main() -> int
         reconnectAndAbandon();
         missingInput();
         everyEndCancels();
+        interruptCancelsEveryFollow();
         disconnectForgetsFollows();
         bounceNotWantedAgainCancels();
         restingBounceCancels();

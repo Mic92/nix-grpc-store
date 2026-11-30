@@ -405,6 +405,18 @@ public:
 
     [[nodiscard]] auto refused(JobId jid) const -> uint64_t { return jobs.at(jid).refused; }
 
+    // The user interrupted. Every job that does not run ends now, and so
+    // is cancelled at the scheduler; a running one ends with its call.
+    void interrupted()
+    {
+        stopping = true;
+        for (JobId jid = 0; jid < jobs.size(); jid++) {
+            if (!std::holds_alternative<state::Running>(jobs.at(jid).state)) {
+                settle(jid, cancelledDone());
+            }
+        }
+    }
+
     // No scheduler any more. Placed jobs still build; everything else, now
     // or released later, fails as lost.
     void abandon()

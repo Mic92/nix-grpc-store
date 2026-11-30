@@ -650,6 +650,55 @@ fn interrupting_the_client_stops_the_build_on_the_worker() {
 }
 
 #[test]
+fn a_client_interrupted_while_its_build_waits_for_a_worker_leaves() {
+    farm_ready();
+    succeed(
+        CLIENT,
+        &[
+            "systemd-run",
+            "--unit",
+            "idle",
+            "nix",
+            "build",
+            "--store",
+            &envoy(),
+            "--eval-store",
+            "auto",
+            "-f",
+            &expr("JOB"),
+            "--argstr",
+            "tag",
+            "idle",
+            "--arg",
+            "features",
+            r#"["gpu"]"#,
+        ],
+    );
+    // A client that does not leave must not stay for the next test.
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            run_t(CLIENT, &["systemctl", "stop", "idle"], 120);
+        }
+    }
+    let _stop = Stop;
+    // No worker offers the feature: the build waits at the scheduler and no
+    // call of the client runs.
+    let unplaceable = format!(
+        r#"nix_grpc_sched_system{{features="gpu",kind="unplaceable",system="{}"}}"#,
+        system()
+    );
+    retry(60, "one unplaceable build", || {
+        gauge(leader(), &unplaceable) == 1
+    });
+    succeed(CLIENT, &["systemctl", "kill", "-s", "INT", "idle"]);
+    wait_unit_done("idle", 20);
+    retry(30, "no unplaceable build", || {
+        gauge(leader(), &unplaceable) == 0
+    });
+}
+
+#[test]
 fn a_deploy_mid_build_drains_and_the_new_generation_takes_over() {
     farm_ready();
     spawn_build("sw", "sw");

@@ -485,6 +485,14 @@ struct GrpcStore::Run {
     flushLocked();
   }
 
+  // On SIGINT: the Cancels go out, and WritesDone once the running builds
+  // have ended, so the scheduler revokes them and closes the stream.
+  void leave() {
+    std::scoped_lock const lock(mutex);
+    exe.interrupted();
+    flushLocked();
+  }
+
     void collectResults() {
     using nixcompat::FailureStatus;
     using nixgrpc::exec::Outcome;
@@ -568,7 +576,7 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
   std::optional<nixgrpc::Backoff> backoff;
   bool handover = false;
   for (;;) {
-    nixgrpc::Call call;
+    nixgrpc::Call call([&run] -> void { run.leave(); });
     addHeaders(call.ctx(), headers);
     auto const before = run.progress();
     auto const opened = std::chrono::steady_clock::now();
