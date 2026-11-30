@@ -1,11 +1,16 @@
 // The Dispatcher driven through the calls its transports make, without gRPC.
 
+#include <algorithm>
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "dispatcher.hh"
@@ -292,6 +297,96 @@ void aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes()
     farm.disp.workerGone(tunnelled.conn);
 }
 
+// A scheduler with a cache to ask looks a stream message's Wants up on a
+// side thread. A Cancel, which needs no lookup, waits for the earlier Want
+// of its job: applied first it would cancel nothing, and the job would then
+// be placed for a client that no longer follows it.
+void aCancelDoesNotPassItsJobsWantInLookup()
+{
+    constexpr std::chrono::minutes bound{1}; // no wait below is without end
+    nixgrpc::Metrics metrics{""};
+    std::mutex mtx;
+    std::condition_variable cond;
+    std::vector<std::string> asked; // of the cache; under mtx, as the next two
+    bool answer = false;            // the cache may answer for first.drv
+    std::vector<std::string> told;  // what the worker was told
+    auto const has = [](const std::vector<std::string> & list, const std::string & item) -> bool {
+        return std::ranges::find(list, item) != list.end();
+    };
+    auto const seen = [&](const std::vector<std::string> & list, const std::string & item) -> bool {
+        std::unique_lock lock(mtx);
+        return cond.wait_for(lock, bound, [&] -> bool { return has(list, item); });
+    };
+    Dispatcher::Worker worker{
+        .send = [&](const nix::remote::SchedCmd & cmd) -> bool {
+            const std::scoped_lock lock(mtx);
+            if (cmd.has_expect()) {
+                told.push_back("expect " + cmd.expect().drv_path());
+            }
+            if (cmd.has_revoke()) {
+                told.push_back("revoke " + cmd.revoke().drv_path());
+            }
+            cond.notify_all();
+            return true;
+        },
+        .abort = [] -> void {},
+        .id = {}};
+    Dispatcher disp{
+        Dispatcher::Config{
+            .defaultSystem = "x",
+            .present = [&](const std::vector<std::string> & keys) -> std::unordered_set<std::string> {
+                std::unique_lock lock(mtx);
+                asked.insert(asked.end(), keys.begin(), keys.end());
+                cond.notify_all();
+                if (has(keys, "first.drv")) {
+                    cond.wait_for(lock, bound, [&] -> bool { return answer; });
+                }
+                return {};
+            },
+            .lookupThreads = 1,
+            .nowMs = [] -> double { return 0; }},
+        metrics};
+    {
+        nix::remote::WorkerMsgs msgs;
+        auto * hel = msgs.add_msgs()->mutable_hello();
+        hel->set_addr("w:1");
+        hel->add_systems("x");
+        hel->set_max_jobs(2);
+        disp.workerMsgs(worker, msgs);
+    }
+    auto const client = disp.connectClient([](const nix::remote::SchedMsg & /*msg*/) -> bool { return true; }, [] -> void {});
+    // The cache key of a Want is its name.
+    auto const wants = [&](const std::string & drv) -> void {
+        nix::remote::ClientMsgs msgs;
+        auto * want = msgs.add_msgs()->mutable_want();
+        want->set_drv_path(drv);
+        want->set_system("x");
+        want->add_out_keys(drv);
+        disp.clientMsgs(client, msgs);
+    };
+
+    wants("first.drv"); // its lookup waits for `answer`
+    assert(seen(asked, "first.drv"));
+    {
+        nix::remote::ClientMsgs msgs; // needs no lookup
+        msgs.add_msgs()->mutable_cancel()->set_drv_path("first.drv");
+        disp.clientMsgs(client, msgs);
+    }
+    {
+        const std::scoped_lock lock(mtx);
+        answer = true;
+    }
+    cond.notify_all();
+    wants("last.drv"); // looked up after first.drv, on the one lookup thread
+    assert(seen(told, "expect last.drv"));
+    {
+        const std::scoped_lock lock(mtx);
+        assert((told == std::vector<std::string>{"expect first.drv", "revoke first.drv", "expect last.drv"}));
+    }
+    disp.clientGone(client);
+    disp.workerGone(worker);
+}
+
 } // namespace
 
 auto main() -> int
@@ -306,6 +401,7 @@ try {
     loopbackWorkerMayAnswerACommand();
     endOfADroppedSessionKeepsTheNewOne();
     dropPlacesItsWorkElsewhere();
+    aCancelDoesNotPassItsJobsWantInLookup();
     return 0;
 } catch (std::exception &) {
     return 1;
