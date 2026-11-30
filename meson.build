@@ -425,6 +425,7 @@ if build_server
     dependencies : common_deps + [nix_store_dep, nix_util_dep, dependency('dl')],
   )
   test('keepalive-client', python, args : keepalive_test + ['client', plugin_client, client_plugin], timeout : 360)
+  test('listen', python, args : ['-B', files('tests/listen-test.py'), daemon_exe], timeout : 180)
 endif
 
 # --- fuzzers ----------------------------------------------------------------
