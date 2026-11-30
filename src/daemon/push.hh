@@ -2,6 +2,7 @@
 // The long-running `niks3 push --stdin` child and acknowledged publishing through it.
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -24,6 +25,7 @@
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
+#include <unistd.h>
 
 #include <nix/util/error.hh>
 #include <nix/util/sync.hh>
@@ -300,13 +302,16 @@ private:
         }
         nix::Pipe toChild;
         nix::Pipe fromChild;
+        nix::Pipe childErr;
         toChild.create();
         fromChild.create();
+        childErr.create();
         // dieWithParent (PDEATHSIG) fires when the forking gRPC thread exits.
         lck->pid = nix::startProcess(
             [&] -> void {
                 if (dup2(toChild.readSide.get(), STDIN_FILENO) == -1
-                    || dup2(fromChild.writeSide.get(), STDOUT_FILENO) == -1) {
+                    || dup2(fromChild.writeSide.get(), STDOUT_FILENO) == -1
+                    || dup2(childErr.writeSide.get(), STDERR_FILENO) == -1) {
                     throw nix::SysError("dup2");
                 }
                 nix::Strings const args(argv.begin(), argv.end());
@@ -314,11 +319,49 @@ private:
                 throw nix::SysError("exec %s", argv.front());
             },
             {.dieWithParent = false});
+        std::thread([errs = std::make_shared<nix::AutoCloseFD>(std::move(childErr.readSide))] -> void {
+            copyStderr(errs->get());
+        }).detach();
         lck->stdinFd = std::make_shared<nix::AutoCloseFD>(std::move(toChild.writeSide));
         reader = std::thread([this, acks = std::make_shared<nix::AutoCloseFD>(std::move(fromChild.readSide))] -> void {
             readAcks(acks->get());
         });
         logLine(LogLevel::info, {{"event", "niks3_push_started"}, {"pid", std::to_string(static_cast<pid_t>(lck->pid))}});
+    }
+
+    // The child's stderr is a pipe of its own, copied to ours through the
+    // log writer by a thread per child. Were it ours, a stderr whose reader
+    // holds it up would put the child to sleep in its write (niks3 push logs
+    // a line per path before it acks), and every push would wait for an ack.
+    // Whole lines go as they are read. A line with no end waits for it until
+    // `most` bytes are held, then goes in pieces. What is left when the pipe
+    // ends, once the child and whatever it left holding it are gone, gets a
+    // newline.
+    static void copyStderr(int errFd)
+    {
+        constexpr size_t most = 65536;
+        std::string chunk(most, '\0');
+        std::string text;
+        for (;;) {
+            auto const got = ::read(errFd, chunk.data(), chunk.size());
+            if (got < 0 && errno == EINTR) {
+                continue;
+            }
+            if (got <= 0) {
+                if (!text.empty()) {
+                    logText(text + "\n");
+                }
+                return;
+            }
+            text.append(chunk.data(), static_cast<size_t>(got));
+            auto const end = text.rfind('\n');
+            if (end == std::string::npos && text.size() < most) {
+                continue;
+            }
+            auto const whole = end == std::string::npos ? text.size() : end + 1;
+            logText(text.substr(0, whole));
+            text.erase(0, whole);
+        }
     }
 
     void readAcks(int acksFd)
