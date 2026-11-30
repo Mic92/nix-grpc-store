@@ -9,7 +9,8 @@ fn idle_exit_and_socket_activation() {
     assert_eq!(unit_state("nix-grpc-daemon.service"), "inactive");
     let out = succeed(&["nix", "store", "info", "--json", "--store", STORE]);
     assert!(out.contains(r#""url":"grpc://127.0.0.1:50051"#), "{out}");
-    assert_eq!(unit_state("nix-grpc-daemon.service"), "active");
+    // The daemon answers before it reports ready: the unit may still be "activating".
+    wait_for_unit("nix-grpc-daemon.service");
     retry(30, "the daemon exits when idle", || {
         unit_state("nix-grpc-daemon.service") == "inactive"
     });
