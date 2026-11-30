@@ -8,6 +8,8 @@
   niks3,
   mockOidc,
   e2eTests,
+  # "main" or "restarts": each boots the farm afresh
+  phase ? "main",
 }:
 
 let
@@ -205,7 +207,7 @@ let
   '';
 in
 pkgs.testers.runNixOSTest {
-  name = "nix-grpc-farm";
+  name = "nix-grpc-farm-${phase}";
   globalTimeout = 1800;
 
   # For the vsock device the agent of tests/e2e listens on.
@@ -358,7 +360,7 @@ pkgs.testers.runNixOSTest {
         "NGS_SLOW_EXPR": "${slowExpr}",
     }
     nodes = {"client": client, "lb": lb, "worker1": worker1, "worker2": worker2}
-
+  '' + lib.optionalString (phase == "main") ''
     with subtest("extraSystems are advertised"):
         # Either worker may hold the scheduler role.
         def advertised(last_try: bool) -> bool:
@@ -373,5 +375,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("scheduler and lifecycle"):
         run_e2e(nodes, env, "farm::serial::", "--test-threads=1")
+  '' + lib.optionalString (phase == "restarts") ''
+    with subtest("restarts and deploys"):
+        run_e2e(nodes, env, "farm::restarts::", "--test-threads=1")
   '';
 }
