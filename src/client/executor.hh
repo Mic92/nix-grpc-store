@@ -405,10 +405,10 @@ public:
             return;
         }
         // We take no placement until we want the job again (onAssigned): one
-        // made meanwhile would hold a slot until it expires unclaimed. Not
-        // after a refusal: the scheduler hears that only from a follower. Not
-        // after a cut either: a Cancel would revoke the build we go back to.
-        if (!why.refused && !why.cut) {
+        // made meanwhile would hold a slot until it expires unclaimed. After a
+        // refusal too: the Cancel ends the refused placement. Not after a cut:
+        // a Cancel would revoke the build we go back to.
+        if (!why.cut) {
             unfollow(jid);
         }
         bool const free = why.left && job.leftBy.insert(run->at.addr).second;

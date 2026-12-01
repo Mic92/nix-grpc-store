@@ -794,9 +794,10 @@ void testOwnersShareTheirPlace()
 
 // The client's executor and the scheduler, joined as the client's flush and
 // Dispatcher::onWant join them. The worker of the one build is gone and
-// every later call to it is refused. The job rests, and its next Want must
-// still come from a follower, or the scheduler does not hear the refusal
-// and answers with the held placement until the client gives up.
+// every later call to it is refused, as bounceOf reads a worker not reached:
+// refused and left. The refusal unfollows the job, which ends the held
+// placement, so its next Want is placed on the other worker; the first
+// refusal by the worker is free, or the client gave up first.
 void testARestingClientRefusesADeadWorker()
 {
     namespace ex = nixgrpc::exec;
@@ -841,7 +842,7 @@ void testARestingClientRefusesADeadWorker()
     // The first status is a stream that broke, every later one a refusal.
     bool refused = false;
     while (run && run->second.addr == "w0") {
-        exe.bounced(job, now, {.refused = refused});
+        exe.bounced(job, now, {.refused = refused, .left = refused, .cut = !refused});
         refused = true;
         flush();
         if (const auto * rest = std::get_if<ex::state::Resting>(&exe.at(job))) {
