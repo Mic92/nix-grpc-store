@@ -409,6 +409,13 @@ access rules, set `trustClients` (see above).
     and turns on gRPC's TCP/TLS handshake tracing on stderr.
     `NIX_GRPC_DEBUG=1` does the same and also applies to the build hook.
 
+One Nix setting, not a URI parameter, asks the scheduler to keep this
+client's queued builds in their place once it leaves: `grpc-linger`
+(seconds; the scheduler grants at most 60). Set it per invocation
+(`--option grpc-linger 60`) or in `NIX_CONFIG`. A build that runs still
+ends with its last client. A build hook gets the setting only from a
+trusted user.
+
 ## Server flags
 
   * `--listen ADDR` defaults to `0.0.0.0:50051`.
@@ -477,7 +484,7 @@ With `--metrics-listen 127.0.0.1:9464` (NixOS:
 | `nix_grpc_nar_bytes_total` | direction, cn | uncompressed NAR bytes imported/exported |
 | `nix_grpc_build_info` | version, worker, system, features | constant 1, for joins and version skew |
 | `nix_grpc_sched` | kind = queued, workers, rested, clients, leader | scheduler state; `rested` counts workers that get no builds because they kept giving builds back |
-| `nix_grpc_sched_system` | system, features, kind = queued, unplaceable, running, workers, slots, free | queue (by required features) and capacity (by offered features), for autoscaling |
+| `nix_grpc_sched_system` | system, features, kind = queued, unplaceable, running, workers, slots, free, lingering | queue (by required features) and capacity (by offered features), for autoscaling; `lingering` counts builds not yet forgotten for a client that left (`Want.linger_s`); one of them that waits for a worker is not in `queued` |
 | `nix_grpc_unavailable` | reason = stopping, low_disk, local_daemon | 1 while a worker takes no new builds for that reason |
 | `nix_grpc_events_total` | kind | assigned, cached, attached, give_back, given_back_<reason>, expect_late, unexpected_build, scheduler_take_over, scheduler_yield, … |
 | `nix_grpc_lookup_seconds` | stage = queued, cache | scheduler: time a batch of build requests waits for a lookup thread, then for the cache's answer. Not part of the queue wait |
