@@ -27,12 +27,19 @@ fn alive(pid: &str) -> bool {
     run_t(&["test", "-d", &format!("/proc/{pid}")], STEP_SECS).code == 0
 }
 
-// The processes of the unit, main and others.
+// The processes of the unit, main and others. None once it has stopped.
 fn unit_pids() -> Vec<String> {
-    query(MACHINE, &["cat", CGROUP_PROCS])
-        .split_whitespace()
-        .map(String::from)
-        .collect()
+    query(
+        MACHINE,
+        &[
+            "sh",
+            "-c",
+            &format!("cat {CGROUP_PROCS} 2>/dev/null || true"),
+        ],
+    )
+    .split_whitespace()
+    .map(String::from)
+    .collect()
 }
 
 fn store() -> String {
@@ -96,13 +103,20 @@ fn start_build(tag: &str) {
 // argv[0], so the command line is `sh -c mkfifo ...`, which this probe's
 // own does not start with. The fifo is opened without blocking: with no
 // reader the open fails instead of waiting for one.
-fn release(tag: &str) {
+fn try_release(tag: &str) -> bool {
     let script = r#"p=$(pgrep -f "^sh -c mkfifo release; echo SLOW-STARTED-$1 ") && python3 -c '
 import os, sys
 os.write(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK), b"\n")' "/proc/$p/cwd/release""#;
-    retry(STEP_SECS, &format!("{tag} released"), || {
-        run_t(&["sh", "-c", script, "sh", tag], STEP_SECS).code == 0
-    });
+    run_t(&["sh", "-c", script, "sh", tag], STEP_SECS).code == 0
+}
+
+fn release(tag: &str) {
+    retry(STEP_SECS, &format!("{tag} released"), || try_release(tag));
+}
+
+// Whether unit `tag` is over.
+fn ended(unit: &str) -> bool {
+    matches!(unit_state(unit).as_str(), "inactive" | "failed")
 }
 
 // Waits for the build in unit `tag` and checks that it ran once, succeeded
@@ -152,6 +166,34 @@ fn holders(path: &str) -> Vec<String> {
     .split_whitespace()
     .map(String::from)
     .collect()
+}
+
+// Whether the temp-roots file of nix-daemon process `pid` is there.
+fn temp_roots_file(pid: &str) -> bool {
+    run_t(&["test", "-e", &format!("/nix/var/nix/temproots/{pid}")], STEP_SECS).code == 0
+}
+
+// The connections of process `pid` to the nix-daemon: its unix sockets whose
+// peer is the nix-daemon socket's side of a connection. `ss -xpn` fields:
+// netid, state, queues, local path and inode, peer path and inode, process.
+fn daemon_connections(pid: &str) -> usize {
+    query(
+        MACHINE,
+        &[
+            "bash",
+            "-c",
+            r#"set -o pipefail
+ss -xpn | awk -v me="pid=$1," '
+  { line[NR] = $0; peer[NR] = $8 }
+  $5 ~ /daemon-socket\/socket$/ { daemon[$6] = 1 }
+  END { for (i = 1; i <= NR; i++) if (index(line[i], me) && (peer[i] in daemon)) n++; print n + 0 }'"#,
+            "sh",
+            pid,
+        ],
+    )
+    .trim()
+    .parse()
+    .expect("a count")
 }
 
 // `config` is a path under the base system: a specialisation, or `.` for
@@ -527,4 +569,138 @@ fn a_generation_still_building_after_a_takeover_ends_its_sessions() {
     release("sessions-long");
     finished_once("sessions-long");
     retry(STEP_SECS, "the old generation exited", || !alive(&old));
+}
+
+// A new generation with an idle timeout outlives its draining predecessor,
+// then idles out, and systemd sees it go.
+#[test]
+fn idle_exit_after_a_takeover_waits_for_the_predecessor() {
+    quick_build("warm-idle");
+    start_build("idle-long");
+    let (old, new) = hand_over_to("specialisation/idle");
+    release("idle-long");
+    finished_once("idle-long");
+    // 20 s idle timeout, counted from the last call.
+    retry(STEP_SECS, "the daemon idled out", || ended(UNIT));
+    assert!(!alive(&old) && !alive(&new));
+    let log = query(MACHINE, &["journalctl", "-u", UNIT, "--no-pager"]);
+    let at = |what: &str| {
+        log.lines()
+            .position(|l| l.contains(&format!("nix-grpc-daemon[{new}]:")) && l.trim_end().ends_with(what))
+            .unwrap_or_else(|| panic!("no {what} from {new}:\n{log}"))
+    };
+    assert!(
+        at(&format!("event=predecessor_exited pid={old}")) < at("event=idle_exit"),
+        "the new generation idled out while its predecessor drained"
+    );
+    assert_eq!(unit_result(MACHINE, UNIT), "success");
+    assert!(unit_pids().is_empty(), "{:?}", unit_pids());
+    quick_build("after-idle");
+}
+
+// The new generation is killed while the old one still builds: the unit
+// restarts, and the client gets its build, if need be from a new start.
+#[test]
+fn a_crash_of_the_new_generation_is_recovered_from() {
+    quick_build("warm-crash");
+    start_build("crash-long");
+    let (_, new) = hand_over_to(other());
+    succeed(&["kill", "-KILL", &new]);
+    // Its client builds again: release each build until it ends.
+    retry(3 * STEP_SECS, "crash-long ended", || {
+        let _ = try_release("crash-long");
+        ended("crash-long")
+    });
+    assert_eq!(
+        unit_result(MACHINE, "crash-long"),
+        "success",
+        "{}",
+        query(MACHINE, &["journalctl", "-u", "crash-long"])
+    );
+    println!("crash-long started {} times", starts("crash-long"));
+    quick_build("after-crash");
+}
+
+// Reloads while older generations still build, with a rollback among them:
+// tests/handover.nix with `oldDaemon` runs these alone.
+pub mod chain {
+    use super::*;
+
+    // A generation that drained lets go of its nix-daemon connections, and
+    // with them their temp roots, while an older generation still builds.
+    #[test]
+    fn a_drained_generation_keeps_no_nix_daemon_connection_while_an_older_one_builds() {
+        quick_build("warm-roots");
+        start_build("roots");
+        let (_, second) = hand_over_to(other());
+        let held = quick_build("roots-second");
+        let workers = holders(&held);
+        assert!(
+            !workers.is_empty() && daemon_connections(&second) > 0,
+            "the second generation holds nothing, so its letting go proves nothing: {workers:?}"
+        );
+        hand_over_to(other());
+        retry(STEP_SECS, "the second generation's nix-daemon connections ended", || {
+            daemon_connections(&second) == 0
+        });
+        retry(10, "its nix-daemon processes' temp roots are gone", || {
+            workers.iter().all(|w| !temp_roots_file(w))
+        });
+        assert_eq!(holders(&held), Vec::<String>::new());
+        assert_eq!(
+            unit_state("roots"),
+            "active",
+            "the first generation's build was over, so this proves nothing"
+        );
+        release("roots");
+        finished_once("roots");
+    }
+
+    // Steps of 500 ms a rollback's main process is watched draining while
+    // the first generation still builds: 20 s, past the 6 s in which a
+    // second generation that left at the takeover would have exited (its
+    // 5 s shutdown grace and a second).
+    const ROLLBACK_HOLD_STEPS: u32 = 40;
+
+    // A rollback: the newest generation runs a daemon that predates the
+    // links between generations (tests/handover.nix `old`) and watches its
+    // predecessor alone. That one, having handed over to a successor that
+    // does not watch the older generations, waits for them itself, so a
+    // stop drains them all and the first generation's build completes.
+    #[test]
+    fn a_rollback_to_a_daemon_without_links_keeps_the_first_generations_build() {
+        quick_build("warm-rollback");
+        start_build("rollback");
+        let first = main_pid();
+        hand_over_to(other());
+        let (_, third) = hand_over_to("specialisation/old");
+        let old = env("NGS_OLD_DAEMON");
+        assert!(exe(&third).starts_with(&old), "{} is not {old}", exe(&third));
+        let kills = journal_count(MACHINE, UNIT, "SIGKILL");
+        succeed(&["systemctl", "stop", "--no-block", UNIT]);
+        retry(STEP_SECS, "the main process drains", || logged(&third, "event=draining"));
+        for _ in 0..ROLLBACK_HOLD_STEPS {
+            assert!(
+                alive(&third),
+                "the main process exited while the first generation still built\n{}",
+                query(MACHINE, &["journalctl", "-u", UNIT, "--no-pager"])
+            );
+            assert!(alive(&first), "the first generation was gone before its build was over");
+            assert_eq!(unit_state("rollback"), "active", "the first generation's build ended early");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        release("rollback");
+        finished_once("rollback");
+        retry(STEP_SECS, "the stopped daemon ended", || ended(UNIT));
+        assert_eq!(
+            journal_count(MACHINE, UNIT, "SIGKILL"),
+            kills,
+            "the stop killed processes"
+        );
+        assert_eq!(unit_result(MACHINE, UNIT), "success");
+        // Back to this daemon for any test after: the socket starts it.
+        let out = switch_to(".");
+        assert_eq!(out.code, 0, "switch to the base configuration:\n{}", out.combined());
+        quick_build("after-rollback");
+    }
 }

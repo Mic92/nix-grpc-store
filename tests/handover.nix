@@ -7,6 +7,9 @@
   nixPkgs,
   module,
   e2eTests,
+  # The daemon of a rollback, one that predates the links between
+  # generations: runs handover::chain alone, with the specialisation `old`.
+  oldDaemon ? null,
 }:
 
 let
@@ -25,7 +28,7 @@ let
   '';
 in
 pkgs.testers.runNixOSTest {
-  name = "nix-grpc-handover";
+  name = if oldDaemon == null then "nix-grpc-handover" else "nix-grpc-handover-chain";
   globalTimeout = 900;
 
   # For the vsock device the agent of tests/e2e listens on.
@@ -88,6 +91,12 @@ pkgs.testers.runNixOSTest {
           "--session-ttl"
           "60"
         ];
+        # Idles out 20 s after its last call.
+        idle.configuration.services.nix-grpc-daemon.idleTimeout = lib.mkForce 20;
+      }
+      // lib.optionalAttrs (oldDaemon != null) {
+        # A rollback to a daemon that predates the links between generations.
+        old.configuration.services.nix-grpc-daemon.package = lib.mkForce oldDaemon;
       };
     };
 
@@ -100,8 +109,8 @@ pkgs.testers.runNixOSTest {
 
       run_e2e(
           {"machine": machine},
-          {"NGS_SLOW_EXPR": "${slowExpr}", "NGS_BASE_SYSTEM": "${nodes.machine.system.build.toplevel}"},
-          "handover::",
+          {"NGS_SLOW_EXPR": "${slowExpr}", "NGS_BASE_SYSTEM": "${nodes.machine.system.build.toplevel}", "NGS_OLD_DAEMON": "${toString oldDaemon}"},
+          ${if oldDaemon == null then ''"handover::", "--skip", "handover::chain::",'' else ''"handover::chain::",''}
           "--test-threads=1",
       )
     '';
