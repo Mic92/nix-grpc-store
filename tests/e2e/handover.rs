@@ -6,6 +6,7 @@ use crate::fixtures::*;
 use crate::harness::{MACHINE, env, journal_count, metrics, query, retry, unit_result};
 
 const UNIT: &str = "nix-grpc-daemon.service";
+const CGROUP_PROCS: &str = "/sys/fs/cgroup/system.slice/nix-grpc-daemon.service/cgroup.procs";
 const METRICS_PORT: u16 = 9464;
 // For one step of the test to follow another.
 const STEP_SECS: u64 = 120;
@@ -24,6 +25,14 @@ fn exe(pid: &str) -> String {
 
 fn alive(pid: &str) -> bool {
     run_t(&["test", "-d", &format!("/proc/{pid}")], STEP_SECS).code == 0
+}
+
+// The processes of the unit, main and others.
+fn unit_pids() -> Vec<String> {
+    query(MACHINE, &["cat", CGROUP_PROCS])
+        .split_whitespace()
+        .map(String::from)
+        .collect()
 }
 
 fn store() -> String {
@@ -223,8 +232,8 @@ fn a_reload_hands_the_node_over_while_a_build_runs() {
 
 // The new generation is told to stop while the old one still builds: it
 // drains and waits for the old one, whose build systemd would end with the
-// unit's main process. The tests run one at a time, by name: the one above
-// left the node on `next`.
+// unit's main process. The tests run one at a time, by name: those before
+// left the node on another configuration.
 #[test]
 fn a_stop_after_a_handover_waits_for_the_old_generation() {
     quick_build("warm-stop");
@@ -302,4 +311,78 @@ fn a_takeover_that_fails_leaves_the_old_generation_serving() {
     assert!(!metrics(MACHINE, METRICS_PORT).is_empty());
     release("broken-long");
     finished_once("broken-long");
+}
+
+// systemd kills a reload that takes too long. The new generation it started
+// dies with it, and the old one serves on.
+#[test]
+fn a_reload_that_systemd_times_out_leaves_the_old_generation_serving() {
+    quick_build("warm-timeout");
+    let old = main_pid();
+    let gave_up = journal_count(MACHINE, UNIT, "systemd gave up on the reload");
+    // The old process answers nothing, so the new one waits for the sockets.
+    succeed(&["kill", "-STOP", &old]);
+    let out = switch_to("specialisation/quick-timeout");
+    let timed_out = query(MACHINE, &["journalctl", "-u", UNIT, "--no-pager"])
+        .contains("Reload operation timed out");
+    let others: Vec<String> = unit_pids().into_iter().filter(|p| *p != old).collect();
+    // Counted, so that the old process goes on before the test fails.
+    let mut left = others.clone();
+    for _ in 0..STEP_SECS * 2 {
+        left.retain(|p| alive(p));
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    // It may be gone: the unit's watchdog ends a main process stopped for
+    // longer than its limit, as when the successor outlives the reload.
+    let _ = run_t(&["kill", "-CONT", &old], STEP_SECS);
+    assert_ne!(out.code, 0, "the reload succeeded:\n{}", out.combined());
+    assert!(timed_out, "systemd did not time the reload out");
+    assert!(
+        left.is_empty(),
+        "the successor outlived the reload: {left:?} of {others:?}"
+    );
+    wait_journal_above(UNIT, "systemd gave up on the reload", gave_up, STEP_SECS);
+    assert_eq!(main_pid(), old);
+    quick_build("timeout-after");
+}
+
+// Connects to the main process's takeover offer from a process that is not
+// its successor: it is refused and the main process serves on.
+fn refused(prefix: &str, what: &str) {
+    let pid = main_pid();
+    let refusals = journal_count(MACHINE, UNIT, "event=takeover_refused");
+    let script = format!(
+        "import socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); \
+         s.connect(b'\\0nix-grpc-daemon/takeover/{pid}'); \
+         print('received', len(s.recv(8192)))"
+    );
+    let out = succeed(&[
+        "sh",
+        "-c",
+        &format!(r#"{prefix} python3 -c "$1""#),
+        "connect",
+        &script,
+    ]);
+    assert_eq!(out.trim(), "received 0", "{what}: the offer answered");
+    assert!(
+        journal_count(MACHINE, UNIT, "event=takeover_refused") > refusals,
+        "{what}: no takeover_refused"
+    );
+    assert_eq!(main_pid(), pid);
+    quick_build(&format!("refused-{}", refusals + 1));
+}
+
+#[test]
+fn the_offer_refuses_another_unit_and_another_user() {
+    quick_build("warm-refused");
+    // Same user, another cgroup: that of the e2e agent's unit.
+    refused(
+        "exec setpriv --reuid=nix-grpc-daemon --regid=nix-grpc-daemon --clear-groups",
+        "another cgroup",
+    );
+    // Same cgroup, another user: root moved into the unit.
+    refused(&format!("echo $$ > {CGROUP_PROCS} && exec"), "another user");
 }

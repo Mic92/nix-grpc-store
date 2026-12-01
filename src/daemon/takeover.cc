@@ -27,7 +27,9 @@
 #include <nix/util/environment-variables.hh>
 #include <nix/util/error.hh>
 #include <nix/util/file-descriptor.hh>
+#include <nix/util/file-system.hh>
 
+#include "logfmt.hh"
 #include "socket-activation.hh"
 
 namespace nixgrpc::takeover {
@@ -113,6 +115,18 @@ auto peerCred(int sock) -> ucred
         throw nix::SysError("takeover: SO_PEERCRED");
     }
     return cred;
+}
+
+// Same unit: same cgroup. Our own uid could be another service's too.
+// NOLINTNEXTLINE(misc-include-cleaner): pid_t comes from <sys/types.h>.
+auto sameCgroup(pid_t pid) -> bool
+{
+    try {
+        return nix::readFile(std::string("/proc/self/cgroup"))
+               == nix::readFile("/proc/" + std::to_string(pid) + "/cgroup");
+    } catch (nix::Error &) {
+        return false;
+    }
 }
 
 // Whether `sock` gets readable within `timeout` (negative: no limit); a
@@ -201,8 +215,11 @@ auto Offer::wait(std::chrono::milliseconds timeout) -> Event
     }
     nix::AutoCloseFD fresh(::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
     auto const cred = peerCred(fresh.get());
-    // Every local user can connect to the name.
-    if (cred.uid != ::geteuid()) {
+    // Every local user can connect to the name, and every unit of our user.
+    if (cred.uid != ::geteuid() || !sameCgroup(cred.pid)) {
+        logLine(
+            LogLevel::info,
+            {{"event", "takeover_refused"}, {"pid", std::to_string(cred.pid)}, {"uid", std::to_string(cred.uid)}});
         return Event::none;
     }
     conn = std::move(fresh);

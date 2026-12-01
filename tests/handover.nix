@@ -80,6 +80,8 @@ pkgs.testers.runNixOSTest {
         # Fails to start once it has the sockets: systemd's socket already
         # holds the metrics port.
         broken.configuration.services.nix-grpc-daemon.metricsListen = lib.mkForce "127.0.0.1:50051";
+        # systemd gives a reload 5 s.
+        quick-timeout.configuration.systemd.services.nix-grpc-daemon.serviceConfig.TimeoutStartSec = "5s";
       };
     };
 
