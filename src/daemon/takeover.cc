@@ -84,8 +84,9 @@ auto takeOverOrDrain(pid_t pid, Detached & reload) -> std::optional<Predecessor>
 namespace {
 constexpr std::string_view readyMsg = "ready";
 constexpr std::string_view okMsg = "ok";
-// As many as one message carries (SCM_MAX_FD), so none is cut off.
-constexpr size_t maxFds = 253;
+constexpr size_t maxFds = 16;
+// Links to older generations: as many as one message carries (SCM_MAX_FD).
+constexpr size_t maxLinks = 253;
 // "ready" and "ok" fit.
 constexpr size_t maxMsg = 8;
 // The sd_notify environment fits.
@@ -183,7 +184,7 @@ auto receive(int sock) -> std::pair<std::string, std::vector<nix::AutoCloseFD>>
 {
     std::array<char, maxMsg> buf{};
     iovec iov{.iov_base = buf.data(), .iov_len = buf.size()};
-    std::vector<char> control(CMSG_SPACE(sizeof(int) * maxFds));
+    std::vector<char> control(CMSG_SPACE(sizeof(int) * maxLinks));
     msghdr msg{};
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
@@ -253,6 +254,9 @@ auto Offer::wait(std::chrono::milliseconds timeout) -> Event
 
 void Offer::send(const std::vector<int> & fds, std::string_view env, std::chrono::milliseconds patience)
 {
+    if (fds.empty() || fds.size() > maxFds) {
+        throw nix::Error("takeover: cannot pass %d sockets", fds.size());
+    }
     // Never empty on the wire: a zero-length seqpacket reads as EOF.
     sendFds(conn.get(), "\n" + std::string(env), fds);
     sent = true;

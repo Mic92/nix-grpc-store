@@ -367,6 +367,42 @@ void aRejectedSuccessorDoesNotTakeOver()
     }
 }
 
+// A successor reads at most 16 sockets: more are refused before any is sent.
+void anOfferPassesNoMoreSocketsThanASuccessorReads()
+{
+    constexpr size_t tooMany = 17;
+    Offer offer;
+    auto const self = ::getpid();
+    nix::Pipe listening;
+    listening.create();
+    auto const child = spawn([&] -> bool {
+        try {
+            Predecessor const pred(self);
+        } catch (nix::Error &) {
+            return true;
+        }
+        return false;
+    });
+    assert(offer.wait(kLimit) == Event::requested);
+    bool refused = false;
+    try {
+        offer.send(std::vector<int>(tooMany, listening.readSide.get()), "");
+    } catch (nix::Error & err) {
+        refused = std::string(err.what()).contains("cannot pass");
+    }
+    assert(refused);
+    // Nor none.
+    bool refusedNone = false;
+    try {
+        offer.send({}, "");
+    } catch (nix::Error & err) {
+        refusedNone = std::string(err.what()).contains("cannot pass");
+    }
+    assert(refusedNone);
+    offer.reject();
+    assert(exitStatus(child) == 0);
+}
+
 void noTakeoverFromAProcessThatOffersNone()
 {
     bool refused = false;
@@ -706,6 +742,7 @@ auto main() -> int
     aSuccessorThatPredatesLinksDoesNotWatchTheOlderGenerations();
     aSuccessorThatDoesNotServeGivesTheNodeBack();
     aRejectedSuccessorDoesNotTakeOver();
+    anOfferPassesNoMoreSocketsThanASuccessorReads();
     noTakeoverFromAProcessThatOffersNone();
     aMainProcessWithoutAnOfferIsToldToDrain();
     noTakeoverFromAnImpostor();
