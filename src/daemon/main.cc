@@ -82,6 +82,7 @@
 #include "acl.hh"
 #include "auth.hh"
 #include "backend.hh"
+#include "build-trace-refusal.hh"
 #include "builder.hh"
 #include "cache.hh"
 #include "coordinator.hh"
@@ -1140,9 +1141,9 @@ public:
             }
             // nix-daemon refused a rebuild of drvPath that made other bytes
             // than its build trace of an output the GC took; another builder
-            // has no such trace. Only nix-daemon's errors get here, never a log.
-            if (auto const plain = nix::filterANSIEscapes(err.what(), true);
-                plain.contains("Trying to register a realisation of '" + std::string(drvPath.to_string()) + "^")) {
+            // has no such trace. Only nix-daemon's errors get here, never a log,
+            // and it builds drvPath alone: its inputs are all here.
+            if (auto const plain = nix::filterANSIEscapes(err.what(), true); nixgrpc::refusesOtherBuildTrace(plain)) {
                 return {
                     grpc::StatusCode::UNAVAILABLE,
                     "this builder's build trace of " + localStore.printStorePath(drvPath)

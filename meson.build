@@ -330,6 +330,13 @@ if build_server
     cpp_args : ['-UNDEBUG'],
   ))
 
+  # The builder's reading of nix-daemon's refusal of another build trace.
+  test('build-trace-refusal', executable('build-trace-refusal-test',
+    sources : ['tests/build-trace-refusal-test.cc'],
+    include_directories : [src_inc],
+    cpp_args : ['-UNDEBUG'],
+  ))
+
   test('log-spill', executable('log-spill-test',
     sources : ['tests/log-spill-test.cc'],
     include_directories : [src_inc, include_directories('src/daemon')],

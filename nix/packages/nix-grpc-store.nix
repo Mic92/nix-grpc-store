@@ -67,6 +67,7 @@ stdenv.mkDerivation {
         ../../tests/xfcc-test.cc
         ../../tests/sbpl-test.cc
         ../../tests/sandbox-test.cc
+        ../../tests/build-trace-refusal-test.cc
         ../../tests/log-spill-test.cc
         ../../tests/push-test.cc
         ../../tests/daemon-probe-test.cc

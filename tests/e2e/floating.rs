@@ -311,14 +311,53 @@ fn a_floating_output_the_gc_took_before_an_attached_client_held_it_is_built_agai
     );
 }
 
+/// Whether the node's nix-daemon, building an output again after the GC took
+/// it, replaces the stale build trace rather than refusing the other bytes
+/// (Nix 2.35 through current master). Asked of the nix-daemon itself, with
+/// nothing of ours in between: a build, its output deleted, and the build
+/// again.
+fn rebuild_replaces_stale_trace() -> bool {
+    let argv = [
+        "nix",
+        "build",
+        "--no-link",
+        "--print-out-paths",
+        "-f",
+        EXPR,
+        "nondet",
+        "--argstr",
+        "tag",
+        "probe",
+    ];
+    let first = succeed(&argv);
+    wait_until_succeeds(&["nix", "store", "delete", first.trim()], 120);
+    let again = run_t(&argv, 300);
+    if again.code == 0 {
+        assert_ne!(again.stdout.trim(), first.trim(), "{}", again.combined());
+        return true;
+    }
+    assert!(
+        again
+            .combined()
+            .contains("Trying to register a realisation of '"),
+        "{}",
+        again.combined()
+    );
+    false
+}
+
 /// The GC takes an output whose build is not reproducible, and keeps its
-/// build trace. A rebuild here makes other bytes, which a nix-daemon 2.35
-/// through current master refuses: the builder gives the build back, so
-/// that another builder may make it. Deleting the trace lets it through.
+/// build trace, and a client without the realisation asks for it again: the
+/// builder makes other bytes. A nix-daemon 2.35 through current master
+/// refuses them: the builder gives the build back, so that another builder
+/// may make it, and deleting the trace lets it through. A nix-daemon that
+/// replaces the trace instead gives the client the new output, and nothing
+/// is given back.
 #[test]
-fn a_rebuild_a_stale_build_trace_refuses_is_given_back() {
+fn a_rebuild_over_a_stale_build_trace() {
     wait_for_unit(UNIT);
     write_expr();
+    let replaces = rebuild_replaces_stale_trace();
     let first = succeed(&strs(&build_argv(CLIENT_STORE, "nondet", "stale", "")));
     // Its session holds it: that session's connection goes first.
     for pid in connections("stale", "-floating-nondet-stale.drv") {
@@ -326,8 +365,7 @@ fn a_rebuild_a_stale_build_trace_refuses_is_given_back() {
     }
     wait_until_succeeds(&["nix", "store", "delete", first.trim()], 120);
     let before = given_back();
-    // A client without the realisation asks again. With one builder it
-    // gives up after asking once more.
+    // With one builder, a refused build is given up after asking once more.
     let again = build_argv(
         "/root/floating-client-stale",
         "nondet",
@@ -335,6 +373,17 @@ fn a_rebuild_a_stale_build_trace_refuses_is_given_back() {
         "&reschedule-retries=0",
     );
     let o = run_t(&strs(&again), 300);
+    if replaces {
+        assert_eq!(o.code, 0, "{}", o.combined());
+        assert_ne!(o.stdout.trim(), first.trim(), "{}", o.combined());
+        assert!(
+            !o.combined().contains("names an output it no longer has"),
+            "{}",
+            o.combined()
+        );
+        assert_eq!(given_back(), before);
+        return;
+    }
     assert_ne!(o.code, 0, "{}", o.combined());
     assert!(
         o.combined().contains("names an output it no longer has"),
