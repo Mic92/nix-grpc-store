@@ -1,5 +1,6 @@
 // The Dispatcher driven through the calls its transports make, without gRPC.
 
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +9,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#include <absl/base/thread_annotations.h>
 
 #include "dispatcher.hh"
 #include "metrics.hh"
@@ -530,10 +533,62 @@ void aLingerIsCappedByMaxLinger()
     disp.workerGone(worker.conn);
 }
 
+// A kept build's linger runs out with nothing else going on: the stats
+// thread revokes it, and the Revoke must reach a worker whose send only
+// queues the write for after the unlock, as WorkerSession's does
+// (sched-reactor.hh: afterUnlock(writeNext)). The stats thread takes its
+// Lock afresh each round, and that Lock's release runs the queue: with one
+// Lock held across rounds the queued write waits for some other thread's
+// unlock. Its client's stream ends while the build is assigned, so the
+// build is also held for that client (Core::holdMs) and kept until the
+// later of the two: the wait runs past the hold.
+void anExpiryRevokeReachesAWorkerThatWritesAfterTheUnlock()
+{
+    constexpr double capMs = 1000;
+    constexpr uint32_t lingerS = 600;
+    nixgrpc::Metrics metrics{""};
+    // No clock of the test's: the stats thread runs the rounds.
+    Dispatcher disp{
+        Dispatcher::Config{.defaultSystem = "x", .present = {}, .lookupThreads = 0, .maxLingerMs = capMs}, metrics};
+    std::atomic<int> written{0};
+    Dispatcher::Worker worker{
+        .send = [&disp, &written](const nix::remote::SchedCmd & cmd) ABSL_EXCLUSIVE_LOCKS_REQUIRED(disp.sendLock()) -> bool {
+            if (cmd.has_revoke()) {
+                disp.afterUnlock([&written] -> void {
+                    written++;
+                    written.notify_all();
+                });
+            }
+            return true;
+        },
+        .abort = {},
+        .id = {}};
+    nix::remote::WorkerMsgs hello;
+    auto * hel = hello.add_msgs()->mutable_hello();
+    hel->set_addr("w:1");
+    hel->add_systems("x");
+    hel->set_max_jobs(1);
+    disp.workerMsgs(worker, hello);
+    auto const client = disp.connectClient([](const nix::remote::SchedMsg &) -> bool { return true; }, {});
+    nix::remote::ClientMsgs msgs;
+    auto * wnt = msgs.add_msgs()->mutable_want();
+    wnt->set_drv_path("a.drv");
+    wnt->set_system("x");
+    wnt->set_linger_s(lingerS);
+    wnt->set_lease_id("chain-1");
+    disp.clientMsgs(client, msgs);
+    disp.clientGone(client);
+    assert(written == 0);
+    written.wait(0);
+    assert(written == 1);
+    disp.workerGone(worker);
+}
+
 } // namespace
 
 auto main() -> int
 try {
+    anExpiryRevokeReachesAWorkerThatWritesAfterTheUnlock();
     aKeptAssignedBuildIsCountedAndRevokedOnce();
     aKeptWaitingBuildsEndIsExported();
     aClientBackForAKeptBuildIsToldUnplaceable();
