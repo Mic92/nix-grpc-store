@@ -160,27 +160,16 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   if (!status.ok()) {
     checkInterrupt();
   }
-  switch (status.error_code()) {
-  case grpc::StatusCode::FAILED_PRECONDITION: // not expected there (any more), or an input missing
-    if (!missing.empty()) {
-      return MissingInput{.path = parseStorePath(missing)};
-    }
-    [[fallthrough]];
-  case grpc::StatusCode::ABORTED:             // superseded: the scheduler already sent where to go
-  case grpc::StatusCode::UNAVAILABLE:         // worker gone or failing for a while
-  case grpc::StatusCode::CANCELLED:           // worker shut down (ours was checked above)
-  case grpc::StatusCode::UNKNOWN:             // worker died mid-stream ("Stream removed"),
-  case grpc::StatusCode::INTERNAL:            //   or RST_STREAM via the balancer
+  if (status.error_code() == grpc::StatusCode::FAILED_PRECONDITION && !missing.empty()) {
+    return MissingInput{.path = parseStorePath(missing)};
+  }
+  if (auto const why = nixgrpc::buildBounce(status)) {
     if (status.error_code() != grpc::StatusCode::ABORTED) {
       printError("%s: %s, asking the scheduler again", job.drvPath.to_string(), firstLine(status.error_message()));
     }
-    {
-      auto const why = nixgrpc::bounceOf(status);
-      return Bounced{.refused = why.refused, .left = why.left};
-    }
-  default:
-    checkStatus(status, "BuildDerivation");
+    return Bounced{.refused = why->refused, .left = why->left};
   }
+  checkStatus(status, "BuildDerivation");
   if (!res) {
     throw Error("gRPC BuildDerivation stream ended without a result");
   }

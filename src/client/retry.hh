@@ -144,6 +144,18 @@ auto uploadOrLeft(const Upload & upload) -> grpc::Status
     return grpc::Status::OK;
 }
 
+// How a BuildDerivation to the assigned worker that ended with `status`
+// goes on: the bounce that hands its build back when the worker left or
+// would not take it, or nothing when the build fails with the error, as on
+// our own credentials, which no other worker takes either.
+inline auto buildBounce(const grpc::Status & status) -> std::optional<exec::Bounce>
+{
+    if (!workerLeft(status)) {
+        return std::nullopt;
+    }
+    return bounceOf(status);
+}
+
 // The pauses of one retry loop, under a deadline.
 class Backoff
 {

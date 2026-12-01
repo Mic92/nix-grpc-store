@@ -13,6 +13,16 @@ namespace {
 
 auto unavailable(const char * msg) -> grpc::Status { return {grpc::StatusCode::UNAVAILABLE, msg}; }
 
+// A BuildDerivation that fails on our own credentials fails the build at
+// once (buildAssigned), as no other worker takes them either; a worker's
+// UNAVAILABLE hands the build back, and an error it answers fails it.
+void aBuildOnOurOwnCredentialsFails()
+{
+    assert(nixgrpc::buildBounce(unavailable("no healthy upstream")));
+    assert(!nixgrpc::buildBounce(unavailable("Getting metadata from plugin failed with error: reading token file")));
+    assert(!nixgrpc::buildBounce({grpc::StatusCode::NOT_FOUND, "missing: a.drv"}));
+}
+
 // A worker that left or did not take the build: `refused` names the
 // placement in the next Want, so the scheduler places the drv elsewhere;
 // `left` makes the first such bounce per worker free (Executor::bounced).
@@ -126,6 +136,7 @@ void classifiesFarmErrors()
 
 auto main() -> int
 try {
+    aBuildOnOurOwnCredentialsFails();
     readsABounce();
     anUploadTheWorkerLeftHandsTheBuildBack();
     classifiesFarmErrors();
