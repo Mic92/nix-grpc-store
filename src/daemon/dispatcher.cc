@@ -38,6 +38,10 @@ using nix::remote::SchedMsg;
 
 namespace {
 constexpr size_t maxSystemLen = 64;
+// A lease id is a client's own name for its chain (a UUID, say).
+constexpr size_t maxLeaseIdLen = 128;
+// Whoever knows a lease id can end that lease: the journal shows its start.
+constexpr size_t leaseIdLogged = 8;
 constexpr double statsEveryMs = 1000;
 constexpr double msPerSecond = 1000;
 // A client whose stream broke reconnects within its backoff and Wants its
@@ -122,6 +126,7 @@ void Dispatcher::tickLocked()
     if (statsPending) {
         exportStats(true);
     }
+    expireLingersLocked();
 }
 
 void Dispatcher::lookupLoop()
@@ -455,6 +460,7 @@ void Dispatcher::exportStats(bool force)
             metrics.schedSystem(key.system, key.features, "workers", sst.workers),
             metrics.schedSystem(key.system, key.features, "slots", sst.slots),
             metrics.schedSystem(key.system, key.features, "free", sst.free),
+            metrics.schedSystem(key.system, key.features, "lingering", sst.lingering),
         };
         previous.erase(key);
     }
@@ -498,6 +504,31 @@ void Dispatcher::revokeOn(sched::WorkerId wid, const std::string & drvPath, bool
         cmd.mutable_revoke()->set_drv_path(drvPath);
         cmd.mutable_revoke()->set_once_uncalled(onceUncalled);
         wit->second->send(cmd);
+    }
+}
+
+void Dispatcher::expireLingersLocked()
+{
+    std::vector<std::pair<sched::DrvId, sched::WorkerId>> revokes;
+    auto const forgotten = core.expireLingers(nowMs(), revokes);
+    for (const auto & drvPath : forgotten) {
+        logLine(LogLevel::info, {{"event", "linger_expired"}, {"drv", drvPath}, {"state", "queued"}});
+    }
+    for (auto [drv, wid] : revokes) {
+        const auto & ent = core.entry(drv);
+        if (!ent) {
+            continue;
+        }
+        logLine(LogLevel::info, {{"event", "linger_expired"}, {"drv", ent->drvPath}, {"state", "assigned"}});
+        // A scheduler handing over lets its builds run on.
+        if (!lettingGo) {
+            revokeOn(wid, ent->drvPath);
+        }
+    }
+    // Nothing else need happen for a while: without this the gauges kept
+    // a forgotten build `lingering` until some other event exported them.
+    if (!forgotten.empty() || !revokes.empty()) {
+        exportStats(true);
     }
 }
 
@@ -662,6 +693,8 @@ void Dispatcher::applyClientMsgs(
                 onWant(client, msg.want(), cached.at(static_cast<size_t>(i)));
             } else if (msg.has_cancel()) {
                 onCancel(client, msg.cancel());
+            } else if (msg.has_release()) {
+                onRelease(client, msg.release());
             }
         }
     }
@@ -714,10 +747,23 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
          .inputs = {want.inputs().begin(), want.inputs().end()}, // string_views into `want`
          .system = system,
          .features = {want.required_features().begin(), want.required_features().end()},
-         .cpHintMs = static_cast<double>(want.cp_hint_ms())},
+         .cpHintMs = static_cast<double>(want.cp_hint_ms()),
+         .lingerMs = want.lease_id().size() > maxLeaseIdLen
+                         ? 0
+                         : std::min(static_cast<double>(want.linger_s()) * msPerSecond, config.maxLingerMs),
+         .leaseId = want.lease_id()},
         nowMs());
+    if (res.idleMs) {
+        logLine(
+            LogLevel::info,
+            {{"event", "linger_followed"},
+             {"drv", want.drv_path()},
+             {"idle_s", std::to_string(static_cast<int64_t>(*res.idleMs / msPerSecond))}});
+    }
     if (res.assigned) {
         client.send(assignedMsg(res.drv));
+        // It may have been kept until now (`lingering`).
+        exportStats(false);
         return;
     }
     dispatchLocked();
@@ -734,9 +780,39 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
 // Under the lock.
 void Dispatcher::onCancel(Client & client, const nix::remote::Cancel & cancel)
 {
-    if (auto wid = core.cancel(client.id, cancel.drv_path())) {
+    if (auto wid = core.cancel(client.id, cancel.drv_path(), nowMs())) {
         revokeOn(*wid, cancel.drv_path());
     }
+}
+
+// Under the lock.
+void Dispatcher::onRelease(Client & client, const nix::remote::Release & release)
+{
+    auto const & lease = release.lease_id();
+    std::vector<std::pair<sched::DrvId, sched::WorkerId>> revokes;
+    size_t held = 0;
+    if (!lease.empty() && lease.size() <= maxLeaseIdLen) {
+        auto const now = nowMs();
+        // As long as any Want could have asked to keep a build for it.
+        held = core.release(lease, now, now + config.maxLingerMs, revokes);
+    }
+    for (auto [drv, wid] : revokes) {
+        // A scheduler handing over lets its builds run on.
+        if (const auto & ent = core.entry(drv); ent && !lettingGo) {
+            revokeOn(wid, ent->drvPath);
+        }
+    }
+    logLine(
+        LogLevel::info,
+        {{"event", "released"},
+         {"lease", lease.substr(0, leaseIdLogged)},
+         {"builds", std::to_string(held)},
+         {"revoked", std::to_string(revokes.size())}});
+    SchedMsg reply;
+    reply.mutable_released()->set_lease_id(lease);
+    reply.mutable_released()->set_builds(static_cast<uint32_t>(held));
+    client.send(reply);
+    exportStats(false);
 }
 
 void Dispatcher::clientGone(const ClientPtr & clientPtr)
@@ -756,7 +832,33 @@ void Dispatcher::clientGone(const ClientPtr & clientPtr)
     }
     client.gone = true;
     clients.erase(client.id);
-    core.clientGone(client.id, nowMs());
+    auto const now = nowMs();
+    std::vector<std::pair<sched::DrvId, sched::WorkerId>> revokes;
+    std::vector<sched::DrvId> kept;
+    core.clientGone(client.id, now, revokes, kept);
+    for (auto [drv, wid] : revokes) {
+        // A scheduler handing over lets its builds run on.
+        if (const auto & ent = core.entry(drv); ent && !lettingGo) {
+            revokeOn(wid, ent->drvPath);
+        }
+    }
+    // Kept, queued or assigned, for a client that will be back: until its
+    // lease is over or released.
+    for (auto const drv : kept) {
+        if (const auto & ent = core.entry(drv); ent && !ent->leases.empty()) {
+            std::string ids;
+            for (const auto & lse : ent->leases) {
+                ids += (ids.empty() ? "" : ",") + (lse.id.empty() ? std::string("-") : lse.id.substr(0, leaseIdLogged));
+            }
+            logLine(
+                LogLevel::info,
+                {{"event", "lingering"},
+                 {"drv", ent->drvPath},
+                 {"state", ent->worker == sched::noWorker ? "queued" : "assigned"},
+                 {"leases", ids},
+                 {"linger_s", std::to_string(static_cast<int64_t>((ent->keptUntilMs - now) / msPerSecond))}});
+        }
+    }
     metrics.schedClients(-1);
     exportStats(false);
 }

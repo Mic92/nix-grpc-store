@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <exception>
 #include <future>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -29,13 +30,20 @@ namespace {
 
 using nixgrpc::Dispatcher;
 
+// The daemon's default --max-linger (Options::defaultMaxLinger).
+constexpr double defaultCapMs = 600e3;
+
 struct Farm
 {
     nixgrpc::Metrics metrics{""};
     double nowMs = 0;
     Dispatcher disp{
         Dispatcher::Config{
-            .defaultSystem = "x", .present = {}, .lookupThreads = 0, .nowMs = [this] -> double { return nowMs; }},
+            .defaultSystem = "x",
+            .present = {},
+            .lookupThreads = 0,
+            .nowMs = [this] -> double { return nowMs; },
+            .maxLingerMs = defaultCapMs},
         metrics};
     std::vector<std::string> sentTo;
     bool unplaceable = false;
@@ -67,6 +75,27 @@ struct Farm
         wnt->set_system("x");
         wnt->set_refused(refused);
         disp.clientMsgs(client, msgs);
+    }
+
+    // Another client asks to have its build kept (Want.linger_s), for
+    // `lease` (Want.lease_id), and its stream ends.
+    void wantKeptAndLeave(const std::string & drv, uint32_t lingerS, const std::string & lease = "")
+    {
+        auto const other = disp.connectClient([](const nix::remote::SchedMsg &) -> bool { return true; }, {});
+        nix::remote::ClientMsgs msgs;
+        auto * wnt = msgs.add_msgs()->mutable_want();
+        wnt->set_drv_path(drv);
+        wnt->set_system("x");
+        wnt->set_linger_s(lingerS);
+        wnt->set_lease_id(lease);
+        disp.clientMsgs(other, msgs);
+        disp.clientGone(other);
+    }
+
+    // The nix_grpc_sched_system series of the farm's one feature set.
+    [[nodiscard]] auto series(const std::string & kind) const -> double
+    {
+        return metrics.schedSystemNow("x", "", kind);
     }
 };
 
@@ -727,11 +756,226 @@ void aCancelBehindALookupCountsWhenTheStreamEnds()
     disp.workerGone(worker);
 }
 
+constexpr double holdMs = nixgrpc::sched::Core::holdMs;
+// As long as an assignment is held for a client whose stream broke.
+constexpr auto askedS = static_cast<uint32_t>(holdMs / 1000);
+
+// A client asks to have its assigned build kept and leaves. The series say
+// so until a client is back for the build, and again once that one left.
+// The build is revoked when its hold ends, once, as without the asking, and
+// the round that ends the keeping exports the series.
+void aKeptAssignedBuildIsCountedAndRevokedOnce()
+{
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1");
+    farm.wantKeptAndLeave("a.drv", askedS);
+    constexpr double backMs = 2000; // a client is back for the build
+    constexpr double leftMs = 4000; // and has left again
+    farm.nowMs = backMs;
+    farm.disp.tick();
+    assert(farm.series("lingering") == 1 && farm.series("running") == 1);
+    farm.want("a.drv");
+    farm.nowMs = leftMs;
+    farm.disp.tick();
+    assert(farm.sentTo.size() == 1 && farm.series("lingering") == 0);
+    farm.disp.clientGone(farm.client);
+    farm.nowMs = leftMs + holdMs - 1;
+    farm.disp.tick();
+    assert(worker.revoked.empty() && farm.series("lingering") == 1);
+    farm.nowMs = leftMs + holdMs;
+    farm.disp.tick();
+    assert(worker.revoked == std::vector<std::string>{"a.drv"});
+    assert(farm.series("lingering") == 0);
+    farm.disp.workerGone(worker.conn);
+}
+
+// A build kept while it waits for a worker is forgotten when its time is
+// over, and the round that forgets it exports the series, with nothing
+// else going on.
+void aKeptWaitingBuildsEndIsExported()
+{
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1", 1);
+    farm.want("busy.drv");
+    farm.wantKeptAndLeave("q.drv", askedS);
+    farm.disp.tick();
+    assert(farm.series("lingering") == 1 && farm.series("queued") == 0);
+    farm.nowMs = holdMs;
+    farm.disp.tick();
+    assert(farm.series("lingering") == 0);
+    farm.disp.workerGone(worker.conn);
+}
+
+// A client is told its build is unplaceable and leaves, and the build is
+// kept. A worker that can run it comes and is busy, a client is back for
+// the build, and the worker goes: that client is told Unplaceable, as it
+// is for a build that was not kept.
+void aClientBackForAKeptBuildIsToldUnplaceable()
+{
+    Farm farm;
+    farm.wantKeptAndLeave("u.drv", askedS);
+    Session worker;
+    farm.hello(worker.conn, "w:1", 1);
+    farm.want("busy.drv");
+    farm.want("u.drv");
+    assert(farm.sentTo.size() == 1 && !farm.unplaceable);
+    farm.disp.workerGone(worker.conn);
+    assert(farm.unplaceable);
+}
+
+// The same build, kept, is reported as running by a worker's Hello, and a
+// client wants it only after the kept time: it is sent to that worker.
+// The worker goes and does not return within its hold: that client is
+// told Unplaceable too.
+void aClientAfterTheKeptTimeIsToldUnplaceable()
+{
+    constexpr uint64_t reported = 7; // the worker's id for its assignment
+    Farm farm;
+    farm.wantKeptAndLeave("v.drv", askedS);
+    Session worker;
+    nix::remote::WorkerMsgs msgs;
+    auto * hel = msgs.add_msgs()->mutable_hello();
+    hel->set_addr("w:1");
+    hel->add_systems("x");
+    hel->set_max_jobs(1);
+    auto * run = hel->add_running();
+    run->set_drv_path("v.drv");
+    run->set_assign_id(reported);
+    farm.disp.workerMsgs(worker.conn, msgs);
+    farm.nowMs = holdMs;
+    farm.disp.tick();
+    farm.want("v.drv");
+    assert(farm.sentTo.size() == 1 && !farm.unplaceable);
+    farm.disp.workerGone(worker.conn);
+    farm.nowMs = 3 * holdMs;
+    farm.disp.tick();
+    assert(farm.unplaceable);
+}
+
+// A Release from another stream ends a lease that keeps an assigned build:
+// it is answered with Released and the number of builds the lease held, and
+// the build is revoked on its worker and no longer counts as lingering. A
+// lease it never saw is answered with 0. A later Want with the released
+// lease keeps nothing: that client's build is revoked as it leaves.
+void aReleaseEndsItsLeaseAndIsAnswered()
+{
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1");
+    farm.wantKeptAndLeave("a.drv", askedS, "chain-1");
+    farm.disp.tick();
+    assert(farm.series("lingering") == 1 && worker.revoked.empty());
+    std::vector<nix::remote::Released> answers;
+    auto const releaser = farm.disp.connectClient(
+        [&answers](const nix::remote::SchedMsg & msg) -> bool {
+            if (msg.has_released()) {
+                answers.push_back(msg.released());
+            }
+            return true;
+        },
+        {});
+    for (const auto * lease : {"unknown", "chain-1"}) {
+        nix::remote::ClientMsgs msgs;
+        msgs.add_msgs()->mutable_release()->set_lease_id(lease);
+        farm.disp.clientMsgs(releaser, msgs);
+    }
+    assert(answers.size() == 2);
+    assert(answers.at(0).lease_id() == "unknown" && answers.at(0).builds() == 0);
+    assert(answers.at(1).lease_id() == "chain-1" && answers.at(1).builds() == 1);
+    assert(worker.revoked == std::vector<std::string>{"a.drv"});
+    farm.disp.tick();
+    assert(farm.series("lingering") == 0);
+    // Past the hold: a released id is remembered as long as any Want could
+    // have asked to keep a build for it (--max-linger).
+    farm.nowMs = 2 * holdMs;
+    farm.disp.tick();
+    farm.wantKeptAndLeave("b.drv", askedS, "chain-1");
+    assert((worker.revoked == std::vector<std::string>{"a.drv", "b.drv"}));
+    farm.disp.tick();
+    assert(farm.series("lingering") == 0);
+    farm.disp.clientGone(releaser);
+    farm.disp.workerGone(worker.conn);
+}
+
+// A client asks to have its assigned build kept 300 s and leaves. The
+// scheduler's default --max-linger (600 s) grants that: the build is still
+// kept, not revoked, once the 60 s hold for the client is over, and is
+// revoked when the 300 s are.
+void aLingerOutlivesTheHoldUpToMaxLinger()
+{
+    constexpr uint32_t lingerS = 300;
+    constexpr double lingerMs = lingerS * 1000.0;
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1");
+    farm.wantKeptAndLeave("a.drv", lingerS);
+    farm.nowMs = 2 * holdMs;
+    farm.disp.tick();
+    assert(worker.revoked.empty() && farm.series("lingering") == 1);
+    farm.nowMs = lingerMs - 1;
+    farm.disp.tick();
+    assert(worker.revoked.empty());
+    farm.nowMs = lingerMs;
+    farm.disp.tick();
+    assert(worker.revoked == std::vector<std::string>{"a.drv"});
+    assert(farm.series("lingering") == 0);
+    farm.disp.workerGone(worker.conn);
+}
+
+// A scheduler started with a lower --max-linger grants no more than that:
+// a 600 s ask is kept 120 s.
+void aLingerIsCappedByMaxLinger()
+{
+    constexpr double capMs = 2 * holdMs;
+    constexpr uint32_t asked = 600;
+    nixgrpc::Metrics metrics{""};
+    double now = 0;
+    Dispatcher disp{
+        Dispatcher::Config{
+            .defaultSystem = "x",
+            .present = {},
+            .lookupThreads = 0,
+            .nowMs = [&now] -> double { return now; },
+            .maxLingerMs = capMs},
+        metrics};
+    Session worker;
+    nix::remote::WorkerMsgs hello;
+    auto * hel = hello.add_msgs()->mutable_hello();
+    hel->set_addr("w:1");
+    hel->add_systems("x");
+    hel->set_max_jobs(1);
+    disp.workerMsgs(worker.conn, hello);
+    auto const client = disp.connectClient([](const nix::remote::SchedMsg &) -> bool { return true; }, {});
+    nix::remote::ClientMsgs msgs;
+    auto * wnt = msgs.add_msgs()->mutable_want();
+    wnt->set_drv_path("a.drv");
+    wnt->set_system("x");
+    wnt->set_linger_s(asked);
+    disp.clientMsgs(client, msgs);
+    disp.clientGone(client);
+    now = capMs - 1;
+    disp.tick();
+    assert(worker.revoked.empty());
+    now = capMs;
+    disp.tick();
+    assert(worker.revoked == std::vector<std::string>{"a.drv"});
+    disp.workerGone(worker.conn);
+}
+
 } // namespace
 
 auto main() -> int
 try {
     aSchedulerThatHandedOverRevokesOnceUncalled();
+    aKeptAssignedBuildIsCountedAndRevokedOnce();
+    aKeptWaitingBuildsEndIsExported();
+    aClientBackForAKeptBuildIsToldUnplaceable();
+    aClientAfterTheKeptTimeIsToldUnplaceable();
+    aReleaseEndsItsLeaseAndIsAnswered();
+    aLingerOutlivesTheHoldUpToMaxLinger();
+    aLingerIsCappedByMaxLinger();
     aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes();
     aSystemWithoutBuildersGetsEveryBuilder();
     aClientThatCannotReachItsWorkerIsSentElsewhere();
