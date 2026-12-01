@@ -12,7 +12,7 @@
 #include <optional>
 #include <span>
 #include <cstdint>
-#include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <format>
 #include <initializer_list>
@@ -108,7 +108,7 @@ public:
             if (!running) {
                 // No writer, not yet or no more: written by its caller, one
                 // write at a time, after every line queued before.
-                static_cast<void>(std::fwrite(text.data(), 1, text.size(), stderr));
+                put(text);
                 return;
             }
             lines.push_back(std::move(text));
@@ -182,6 +182,24 @@ private:
     bool closed = false;
     std::thread writer;
 
+    // With write(2), not stdio: while our stderr's reader holds this up, it
+    // holds no lock another writer of stderr would wait for, so a thread that
+    // waits for stderr sleeps in a write of its own. A line that cannot be
+    // written is lost, as fwrite loses it.
+    static void put(std::string_view text) noexcept
+    {
+        while (!text.empty()) {
+            auto const wrote = ::write(STDERR_FILENO, text.data(), text.size());
+            if (wrote < 0 && errno == EINTR) {
+                continue;
+            }
+            if (wrote <= 0) {
+                return;
+            }
+            text.remove_prefix(static_cast<size_t>(wrote));
+        }
+    }
+
     void write()
     {
 #ifdef __linux__ // macOS names only the calling thread, with one argument
@@ -197,7 +215,7 @@ private:
             std::string const text = std::move(lines.front());
             lines.pop_front();
             lock.unlock();
-            static_cast<void>(std::fwrite(text.data(), 1, text.size(), stderr));
+            put(text);
             lock.lock();
             ++written;
             drained.notify_all();
