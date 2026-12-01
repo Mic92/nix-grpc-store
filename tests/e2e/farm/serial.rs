@@ -951,9 +951,11 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
         300,
     );
     assert_eq!(o.code, 0, "{}", o.combined());
+    // A user fetches a missing input once more; that fetch may find the
+    // rebuild published, and miss nothing. The rebuild follows a miss.
     assert!(
-        missed(WORKER1) > missed1 && missed(WORKER2) > missed2,
-        "not both users missed {input}"
+        missed(WORKER1) > missed1 || missed(WORKER2) > missed2,
+        "no user missed {input}"
     );
     // Each miss named the input: the cache lost it.
     assert_eq!(

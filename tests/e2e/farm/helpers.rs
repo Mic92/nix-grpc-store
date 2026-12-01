@@ -438,3 +438,16 @@ test "$(curl -s -o /dev/null -w '%{http_code}' "$1/$nar")" = 404"#,
         ],
     );
 }
+
+/// Runs niks3's own garbage collection: every closure no pin holds goes,
+/// with its narinfo and NAR, before it returns.
+pub fn collect_cache() {
+    let o = run_t(LB, &["sh", "-c", &env("NGS_NIKS3_GC")], 300);
+    assert_eq!(o.code, 0, "niks3 gc failed: {}", o.combined());
+}
+
+/// The HTTP status the cache answers for `key`, a narinfo or a NAR.
+pub fn cache_status(key: &str) -> String {
+    let url = format!("{}/{key}", env("NGS_NIKS3_URL"));
+    succeed(LB, &["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", &url])
+}
