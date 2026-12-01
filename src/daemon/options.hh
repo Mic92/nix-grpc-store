@@ -65,6 +65,9 @@ struct Options
     unsigned lookupThreads = 0; // scheduler: concurrent cache lookups for Wants, 0 = default
     uint64_t minFree = 0;
     std::string storeDir;
+    // How long a client session's paths stay held after its last call
+    // (SessionRoots); unset: its default.
+    std::optional<std::chrono::seconds> sessionTtl;
     // --take-over: start as the successor of this main process, see takeover.hh.
     std::optional<pid_t> takeOverFrom;
     bool sandbox = false;

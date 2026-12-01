@@ -126,12 +126,32 @@ fn finished_once(tag: &str) {
 }
 
 // A short build, which has to succeed: one the daemon refuses fails once
-// the store's restart-grace has run out.
-fn quick_build(tag: &str) {
+// the store's restart-grace has run out. Returns its output.
+fn quick_build(tag: &str) -> String {
     let slow = env("NGS_SLOW_EXPR");
     let store = store();
     let out = run_t(&build_argv(&store, &slow, tag, false), STEP_SECS);
     assert_eq!(out.code, 0, "build {tag} failed:\n{}", out.combined());
+    out.stdout.trim().to_string()
+}
+
+// The live processes whose temp roots name `path`: the nix-daemon
+// connections that keep it from the garbage collector.
+fn holders(path: &str) -> Vec<String> {
+    query(
+        MACHINE,
+        &[
+            "sh",
+            "-c",
+            r#"for f in $(grep -lF -e "$1" /nix/var/nix/temproots/* 2>/dev/null); do
+  p=${f##*/}; [ -d "/proc/$p" ] && echo "$p"; done; true"#,
+            "sh",
+            path,
+        ],
+    )
+    .split_whitespace()
+    .map(String::from)
+    .collect()
 }
 
 // `config` is a path under the base system: a specialisation, or `.` for
@@ -479,4 +499,32 @@ fn the_main_process_outlives_the_first_generation_once_the_second_is_gone() {
     assert_eq!(unit_result(MACHINE, UNIT), "success");
     // The socket starts it again.
     quick_build("after-oldest");
+}
+
+// tests/handover.nix's short-sessions: --session-ttl.
+const SESSION_TTL: u64 = 60;
+
+// A generation that handed over and still builds lets its sessions go as one
+// that serves does, SESSION_TTL after their last call, though it lives on
+// for its build. It ends on the configuration the tests after it start from.
+#[test]
+fn a_generation_still_building_after_a_takeover_ends_its_sessions() {
+    quick_build("warm-sessions");
+    hand_over_to("specialisation/short-sessions");
+    let held = quick_build("sessions-held");
+    assert!(
+        !holders(&held).is_empty(),
+        "the session holds nothing, so its end proves nothing"
+    );
+    start_build("sessions-long");
+    let (old, _) = hand_over_to(".");
+    // The session's last call was quick_build's.
+    retry(2 * SESSION_TTL, "the old generation's session ended", || {
+        holders(&held).is_empty()
+    });
+    assert!(alive(&old), "the old generation exited, so this proves nothing");
+    assert_eq!(unit_state("sessions-long"), "active");
+    release("sessions-long");
+    finished_once("sessions-long");
+    retry(STEP_SECS, "the old generation exited", || !alive(&old));
 }

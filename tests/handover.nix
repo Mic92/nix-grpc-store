@@ -82,6 +82,12 @@ pkgs.testers.runNixOSTest {
         broken.configuration.services.nix-grpc-daemon.metricsListen = lib.mkForce "127.0.0.1:50051";
         # systemd gives a reload 5 s.
         quick-timeout.configuration.systemd.services.nix-grpc-daemon.serviceConfig.TimeoutStartSec = "5s";
+        # Lets a session's paths go 60 s after its last call
+        # (tests/e2e/handover.rs SESSION_TTL).
+        short-sessions.configuration.services.nix-grpc-daemon.extraFlags = [
+          "--session-ttl"
+          "60"
+        ];
       };
     };
 

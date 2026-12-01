@@ -139,7 +139,7 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
 
     nixgrpc::LocalStore local;
     nixgrpc::UploadClaims uploads;
-    nixgrpc::SessionRoots sessions{[this] -> nix::ref<nix::Store> { return local.scoped(); }};
+    nixgrpc::SessionRoots sessions;
 
     // Retryable on another worker or later: guarded() maps it to UNAVAILABLE.
     struct Unavailable : nix::Error
@@ -332,7 +332,8 @@ public:
         nixgrpc::IdleTracker & idle,
         nixgrpc::LogLevel logLevel,
         nixgrpc::Auth & auth,
-        nixgrpc::Coordinator & coord)
+        nixgrpc::Coordinator & coord,
+        std::chrono::seconds sessionTtl)
         : workerName(std::move(workerName))
         , metrics(metrics)
         , idle(idle)
@@ -341,6 +342,7 @@ public:
         , backends{.socketPath = std::move(socketPath)}
         , coord(coord)
         , local(std::move(storeUri))
+        , sessions([this] -> nix::ref<nix::Store> { return local.scoped(); }, sessionTtl)
     {
     }
 
@@ -1729,7 +1731,15 @@ try {
          {"niks3", options.niks3.url},
          {"max_jobs", std::to_string(options.maxJobs)}});
     NixRemoteService service(
-        options.socketPath, options.storeUri, options.workerName, metrics, idle, options.logLevel, auth, coord);
+        options.socketPath,
+        options.storeUri,
+        options.workerName,
+        metrics,
+        idle,
+        options.logLevel,
+        auth,
+        coord,
+        options.sessionTtl.value_or(nixgrpc::SessionRoots::defaultTtl));
 
     grpc::EnableDefaultHealthCheckService(true);
     grpc::ServerBuilder builder;
