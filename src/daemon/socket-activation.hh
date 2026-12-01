@@ -183,7 +183,7 @@ private:
             // No accept4 on macOS.
             int const conn = ::accept(listenFd, nullptr, nullptr);
             if (conn < 0) {
-                if (errno == EINTR || errno == ECONNABORTED || errno == EMFILE || errno == ENFILE) {
+                if (errno == EINTR || errno == ECONNABORTED || errno == EMFILE || errno == ENFILE || errno == EAGAIN) {
                     continue;
                 }
                 return;
