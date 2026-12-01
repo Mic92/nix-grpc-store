@@ -93,23 +93,35 @@ void Builder::giveBack(const std::vector<std::pair<std::string, uint64_t>> & drv
 
 void Builder::onRevoke(const nix::remote::Revoke & rev)
 {
+    revoke(rev.drv_path(), false);
+}
+
+void Builder::onRevokeUncalled(const nix::remote::RevokeUncalled & rev)
+{
+    revoke(rev.drv_path(), true);
+}
+
+void Builder::revoke(const std::string & drvPath, bool onceUncalled)
+{
     uint64_t assignId = 0;
     {
         auto lck = state.lock();
-        auto const found = lck->expected.find(rev.drv_path());
+        auto const found = lck->expected.find(drvPath);
         if (found == lck->expected.end()) {
             return;
         }
         if (found->second.running) {
-            // The build RPC notices, kills the build and reports Done itself.
-            found->second.shared->revoked = true;
-            logLine(LogLevel::info, {{"event", "revoked_running"}, {"drv", rev.drv_path()}});
+            // The build RPC notices (Shared::ends), kills the build and reports Done itself.
+            (onceUncalled ? found->second.shared->revokedUncalled : found->second.shared->revoked) = true;
+            logLine(
+                LogLevel::info,
+                {{"event", onceUncalled ? "revoked_uncalled" : "revoked_running"}, {"drv", drvPath}});
             return;
         }
         assignId = found->second.assignId;
         lck->expected.erase(found);
     }
-    sendDone(rev.drv_path(), assignId, nix::remote::Done::CANCELLED, {});
+    sendDone(drvPath, assignId, nix::remote::Done::CANCELLED, {});
 }
 
 auto Builder::admit(const std::string & drvPath) -> std::optional<Admission>
@@ -120,7 +132,11 @@ auto Builder::admit(const std::string & drvPath) -> std::optional<Admission>
         return std::nullopt;
     }
     auto & ent = found->second;
-    Admission adm{.shared = ent.shared, .assignId = ent.assignId, .attach = ent.running};
+    Admission adm{
+        .shared = ent.shared,
+        .assignId = ent.assignId,
+        .attach = ent.running,
+        .waiting = ent.running ? Expected::Waiting(ent.shared) : Expected::Waiting()};
     ent.claimed = true;
     ent.running = true;
     return adm;
