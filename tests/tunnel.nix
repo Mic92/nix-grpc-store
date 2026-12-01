@@ -170,14 +170,14 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    ${import ./lib/waits.nix}
     start_all()
-    lb.wait_for_unit("niks3.service")
-    lb.wait_for_open_port(5751)
-    lb.wait_for_open_port(50051)
+    wait_unit(lb, "niks3.service")
+    wait_succeeds(lb, "nc -z localhost 5751 && nc -z localhost 50051")
     for node in [dialled, tunnelled1, tunnelled2, tunnelled3, foreign]:
-        node.systemctl("start nix-grpc-daemon.service")
+        node.execute("systemctl start nix-grpc-daemon.service", timeout=None)
 
-    client.wait_for_unit("test-certs.service")
+    wait_unit(client, "test-certs.service")
     certs = "/run/test-certs"
     store = f"grpc://lb:50051?client-cert={certs}/node.pem&client-key={certs}/node.key&ca-cert={certs}/ca.pem"
 
@@ -189,7 +189,7 @@ pkgs.testers.runNixOSTest {
     def build(tag: str, feature: str) -> str:
         args = f"-f ${jobExpr} --argstr tag {tag} --argstr feature {feature}"
         # The builder may still be connecting, so the first builds can find nobody.
-        client.wait_until_succeeds(f"nix build -L --store '{store}' --eval-store auto {args}", timeout=180)
+        wait_succeeds(client, f"nix build -L --store '{store}' --eval-store auto {args}")
         return client.succeed(f"nix eval --raw {args} outPath")
 
     with subtest("a build reaches its tunnelled builder next to a dialled one"):
@@ -203,7 +203,7 @@ pkgs.testers.runNixOSTest {
     only_foreign = foreign.succeed("nix-store --add /tmp/foreign").strip()
 
     def asks_the_builders_of_its_system() -> None:
-        client.wait_until_succeeds(f"nix path-info --store '{store}&system=${otherSystem}' {only_foreign}", timeout=60)
+        wait_succeeds(client, f"nix path-info --store '{store}&system=${otherSystem}' {only_foreign}")
         client.fail(f"nix path-info --store '{store}' {only_foreign}")
 
     with subtest("a store query reaches the tunnelled builders of its system next to dialled ones of another"):
@@ -230,7 +230,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a farm of tunnelled builders answers store queries too"):
         lb.succeed("/run/current-system/specialisation/tunnelsOnly/bin/switch-to-configuration test")
-        lb.wait_for_open_port(50051)
+        wait_succeeds(lb, "nc -z localhost 50051")
         tunnelled2.succeed(f"test -e {build('alone', 'two')}")
         assert requests("tunnelled") > 0, "the build did not go through a tunnel"
         assert requests("tunnelled-system") > 0, "store queries did not go through a tunnel"
