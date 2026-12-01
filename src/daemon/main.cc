@@ -1386,7 +1386,10 @@ try {
     // NOLINTBEGIN(misc-include-cleaner): darwin's <signal.h> forwards these.
     struct sigaction act{};
     act.sa_handler = SIG_IGN;
-    sigaction(SIGPIPE, &act, nullptr);
+    // SIGHUP too: its default would end the daemon at once, without a drain.
+    for (int const sig : {SIGPIPE, SIGHUP}) {
+        sigaction(sig, &act, nullptr);
+    }
     // Polled by the main loop so in-flight RPCs get the shutdown grace.
     act.sa_handler = [](int) -> void { stopSignal = stopSignal + 1; };
     for (int const sig : {SIGTERM, SIGINT}) {

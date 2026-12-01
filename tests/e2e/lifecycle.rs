@@ -178,3 +178,15 @@ fn default_client_cert_lookup() {
     succeed(&["rm", "-r", "/var/lib/nix-grpc-store"]);
     assert_eq!(out.code, 0, "{}", out.combined());
 }
+
+#[test]
+fn sighup_does_not_end_the_daemon() {
+    let unit = "nix-grpc-daemon-mtls.service";
+    wait_for_unit(unit);
+    wait_for_open_port(50052);
+    let main_pid = || query(MACHINE, &["systemctl", "show", "-P", "MainPID", unit]);
+    let pid = main_pid();
+    succeed(&["systemctl", "kill", "--kill-whom=main", "-s", "HUP", unit]);
+    succeed(&["nix", "store", "info", "--store", &cert_store("client")]);
+    assert_eq!(main_pid(), pid, "{unit} restarted");
+}
