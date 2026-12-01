@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -262,9 +263,12 @@ private:
                 drvPath = std::move(logs.front());
                 logs.pop_front();
             }
+            // Any failure, not only Nix's: at a limit of threads the child's
+            // reader cannot start (std::system_error), and an exception that
+            // left this thread would end the process.
             try {
                 sendLog(drvPath);
-            } catch (nix::Error & err) {
+            } catch (std::exception & err) {
                 logLine(LogLevel::info, {{"event", "build_log_push_failed"}, {"drv", drvPath}, {"why", err.what()}});
             }
         }

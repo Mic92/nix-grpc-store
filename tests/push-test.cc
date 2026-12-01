@@ -1,18 +1,32 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <functional>
+#include <print>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h> // NOLINT(modernize-deprecated-headers): SIGPIPE is POSIX, not in <csignal>.
+#include <stdlib.h> // NOLINT(modernize-deprecated-headers): mkdtemp is POSIX, not in <cstdlib>.
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
 #include <sys/ucontext.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -298,6 +312,188 @@ void aLineLoggedWithNoWriterIsWrittenWhole()
     assert(count >= 0 && std::string_view(got.data(), static_cast<size_t>(count)) == line && "a line logged with no writer was cut at its NUL byte");
 }
 
+// The first line of a /proc file, or nothing where it cannot be read. Opened
+// close-on-exec, as anything open while startProcess forks goes to niks3.
+auto firstLine(const std::string & path) -> std::string
+{
+    constexpr size_t lineBytes = 1024;
+    nix::AutoCloseFD const file{::open(path.c_str(), O_RDONLY | O_CLOEXEC)}; // NOLINT(cppcoreguidelines-pro-type-vararg)
+    std::array<char, lineBytes> bytes{};
+    ssize_t const got = file ? ::read(file.get(), bytes.data(), bytes.size()) : -1;
+    if (got <= 0) {
+        return {};
+    }
+    std::string const text(bytes.data(), static_cast<size_t>(got));
+    return text.substr(0, text.find('\n'));
+}
+
+auto threads() -> std::vector<std::string>
+{
+    std::vector<std::string> tids;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it("/proc/self/task", error), end; !error && it != end; it.increment(error)) {
+        tids.push_back(it->path().filename());
+    }
+    return tids;
+}
+
+// All of a file, or nothing where it cannot be opened. Opened close-on-exec,
+// as firstLine is.
+auto contents(const std::filesystem::path & file) -> std::string
+{
+    constexpr size_t chunkBytes = 4096;
+    nix::AutoCloseFD const input{::open(file.c_str(), O_RDONLY | O_CLOEXEC)}; // NOLINT(cppcoreguidelines-pro-type-vararg)
+    std::string text;
+    std::array<char, chunkBytes> bytes{};
+    for (ssize_t got = 0; input && (got = ::read(input.get(), bytes.data(), bytes.size())) > 0;) {
+        text.append(bytes.data(), static_cast<size_t>(got));
+    }
+    return text;
+}
+
+// Waits for another thread or process are bounded by this many readings.
+constexpr int dropWithin = 1'000'000;
+
+// Two threads start, and a third does not: the limit on tasks counts this
+// process's own, from one.
+auto twoMoreTasksAndNoThird() -> bool
+{
+    nix::Pipe hold;
+    hold.create();
+    auto const sit = [held = hold.readSide.get()] -> void {
+        char byte = 0;
+        static_cast<void>(::read(held, &byte, 1));
+    };
+    std::vector<std::thread> sitting;
+    bool third = true;
+    try {
+        sitting.emplace_back(sit);
+        sitting.emplace_back(sit);
+        try {
+            std::thread([] -> void {}).join();
+        } catch (std::system_error &) {
+            third = false;
+        }
+    } catch (std::system_error &) {
+        third = true; // fewer than two: not the limit this test takes
+    }
+    hold.writeSide.close();
+    for (auto & one : sitting) {
+        one.join();
+    }
+    // A joined thread counts until the kernel lets it go, gone from
+    // /proc/self/task.
+    constexpr int steps = 1'000'000;
+    for (int step = 0; step < steps && threads().size() > 1; step++) {
+        std::this_thread::yield();
+    }
+    return sitting.size() == 2 && !third;
+}
+
+// Every thread of the process `pid` asleep on a futex: one that waits on a
+// lock or a condition no thread of it will release. A process with a thread
+// asleep in anything else, a reader in poll, say, is never read so, though
+// it may wait for good too.
+auto allOnAFutex(int pid) -> bool
+{
+    auto const dir = "/proc/" + std::to_string(pid) + "/task";
+    std::error_code error;
+    bool any = false;
+    for (std::filesystem::directory_iterator it(dir, error), end; !error && it != end; it.increment(error)) {
+        auto const tid = dir + "/" + it->path().filename().string();
+        std::string const line = firstLine(tid + "/stat");
+        auto const close = line.rfind(')');
+        std::istringstream fields(firstLine(tid + "/syscall"));
+        long number = -1;
+        if (close == std::string::npos || close + 2 >= line.size() || line.at(close + 2) != 'S' || !(fields >> number) || number != SYS_futex) {
+            return false;
+        }
+        any = true;
+    }
+    return any && !error;
+}
+
+// Waits for the child `pid` of the test by readings: one found with every
+// thread asleep on a futex stuckReadings readings running waits for good,
+// and is killed. Whether it exited of itself.
+auto exitedUnstuck(int pid, int & status) -> bool
+{
+    constexpr int stuckReadings = 100;
+    bool exited = false;
+    for (int asleep = 0; !exited && asleep < stuckReadings;) {
+        exited = waitpid(pid, &status, WNOHANG) == pid;
+        asleep = !exited && allOnAFutex(pid) ? asleep + 1 : 0;
+        std::this_thread::yield();
+    }
+    if (!exited) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+    return exited;
+}
+
+// A build log at a limit of threads fails as any upload of one does, said on
+// our stderr: the thread that sends build logs goes on, and the process with
+// it. A child of the test, in a user namespace of its own, where the limit on
+// its user's tasks counts its own, is first checked to have room for two more
+// tasks and no third, or the test is skipped (exit 77). It has room for three
+// tasks: itself, the thread that sends build logs, and the push child, and
+// none for the thread that reads the child. It sends a build log, waits by
+// readings for its failure on its stderr, and exits; it must exit 0, with the
+// failure there, not die of the exception that left the sending thread.
+auto aBuildLogAtTheLimitOfThreadsFails() -> bool
+{
+    constexpr int sent = 0;
+    constexpr int setupFailed = 2;
+    constexpr int noFailure = 3;
+    constexpr int skipped = 77;
+    constexpr rlim_t tasks = 3;
+    std::string unique = (std::filesystem::temp_directory_path() / "push-test-XXXXXX").string();
+    if (mkdtemp(unique.data()) == nullptr) {
+        throw std::system_error(errno, std::generic_category(), "mkdtemp");
+    }
+    auto const file = std::filesystem::path(unique) / "stderr";
+    auto const drvPath = std::string("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-log-at-the-limit.drv");
+    static_cast<void>(std::fflush(stdout)); // a child that exits would write it again
+    auto const child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        int const out = ::open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600); // NOLINT(cppcoreguidelines-pro-type-vararg)
+        if (out < 0 || dup2(out, STDERR_FILENO) < 0) {
+            std::_Exit(setupFailed);
+        }
+        rlimit const limit{.rlim_cur = tasks, .rlim_max = tasks};
+        if (unshare(CLONE_NEWUSER) != 0 || setrlimit(RLIMIT_NPROC, &limit) != 0 || !twoMoreTasksAndNoThird()) {
+            std::_Exit(skipped);
+        }
+        bool failed = false;
+        {
+            nixgrpc::PushProcess push(nixgrpc::PushProcess::Argv{"sh", "-c", "while read -r line; do :; done"});
+            push.pushLog(drvPath);
+            for (int step = 0; step < dropWithin && !failed; step++) {
+                failed = contents(file).contains("event=build_log_push_failed drv=" + drvPath);
+                std::this_thread::yield();
+            }
+        }
+        std::_Exit(failed ? sent : noFailure);
+    }
+    int status = 0;
+    bool const exited = exitedUnstuck(child, status);
+    auto const text = contents(file);
+    std::filesystem::remove_all(unique);
+    int const code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (code == skipped) {
+        std::println("push-test: a build log at the limit of threads: skipped, no user namespace or limit as taken");
+        return false;
+    }
+    std::println("push-test: a build log at the limit of threads: stuck={} status={:#x}", !exited, status);
+    static_cast<void>(std::fflush(stdout)); // before an assertion ends us
+    assert(exited && "a child of the test waited for good");
+    assert(!WIFSIGNALED(status) && "a build log at the limit of threads ended the process");
+    assert(code == sent && text.contains("event=build_log_push_failed drv=" + drvPath) && "a build log at the limit of threads did not fail on our stderr");
+    return true;
+}
+
 } // namespace
 
 // Nix's startProcess() never frees the logger it makes for the child.
@@ -306,10 +502,16 @@ extern "C" auto __lsan_default_suppressions() -> const char * // NOLINT(bugprone
     return "leak:libnixutil";
 }
 
-auto main() -> int
+// With "at-the-limit", only the test at a limit of threads, its own test
+// (exit 77 where it is skipped); otherwise every other test.
+auto main(int argc, char ** argv) -> int // NOLINT(misc-const-correctness): main's own signature
 try {
     // As in the daemon: a child that is gone fails the write.
     (void) ::signal(SIGPIPE, SIG_IGN); // NOLINT(misc-include-cleaner): its header differs per platform
+    if (argc == 2 && std::string_view(argv[1]) == "at-the-limit") { // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        constexpr int skippedTest = 77;
+        return aBuildLogAtTheLimitOfThreadsFails() ? 0 : skippedTest;
+    }
     // First: it forks, and no test before it may have left a thread.
     aStalledStderrHoldsUpNoPushWait();
     aLineLoggedWithNoWriterIsWrittenWhole();
