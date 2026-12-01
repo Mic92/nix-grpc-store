@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crate::fixtures::*;
-use crate::harness::{MACHINE, query, retry, sleep};
+use crate::harness::{MACHINE, journal, query, retry, sleep, unit_result};
 
 #[test]
 fn idle_exit_and_socket_activation() {
@@ -96,6 +96,47 @@ fn a_failed_connection_while_nix_daemon_is_down_does_not_poison_the_worker() {
         pid,
         main_pid(),
         "the worker recovered only because it restarted"
+    );
+}
+
+/// What a worker told a client's plan is present stays on it while the
+/// client builds.
+#[test]
+fn an_input_the_plan_counted_present_stays_held() {
+    const GATE: &str = "read -t [9]0 x";
+    write_file(
+        "/tmp/held.nix",
+        r#"let
+  mk = name: script: derivation {
+    inherit name;
+    system = builtins.currentSystem;
+    builder = "/bin/sh";
+    args = [ "-c" script ];
+  };
+in rec {
+  input = mk "held-input" "echo input > $out";
+  # The test ends the inner sh.
+  gate = mk "held-gate" "/bin/sh -c 'read -t 90 x < /dev/zero'; echo gate > $out";
+  consumer = mk "held-consumer" "echo ${input} ${gate} > $out";
+}"#,
+    );
+    // Built by the node itself: no session holds it.
+    let input = succeed(&["nix-build", "--no-out-link", "/tmp/held.nix", "-A", "input"]);
+    let mut build = vec!["systemd-run", "--unit", "held"];
+    build.extend(build_argv(STORE, "/tmp/held.nix"));
+    build.push("consumer");
+    succeed(&build);
+    // The plan left the input out as present, and its consumer waits.
+    wait_until_succeeds(&["pgrep", "-f", GATE], 60);
+    fail(&["nix-store", "--delete", input.trim()]);
+
+    run_t(&["pkill", "-f", GATE], 60);
+    wait_until_succeeds(&["sh", "-c", "! systemctl is-active held"], 60);
+    assert_eq!(
+        unit_result(MACHINE, "held.service"),
+        "success",
+        "{}",
+        journal(MACHINE, "held.service")
     );
 }
 

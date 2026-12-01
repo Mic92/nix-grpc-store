@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -30,6 +31,12 @@ public:
     static constexpr std::chrono::seconds defaultTtl{3600};
     static constexpr size_t defaultCap = 256;
 
+    // What a hold is for. A session that only held what queries answered
+    // present is evicted before one that held an upload or a build; one
+    // that held an upload or a build goes only when no other is left.
+    // A session that held an upload or a build stays one that does.
+    enum class Hold : uint8_t { queried, kept };
+
     explicit SessionRoots(Open open, std::chrono::seconds ttl = defaultTtl, size_t cap = defaultCap)
         : open_(std::move(open))
         , ttl_(ttl)
@@ -37,10 +44,14 @@ public:
     {
     }
 
-    // Also refreshes the session. No-op without a session.
-    void hold(std::string_view session, const std::vector<nix::StorePath> & paths, Clock::time_point now = Clock::now())
+    // Also refreshes the session. No-op without a session or without paths.
+    void hold(
+        std::string_view session,
+        const std::vector<nix::StorePath> & paths,
+        Hold why,
+        Clock::time_point now = Clock::now())
     {
-        if (session.empty()) {
+        if (session.empty() || paths.empty()) {
             return;
         }
         auto const add = [&](nix::Store & store) -> void {
@@ -49,16 +60,16 @@ public:
             }
         };
         try {
-            add(*roots(session, now));
+            add(*roots(session, why, now));
         } catch (nix::Error &) {
             // Its nix-daemon connection is gone, and the roots with it.
             drop(session);
-            add(*roots(session, now));
+            add(*roots(session, why, now));
         }
     }
 
 private:
-    auto roots(std::string_view session, Clock::time_point now) -> std::shared_ptr<nix::Store>
+    auto roots(std::string_view session, Hold why, Clock::time_point now) -> std::shared_ptr<nix::Store>
     {
         std::shared_ptr<nix::Store> store;
         std::shared_ptr<nix::Store> evicted; // closed outside the lock
@@ -67,9 +78,12 @@ private:
             auto found = held_.find(session);
             if (found == held_.end()) {
                 if (held_.size() >= cap_) {
+                    // The least recently used, of those that only queried
+                    // if there are any.
                     auto oldest = held_.begin();
                     for (auto it = held_.begin(); it != held_.end(); ++it) {
-                        if (it->second.last < oldest->second.last) {
+                        if (std::pair(it->second.keeps, it->second.last)
+                            < std::pair(oldest->second.keeps, oldest->second.last)) {
                             oldest = it;
                         }
                     }
@@ -79,6 +93,7 @@ private:
                 found = held_.emplace(std::string(session), Held{.store = open_().get_ptr(), .last = now}).first;
             }
             found->second.last = now;
+            found->second.keeps = found->second.keeps || why == Hold::kept;
             store = found->second.store;
         }
         return store;
@@ -124,6 +139,7 @@ private:
     {
         std::shared_ptr<nix::Store> store;
         Clock::time_point last;
+        bool keeps = false; // held an upload or a build, not only what queries answered
     };
 
     Open open_;
