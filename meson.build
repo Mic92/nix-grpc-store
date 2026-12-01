@@ -374,6 +374,13 @@ if build_server
     cpp_args : ['-UNDEBUG'],
   ))
 
+  test('session-roots', executable('session-roots-test',
+    sources : ['tests/session-roots-test.cc'],
+    include_directories : [src_inc, include_directories('src/daemon')],
+    dependencies : [nix_store_dep, nix_util_dep] + absl_dep,
+    cpp_args : ['-UNDEBUG'],
+  ))
+
   test('tunnel', executable('tunnel-test',
     sources : ['tests/tunnel-test.cc', 'src/daemon/tunnel.cc', 'src/daemon/tunnels.cc'],
     include_directories : [src_inc, include_directories('src/daemon')],

@@ -188,7 +188,9 @@ private:
 
 auto GrpcStore::queryValidPaths(const StorePathSet & paths, SubstituteFlag maybeSubstitute) -> StorePathSet {
   if (askedAhead.store != this || maybeSubstitute != NoSubstitute) {
-    return queryValidPathsRouted(paths, maybeSubstitute, {});
+    // For our session: a worker keeps what it answers present, such as
+    // the inputs a build's plan leaves out.
+    return queryValidPathsRouted(paths, maybeSubstitute, {{"x-nix-session", session}});
   }
   if (auto * ask = askedAhead.ask; ask != nullptr && *ask) {
     std::exchange(*ask, nullptr)();
