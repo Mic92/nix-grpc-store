@@ -102,6 +102,26 @@ void startingAfterInterruptThrows()
     assert(threw);
 }
 
+// A Call made with a function runs it on the interrupt. One started after
+// the interrupt throws like any other and runs nothing.
+void interruptRunsTheFunctionOfACallMadeWithOne()
+{
+    int ran = 0;
+    {
+        nixgrpc::Call const call([&ran] -> void { ran++; });
+        nix::unix::triggerInterrupt();
+    }
+    assert(ran == 1);
+    bool threw = false;
+    try {
+        nixgrpc::Call const call([&ran] -> void { ran++; });
+    } catch (nix::Interrupted &) {
+        threw = true;
+    }
+    nix::setInterrupted(false);
+    assert(threw && ran == 1);
+}
+
 // Nix copies an interrupt callback under its lock and calls it outside, so
 // it can run after its Call unregistered it. That breaks only for a call in
 // flight: TryCancel still holds the context's mutex when the next Call
@@ -136,6 +156,7 @@ auto main() -> int
 try {
     interruptDuringSetupCancelsTheCall();
     startingAfterInterruptThrows();
+    interruptRunsTheFunctionOfACallMadeWithOne();
     interruptRacingTheEndOfACallIsHarmless();
     return 0;
 } catch (...) {

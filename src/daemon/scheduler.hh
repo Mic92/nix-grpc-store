@@ -856,7 +856,9 @@ public:
         WorkerId loser = noWorker;
     };
 
-    auto hello(const HelloInfo & info, std::vector<Superseded> & superseded) -> WorkerId
+    // A reported drv is held from `nowMs`, as one whose client left: it is
+    // revoked if no client follows it when the hold ends.
+    auto hello(const HelloInfo & info, std::vector<Superseded> & superseded, double nowMs) -> WorkerId
     {
         if (info.addr.empty()) {
             throw nix::Error("scheduler: Hello without addr");
@@ -890,6 +892,7 @@ public:
             }
             place(*slot, wid);
             slot->assignId = assignId;
+            hold(drv, nowMs);
             sys(slot->system).queue.erase(drv, slot->featureKey);
             if (std::ranges::find(wkr.running, drv) == wkr.running.end()) {
                 wkr.running.push_back(drv);
