@@ -32,15 +32,17 @@ constexpr std::chrono::seconds kLimit{20};
 enum class Next : uint8_t {
     accept,
     eagain, // fails: another process took the connection poll() announced
+    block,  // waits for `gate`: another process took it, and the next is not there yet
 };
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables): accept() reads them.
 std::atomic<Next> nextAccept{Next::accept};
-// Where acceptor threads say what they did ('h' handed a connection to gRPC,
-// 'e' ended), and where the test hears it.
+// Where acceptor threads say what they did ('a' waits in accept(), 'h' handed
+// a connection to gRPC, 'e' ended), and where the test hears it.
 int told = -1;
 int heard = -1;
 int made = 0;
+int gate = -1;
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
 void say(char what)
@@ -110,7 +112,25 @@ void acceptingGoesOnAfterEagain()
     nixgrpc::Acceptor acceptor({conns.sock.get()}, std::make_shared<Handed>());
     acceptor.start();
     assert(said() == 'h');
-    acceptor.stop();
+    assert(acceptor.stop(kLimit));
+    assert(said() == 'e');
+}
+
+// One left in accept() keeps stop() from saying that no thread accepts any
+// more. It hands the connection it gets to gRPC, and then leaves.
+void stopSaysWhetherAThreadStillAccepts()
+{
+    auto const conns = pending();
+    nix::Pipe gatePipe;
+    gatePipe.create();
+    gate = gatePipe.readSide.get();
+    nextAccept = Next::block;
+    nixgrpc::Acceptor acceptor({conns.sock.get()}, std::make_shared<Handed>());
+    acceptor.start();
+    assert(said() == 'a');
+    assert(!acceptor.stop(std::chrono::milliseconds(0)));
+    assert(::write(gatePipe.writeSide.get(), "x", 1) == 1);
+    assert(said() == 'h');
     assert(said() == 'e');
 }
 
@@ -120,9 +140,18 @@ void acceptingGoesOnAfterEagain()
 extern "C" auto __wrap_accept(int sock, sockaddr * addr, socklen_t * len) -> int
 {
     thread_local Ends const ends;
-    if (nextAccept.exchange(Next::accept) == Next::eagain) {
+    switch (nextAccept.exchange(Next::accept)) {
+    case Next::accept:
+        break;
+    case Next::eagain:
         errno = EAGAIN;
         return -1;
+    case Next::block: {
+        say('a');
+        char byte = 0;
+        (void) ::read(gate, &byte, 1);
+        break;
+    }
     }
     return ::accept4(sock, addr, len, 0);
 }
@@ -134,5 +163,6 @@ auto main() -> int
     told = saying.writeSide.get();
     heard = saying.readSide.get();
     acceptingGoesOnAfterEagain();
+    stopSaysWhetherAThreadStillAccepts();
     return 0;
 }
