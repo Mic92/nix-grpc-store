@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <set>
 #include <span>
@@ -376,7 +377,9 @@ private:
 
         void attempts(const std::stop_token & stop)
         {
-            Backoff backoff(fetcher.retry.budget());
+            // From the first failure, and anew after an attempt that
+            // delivered: the server was reachable.
+            std::optional<Backoff> backoff;
             try {
                 for (;;) {
                     auto const status = fetchOnce(stop);
@@ -390,7 +393,10 @@ private:
                     // A path cut off mid-NAR cannot resume, but the ones not
                     // started yet can go on a fresh stream.
                     auto const cutOff = std::ranges::stable_partition(pending, &NarSpool::untouched, &Pending::spool);
-                    if (cutOff.begin() == pending.begin() || !fetcher.retry.shouldRetry(status, backoff)) {
+                    if (!backoff || !cutOff.empty()) {
+                        backoff.emplace(fetcher.retry.budget());
+                    }
+                    if (cutOff.begin() == pending.begin() || !fetcher.retry.shouldRetry(status, *backoff)) {
                         failAll(pending, cause);
                         return;
                     }
@@ -404,7 +410,7 @@ private:
                     std::mutex sleepMutex;
                     std::unique_lock sleepLock(sleepMutex);
                     // Returns early only when the fetcher shuts down.
-                    wake.wait_for(sleepLock, stop, backoff.next(), [] -> bool { return false; });
+                    wake.wait_for(sleepLock, stop, backoff->next(), [] -> bool { return false; });
                     if (stop.stop_requested()) {
                         failAll(pending, cause);
                         return;
