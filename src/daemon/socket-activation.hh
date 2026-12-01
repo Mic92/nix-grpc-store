@@ -4,6 +4,8 @@
 // ourselves.
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <optional>
 #include <cstdint>
@@ -11,9 +13,11 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -23,6 +27,7 @@
 #include <nix/util/environment-variables.hh>
 #include <nix/util/file-descriptor.hh>
 
+#include "idle.hh"
 #include "parse-int.hh"
 
 namespace nixgrpc {
@@ -83,34 +88,97 @@ inline auto sdWatchdogInterval() -> std::chrono::microseconds
     return std::chrono::microseconds(usec.value_or(0) / 2);
 }
 
-// The threads live until process exit: the listen fds belong to systemd and
-// must not be shut down. After Server::Shutdown() the acceptor drops new
-// connections itself.
-inline void
-acceptInto(const std::vector<int> & listenFds, const std::shared_ptr<grpc::experimental::ExternalConnectionAcceptor> & acceptor)
+// Accepts on the listen fds and hands the connections to gRPC, one thread per
+// fd. After stop() a new connection waits in the listen queue for the next
+// activation instead of reaching a server that is shutting down. The fds stay
+// open: they belong to systemd.
+class Acceptor
 {
-    for (int const listenFd : listenFds) {
-        std::thread([listenFd, acceptor] -> void {
-            while (true) {
-                // No accept4 on macOS.
-                int const conn = ::accept(listenFd, nullptr, nullptr);
-                if (conn < 0) {
-                    if (errno == EINTR || errno == ECONNABORTED || errno == EMFILE || errno == ENFILE) {
-                        continue;
-                    }
-                    return;
-                }
-                // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): C API.
-                ::fcntl(conn, F_SETFD, FD_CLOEXEC);
-                ::fcntl(conn, F_SETFL, static_cast<unsigned>(std::max(0, ::fcntl(conn, F_GETFL))) | unsigned{O_NONBLOCK});
-                // NOLINTEND(cppcoreguidelines-pro-type-vararg)
-                grpc::experimental::ExternalConnectionAcceptor::NewConnectionParameters params;
-                params.listener_fd = listenFd;
-                params.fd = conn;
-                acceptor->HandleNewConnection(&params);
-            }
-        }).detach();
+public:
+    using Grpc = grpc::experimental::ExternalConnectionAcceptor;
+
+    Acceptor(std::vector<int> listenFds, std::shared_ptr<Grpc> acceptor, IdleTracker & idle)
+        : listenFds(std::move(listenFds))
+        , acceptor(std::move(acceptor))
+        , idle(&idle)
+    {
     }
-}
+
+    Acceptor(const Acceptor &) = delete;
+    Acceptor(Acceptor &&) = delete;
+    auto operator=(const Acceptor &) -> Acceptor & = delete;
+    auto operator=(Acceptor &&) -> Acceptor & = delete;
+
+    ~Acceptor()
+    {
+        stop();
+    }
+
+    void start()
+    {
+        wake.create();
+        for (int const listenFd : listenFds) {
+            threads.emplace_back([this, listenFd] -> void { loop(listenFd); });
+        }
+    }
+
+    // Returns once no thread accepts any more.
+    void stop()
+    {
+        if (threads.empty()) {
+            return;
+        }
+        char const byte = 0;
+        static_cast<void>(::write(wake.writeSide.get(), &byte, 1));
+        threads.clear();
+        wake.close();
+    }
+
+private:
+    std::vector<int> listenFds;
+    std::shared_ptr<Grpc> acceptor;
+    IdleTracker * idle;
+    nix::Pipe wake;
+    std::vector<std::jthread> threads;
+
+    void loop(int listenFd) const
+    {
+        while (true) {
+            // poll() first, so stop() can wake us: the listen fds are not
+            // ours to shut down or make non-blocking.
+            std::array<pollfd, 2> fds{{
+                {.fd = listenFd, .events = POLLIN, .revents = 0},
+                {.fd = wake.readSide.get(), .events = POLLIN, .revents = 0},
+            }};
+            if (::poll(fds.data(), fds.size(), -1) < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return;
+            }
+            if (std::get<1>(fds).revents != 0) {
+                return;
+            }
+            // No accept4 on macOS.
+            int const conn = ::accept(listenFd, nullptr, nullptr);
+            if (conn < 0) {
+                if (errno == EINTR || errno == ECONNABORTED || errno == EMFILE || errno == ENFILE) {
+                    continue;
+                }
+                return;
+            }
+            // Before gRPC has it, so a stop() that follows sees it.
+            idle->accepted();
+            // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): C API.
+            ::fcntl(conn, F_SETFD, FD_CLOEXEC);
+            ::fcntl(conn, F_SETFL, static_cast<unsigned>(std::max(0, ::fcntl(conn, F_GETFL))) | unsigned{O_NONBLOCK});
+            // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+            Grpc::NewConnectionParameters params;
+            params.listener_fd = listenFd;
+            params.fd = conn;
+            acceptor->HandleNewConnection(&params);
+        }
+    }
+};
 
 } // namespace nixgrpc

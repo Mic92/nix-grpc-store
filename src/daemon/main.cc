@@ -1240,6 +1240,21 @@ auto drained(nixgrpc::Coordinator & coord, nixgrpc::Metrics & metrics) -> bool
            && metrics.inflightNow("BuildDerivation") + metrics.inflightNow("FetchNars") == 0;
 }
 
+// Stops accepting, then looks again: a connection accepted meanwhile counts
+// as activity, later ones wait for the next activation.
+auto idledOut(const nixgrpc::Options & options, nixgrpc::IdleTracker const & idle, nixgrpc::Acceptor * accepting) -> bool
+{
+    if (!options.idleTimeout || accepting == nullptr || idle.idleFor() < *options.idleTimeout) {
+        return false;
+    }
+    accepting->stop();
+    if (idle.idleFor() >= *options.idleTimeout) {
+        return true;
+    }
+    accepting->start();
+    return false;
+}
+
 // Returns on idle timeout or SIGTERM. A builder's first SIGTERM only stops
 // taking builds and this returns once those in flight have reported. The
 // supervisor's stop timeout or a second signal bounds that.
@@ -1249,7 +1264,8 @@ void serve(
     const nixgrpc::Options & options,
     nixgrpc::IdleTracker const & idle,
     nixgrpc::Coordinator & coord,
-    nixgrpc::Metrics & metrics)
+    nixgrpc::Metrics & metrics,
+    nixgrpc::Acceptor * accepting)
 {
     auto const watchdog = nixgrpc::sdWatchdogInterval();
     std::chrono::nanoseconds const tick =
@@ -1258,7 +1274,7 @@ void serve(
     bool draining = false;
     for (;;) {
         if (stopSignal == 0) {
-            if (options.idleTimeout && idle.idleFor() >= *options.idleTimeout) {
+            if (idledOut(options, idle, accepting)) {
                 return;
             }
             coord.tick();
@@ -1487,8 +1503,10 @@ try {
     if (!server) {
         throw nix::Error("failed to start gRPC server on '%s'", options.listen);
     }
+    std::optional<nixgrpc::Acceptor> accepting;
     if (acceptor) {
-        nixgrpc::acceptInto(listenFds, acceptor);
+        accepting.emplace(listenFds, acceptor, idle);
+        accepting->start();
     }
 
     nixgrpc::logLine(
@@ -1500,7 +1518,10 @@ try {
     }
     nixgrpc::sdNotify("READY=1");
 
-    serve(*server, service, options, idle, coord, metrics);
+    serve(*server, service, options, idle, coord, metrics, accepting ? &*accepting : nullptr);
+    if (accepting) {
+        accepting->stop();
+    }
     nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", stopSignal != 0 ? "signal_exit" : "idle_exit"}});
     stopSignal = nixgrpc::kCancelBuilds;
     nixgrpc::sdNotify("STOPPING=1");
