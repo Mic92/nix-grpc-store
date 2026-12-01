@@ -44,6 +44,8 @@ try {
 
     write(fragment, "max-jobs = 7\n");
     assert(nixcompat::configuredMaxBuildJobs() == 7);
+    write(fragment, "max-jobs = 0\n");
+    assert(nixcompat::configuredMaxBuildJobs() == 1);
     write(fragment, "build-max-jobs = 5\n");
     assert(nixcompat::configuredMaxBuildJobs() == 5);
     write(fragment, "max-jobs = auto\n");
