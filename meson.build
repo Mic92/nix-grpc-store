@@ -210,7 +210,7 @@ if build_server
     {'darwin': 'src/daemon/sandbox-darwin.cc', 'linux': 'src/daemon/sandbox-linux.cc'}.get(host_machine.system(), 'src/daemon/sandbox-unsupported.cc'),
   ] + (host_machine.system() == 'darwin' ? ['src/daemon/sbpl.cc'] : [])
 
-  executable('nix-grpc-daemon',
+  daemon_exe = executable('nix-grpc-daemon',
     sources : daemon_sources + [gen, eds_gen],
     include_directories : [gen_inc, src_inc],
     cpp_pch : do_pch ? ['pch/daemon_pch.hh'] : [],
@@ -235,6 +235,12 @@ if build_server
   benchmark('scheduler-grpc', scheduler_grpc_bench, args : ['seconds=3'], timeout : 60)
 
   # --- tests ------------------------------------------------------------------
+
+  # The daemon itself, told to stop while its stderr is a full pipe.
+  test('stalled-stderr', find_program('python3'),
+    args : [files('tests/stalled-stderr-test.py'), daemon_exe],
+    timeout : 120,
+  )
 
   test('plugin-loader', executable('plugin-loader-test',
     sources : ['tests/plugin-loader-test.cc'],
@@ -329,6 +335,16 @@ if build_server
     dependencies : [grpc_dep],
     cpp_args : ['-UNDEBUG'],
   ))
+
+  # It reads its children's states from /proc.
+  if host_machine.system() == 'linux'
+    test('logfmt', executable('logfmt-test',
+      sources : ['tests/logfmt-test.cc'],
+      include_directories : [include_directories('src/client')],
+      dependencies : [dispatcher_dep, jemalloc_dep],
+      cpp_args : ['-UNDEBUG'],
+    ), timeout : 120)
+  endif
 
   test('log-spill', executable('log-spill-test',
     sources : ['tests/log-spill-test.cc'],
