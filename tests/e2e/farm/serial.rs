@@ -606,7 +606,7 @@ fn stop_publishing(broken: Node) -> Restore {
     let path = succeed(CLIENT, &["sh", "-c", "echo nopub > /tmp/nopub && nix-store --add /tmp/nopub"])
         .trim()
         .to_string();
-    let failing = || journal_count(leader(), UNIT, "event=publish_failing");
+    let failing = || journal_count(leader(), UNIT, "event=publish_failing worker=");
     let before = failing();
     // The client retries a failed publish for as long as it is let.
     let o = run_t(
