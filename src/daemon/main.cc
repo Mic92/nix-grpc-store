@@ -1404,11 +1404,12 @@ try {
     if (options.sandbox) {
         nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty()));
     }
-    // How long Shutdown() waits for handlers stuck in nix, and a crash for
-    // the log writer.
+    // How long Shutdown() waits for handlers stuck in nix.
     static constexpr std::chrono::seconds shutdownGrace{5};
     // Not before the sandbox, which refuses to apply once a second thread runs.
-    nixgrpc::startLogWriter(shutdownGrace);
+    // A crash waits a second with no line written for the log writer: a
+    // choice, not a measurement.
+    nixgrpc::startLogWriter(std::chrono::seconds(1));
     if (listenFds.empty() && options.idleTimeout) {
         // Nobody would restart us on the next connection.
         throw nix::Error("--idle-timeout requires systemd socket activation");
