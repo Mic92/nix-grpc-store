@@ -53,6 +53,30 @@ What happens on a build:
 4. A second client that wants a derivation that is already building
    attaches to the running build.
 
+A builder that cannot get an input tries once more without the narinfos
+its nix-daemon cached, one of which may name a NAR the cache lost. If it
+still cannot, it names the input, and the client builds that
+input too, without the scheduler's cache lookup, before it asks for the
+build again. The builder that makes it publishes it with niks3 checking
+the bucket, not its database (`--verify-s3-integrity`). Any client that
+may build can ask for that check (header `x-nix-cache-lost`); it costs
+an S3 lookup per object of the outputs' closure. A builder with niks3 and
+`--niks3-cache-url` names an input only if the cache lost it: niks3 says
+it holds the input, but the bucket has no narinfo for it or its NAR
+answers 404. Any other failure to get an input, such as a cache that did
+not answer or an input niks3 does not list, sends the client to the
+scheduler again, up to its `reschedule-retries`, without a build of the
+input.
+
+Known limitation: nix keeps a narinfo it looked up for
+`narinfo-cache-positive-ttl` (30 days by default), even once the NAR it
+names answers 404. Builders get past that as above. Any other machine
+that substitutes from the cache, and looked an input up before it was
+built again with other bytes, fails to fetch it until that narinfo
+expires: a client of the farm that reads the cache directly (`nix copy
+--from` the cache), for example. The fix belongs in nix: drop a cached
+narinfo whose NAR answers 404, and look the path up again.
+
 The balancer (envoy) routes these requests. Scheduler traffic goes to
 the active scheduler. Each build goes to the builder the scheduler
 picked for it. Everything else (uploads, queries, downloads) is spread
@@ -371,6 +395,11 @@ remaining builds are killed and their clients are sent to another
 worker. A second SIGTERM cancels the builds immediately. `nixos-rebuild
 switch` only signals the worker, and the next connection starts the new
 generation.
+
+**Upgrade the module or the chart.** Both pass the daemon
+`--niks3-cache-url` (from `niks3.cacheUrl`, the chart's `niks3.cacheURL`). A
+`nix-grpc-daemon` older than that flag exits on it, so deploy the
+package with the module or chart it came with, not behind it.
 
 **Restart the scheduler.** This is safe at any time, see [How it
 works](#how-it-works). New builds wait until it is back, or until
