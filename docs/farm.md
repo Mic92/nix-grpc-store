@@ -381,9 +381,13 @@ process, and the old process finishes the builds it runs beside it and
 then exits (`event=handed_over`, later `event=predecessor_exited`, in
 the journal). New builds go to the new generation from the moment the
 reload returns; until the old one is done the node runs the builds of
-both, up to twice `max-jobs`. The new generation neither stops nor idles
-out before the old one has exited, so that systemd does not end the unit
-under the old one's builds. If the new generation cannot start, the
+both, up to twice `max-jobs`. The unit's main process, the newest
+generation, neither stops nor idles out before every older one has
+exited, so that systemd does not end the unit under their builds; it
+watches each of them itself, so a generation that is no longer the main
+process exits once its own builds are over, whatever older ones still
+run. After a rollback to a daemon too old for that, the generation it
+took over from waits for the older ones instead. If the new generation cannot start, the
 reload fails and the old one serves on; one that hangs once it has the
 sockets is given up after 120 s. If it crashes after the takeover,
 systemd stops the unit and the old one's builds go with it. `stop` and

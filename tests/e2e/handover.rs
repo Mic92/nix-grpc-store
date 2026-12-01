@@ -158,6 +158,17 @@ fn hand_over_to(config: &str) -> (String, String) {
     (old, new)
 }
 
+// A configuration whose daemon is not the running configuration's.
+fn other() -> &'static str {
+    let next = format!("{}/specialisation/next", env("NGS_BASE_SYSTEM"));
+    let resolve = |path: &str| query(MACHINE, &["readlink", "-f", path]).trim().to_string();
+    if resolve("/run/current-system") == resolve(&next) {
+        "."
+    } else {
+        "specialisation/next"
+    }
+}
+
 // When systemd last heard from the unit's main process, on its monotonic
 // clock; 0 while the unit's watchdog is stopped.
 fn watchdog_ping() -> u64 {
@@ -385,4 +396,87 @@ fn the_offer_refuses_another_unit_and_another_user() {
     );
     // Same cgroup, another user: root moved into the unit.
     refused(&format!("echo $$ > {CGROUP_PROCS} && exec"), "another user");
+}
+
+// A reload while the previous generation still drains, and another: the
+// second generation, with nothing of its own to drain, exits while the first
+// still builds, and the main process sees the first one go itself.
+#[test]
+fn a_middle_generation_exits_once_drained_while_the_first_still_builds() {
+    quick_build("warm-chain");
+    start_build("chain");
+    let (first, second) = hand_over_to(other());
+    quick_build("chain-second");
+    let (_, third) = hand_over_to(other());
+    quick_build("chain-third");
+    retry(STEP_SECS, "the second generation exited", || !alive(&second));
+    assert_eq!(
+        unit_state("chain"),
+        "active",
+        "the long build was over too soon"
+    );
+    assert!(alive(&first), "the first generation left early");
+    release("chain");
+    finished_once("chain");
+    retry(STEP_SECS, "the first generation exited", || !alive(&first));
+    assert_eq!(main_pid(), third);
+    retry(
+        STEP_SECS,
+        "the main process saw the first generation exit",
+        || logged(&third, &format!("event=predecessor_exited pid={first}")),
+    );
+    assert_eq!(unit_state(UNIT), "active");
+    quick_build("chain-later");
+}
+
+// Steps of 500 ms the main process is watched draining while the oldest
+// generation still builds: 10 s, ten of its checks (one a second).
+const STOP_HOLD_STEPS: u32 = 20;
+
+// After two reloads the second generation is gone, by itself or killed,
+// while the first still builds. A stop then drains the main process, which
+// stays until the first generation's build is over: had it exited, systemd
+// would have killed that build (KillMode=mixed).
+#[test]
+fn the_main_process_outlives_the_first_generation_once_the_second_is_gone() {
+    quick_build("warm-oldest");
+    start_build("oldest");
+    let (first, second) = hand_over_to(other());
+    let (_, third) = hand_over_to(other());
+    // A generation that waits for its predecessor would not go by itself.
+    let _ = run_t(&["kill", "-KILL", &second], STEP_SECS);
+    retry(STEP_SECS, "the second generation gone", || !alive(&second));
+    retry(
+        STEP_SECS,
+        "the main process saw the second generation go",
+        || logged(&third, &format!("event=predecessor_exited pid={second}")),
+    );
+    let kills = journal_count(MACHINE, UNIT, "SIGKILL");
+    succeed(&["systemctl", "stop", "--no-block", UNIT]);
+    retry(STEP_SECS, "the main process drains", || {
+        logged(&third, "event=draining")
+    });
+    for _ in 0..STOP_HOLD_STEPS {
+        assert!(
+            alive(&third),
+            "the main process exited while the first generation still built\n{}",
+            query(MACHINE, &["journalctl", "-u", UNIT, "--no-pager"])
+        );
+        assert!(alive(&first), "the first generation was gone before its build was over");
+        assert_eq!(unit_state("oldest"), "active", "the first generation's build ended early");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    release("oldest");
+    finished_once("oldest");
+    retry(STEP_SECS, "the stopped daemon ended", || {
+        !matches!(unit_state(UNIT).as_str(), "active" | "deactivating")
+    });
+    assert_eq!(
+        journal_count(MACHINE, UNIT, "SIGKILL"),
+        kills,
+        "the stop killed processes"
+    );
+    assert_eq!(unit_result(MACHINE, UNIT), "success");
+    // The socket starts it again.
+    quick_build("after-oldest");
 }

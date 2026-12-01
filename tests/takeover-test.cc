@@ -10,6 +10,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <linux/prctl.h>
 #include <sys/poll.h>
@@ -136,11 +138,11 @@ void theSuccessorGetsTheSocketsAndSeesThePredecessorGo()
         nixgrpc::takeover::applyNotifyEnv(pred.env());
         held = held && nix::getEnv("NOTIFY_SOCKET") == "/run/systemd/notify" && nix::getEnv("WATCHDOG_USEC") == "15000000"
                && !nix::getEnv("LD_PRELOAD");
-        pred.ready();
-        held = pred.alive() && held;
+        auto links = pred.ready();
+        held = links.size() == 1 && links.front().pid() == self && links.front().alive() && held;
         (void) ::write(sawUs.writeSide.get(), "s", 1);
         (void) ::read(left.readSide.get(), &byte, 1);
-        return held && !pred.alive();
+        return held && !links.front().alive();
     });
     // The name is taken while this offer listens.
     bool taken = false;
@@ -162,11 +164,134 @@ void theSuccessorGetsTheSocketsAndSeesThePredecessorGo()
     assert(::unsetenv("WATCHDOG_USEC") == 0);
     // NOLINTEND(concurrency-mt-unsafe)
     assert(offer->wait(kLimit) == Event::ready);
+    assert(offer->peerWatchesOlder());
     offer->accept();
+    // Handed over to a successor that watches the older generations itself.
+    assert(!nixgrpc::takeover::mustOutliveOlder(offer.get()));
+    // The main process waits for them.
+    assert(nixgrpc::takeover::mustOutliveOlder(nullptr));
     // The successor still sees us.
     assert(said(sawUs.readSide.get()) == "s");
     offer.reset(); // as when this process exits
     left.writeSide.close();
+    assert(exitStatus(child) == 0);
+}
+
+// Three generations: this process, `second` that took over from it, and
+// `third` that took over from `second`. With its confirmation `second` passes
+// on its link to this one, so `third` sees each of the two go by itself:
+// `second` first, while this one lives on.
+void theSuccessorWatchesTheOlderGenerationsItIsPassed()
+{
+    auto first = std::make_unique<Offer>();
+    auto const self = ::getpid();
+    nix::Pipe listening;
+    listening.create();
+    nix::Pipe secondOffers; // `second` listens for its successor
+    secondOffers.create();
+    nix::Pipe secondGoes; // closed: `second` exits
+    secondGoes.create();
+    auto const second = spawn([&] -> bool {
+        secondOffers.readSide.close();
+        secondGoes.writeSide.close();
+        Predecessor pred(self);
+        auto links = pred.ready();
+        Offer offer;
+        nix::Pipe ours;
+        ours.create();
+        if (::write(secondOffers.writeSide.get(), "o", 1) != 1 || offer.wait(kLimit) != Event::requested) {
+            return false;
+        }
+        offer.send({ours.readSide.get()}, "");
+        if (offer.wait(kLimit) != Event::ready) {
+            return false;
+        }
+        std::vector<int> older;
+        older.reserve(links.size());
+        for (auto const & link : links) {
+            older.push_back(link.fd());
+        }
+        offer.accept(older);
+        char byte = 0;
+        (void) ::read(secondGoes.readSide.get(), &byte, 1);
+        return true;
+    });
+    secondOffers.writeSide.close();
+    secondGoes.readSide.close();
+    assert(first->wait(kLimit) == Event::requested);
+    first->send({listening.readSide.get()}, "");
+    assert(first->wait(kLimit) == Event::ready);
+    first->accept();
+    assert(said(secondOffers.readSide.get()) == "o");
+
+    nix::Pipe report; // `third`: 'l' it has both links, 's' `second` went first
+    report.create();
+    auto const third = spawn([&] -> bool {
+        // Only what a successor of its own has: not this process's side of
+        // its link to `second`, which would keep that link up for it.
+        auto const keep = static_cast<unsigned>(report.writeSide.get());
+        ::close_range(3, keep - 1, 0);
+        ::close_range(keep + 1, ~0U, 0);
+        Predecessor pred(second);
+        auto links = pred.ready();
+        if (links.size() != 2 || links.front().pid() != second || links.back().pid() != self
+            || ::write(report.writeSide.get(), "l", 1) != 1) {
+            return false;
+        }
+        // A link is readable once its generation has gone.
+        if (!comes(links.front().fd()) || links.front().alive() || !links.back().alive()
+            || ::write(report.writeSide.get(), "s", 1) != 1) {
+            return false;
+        }
+        return comes(links.back().fd()) && !links.back().alive();
+    });
+    report.writeSide.close();
+    assert(said(report.readSide.get()) == "l");
+    secondGoes.writeSide.close();
+    assert(exitStatus(second) == 0);
+    assert(said(report.readSide.get()) == "s");
+    first.reset(); // as when this process exits
+    assert(exitStatus(third) == 0);
+}
+
+// A successor that predates links, as a rollback starts one: it says "ready"
+// with nothing attached and reads the answer with recv(). It does not watch
+// the older generations, and still gets its "ok".
+void aSuccessorThatPredatesLinksDoesNotWatchTheOlderGenerations()
+{
+    Offer offer;
+    auto const self = ::getpid();
+    nix::Pipe listening;
+    listening.create();
+    auto const child = spawn([&] -> bool {
+        nix::AutoCloseFD const sock(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        auto const name = "nix-grpc-daemon/takeover/" + std::to_string(self);
+        name.copy(&addr.sun_path[1], name.size());
+        auto const len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr API.
+        if (::connect(sock.get(), reinterpret_cast<const sockaddr *>(&addr), len) != 0) {
+            return false;
+        }
+        std::array<char, kMessage> buf{};
+        // The sockets: recv() closes them.
+        std::string_view const ready = "ready";
+        if (::recv(sock.get(), buf.data(), buf.size(), 0) <= 0
+            || ::send(sock.get(), ready.data(), ready.size(), 0) != static_cast<ssize_t>(ready.size())) {
+            return false;
+        }
+        auto const got = ::recv(sock.get(), buf.data(), buf.size(), 0);
+        return got == 2 && std::string(buf.data(), 2) == "ok";
+    });
+    assert(offer.wait(kLimit) == Event::requested);
+    offer.send({listening.readSide.get()}, "");
+    assert(offer.wait(kLimit) == Event::ready);
+    assert(!offer.peerWatchesOlder());
+    offer.accept({listening.readSide.get()});
+    // Handed over to one that watches this process alone: this one waits
+    // for the older generations itself.
+    assert(nixgrpc::takeover::mustOutliveOlder(&offer));
     assert(exitStatus(child) == 0);
 }
 
@@ -577,6 +702,8 @@ void aSignalEndsAWait()
 auto main() -> int
 {
     theSuccessorGetsTheSocketsAndSeesThePredecessorGo();
+    theSuccessorWatchesTheOlderGenerationsItIsPassed();
+    aSuccessorThatPredatesLinksDoesNotWatchTheOlderGenerations();
     aSuccessorThatDoesNotServeGivesTheNodeBack();
     aRejectedSuccessorDoesNotTakeOver();
     noTakeoverFromAProcessThatOffersNone();
