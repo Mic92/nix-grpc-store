@@ -106,7 +106,8 @@ in
           // {
             # Reload = drain: leave the balancer, finish and publish running
             # builds, then exit. The socket or Restart=always starts the new
-            # generation.
+            # generation. On a node that is its own only builder the new generation
+            # takes over at once instead, and the old one drains beside it.
             reloadIfChanged = builder;
             serviceConfig =
               unit.service.serviceConfig // lib.mapAttrs (_: lib.mkDefault) unit.serviceConfigDefaults;
