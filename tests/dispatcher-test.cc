@@ -660,6 +660,8 @@ void aRevokedBuildHoldsItsSlotUntilItsDone()
     disp.clientGone(releaser);
 
     disp.workerGone(worker.conn);
+    // A feature set nobody offered or asked for has no series: absent, not 0.
+    assert(!metrics.schedSystemNow("x", "gpu", "free").has_value());
     auto const kinds = {"queued", "unplaceable", "running", "slots", "free", "lingering"};
     while (!std::ranges::all_of(kinds, [&](const char * kind) -> bool { return series(kind).value_or(0) == 0; })) {
         std::this_thread::sleep_for(poll);
