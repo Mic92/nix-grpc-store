@@ -103,6 +103,47 @@ inline auto bounceOf(const grpc::Status & status) -> exec::Bounce
             .left = notTaken(status) || goneAway(status)};
 }
 
+// What a call to the worker a build was assigned to may end with when that
+// worker went away or would not take the call: the build goes to the
+// scheduler again. The codes buildAssigned bounces a BuildDerivation on.
+inline auto workerLeft(const grpc::Status & status) -> bool
+{
+    if (credentialsFailed(status)) {
+        return false;
+    }
+    switch (status.error_code()) {
+    case grpc::StatusCode::FAILED_PRECONDITION:
+    case grpc::StatusCode::ABORTED:
+    case grpc::StatusCode::UNAVAILABLE:
+    case grpc::StatusCode::CANCELLED:
+    case grpc::StatusCode::UNKNOWN:
+    case grpc::StatusCode::INTERNAL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Runs `upload`, the upload of a build's inputs to its assigned worker,
+// which throws a `Failed` holding the call's `status` when the call fails.
+// Returns the status of a failure by which the worker left (workerLeft), so
+// the caller hands the build back as after the same answer to
+// BuildDerivation, and OK after an upload that went through. Any other
+// failure fails the build.
+template<typename Failed, typename Upload>
+auto uploadOrLeft(const Upload & upload) -> grpc::Status
+{
+    try {
+        upload();
+    } catch (const Failed & failed) {
+        if (!workerLeft(failed.status)) {
+            throw;
+        }
+        return failed.status;
+    }
+    return grpc::Status::OK;
+}
+
 // The pauses of one retry loop, under a deadline.
 class Backoff
 {
