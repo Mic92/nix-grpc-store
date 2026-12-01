@@ -5,6 +5,7 @@
 #include <future>
 #include <iostream>
 #include <latch>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -161,41 +162,75 @@ public:
     }
 };
 
+struct HeldQuery
+{
+    StoreInfoOnly service;
+    std::unique_ptr<grpc::ServerCompletionQueue> queue;
+    std::unique_ptr<grpc::Server> server;
+    std::unique_ptr<nix::remote::NixRemote::Stub> stub;
+    grpc::ClientContext ctx;
+    nix::remote::QueryValidPathsRequest request;
+    nix::remote::QueryValidPathsReply reply;
+    std::promise<grpc::Status> ended;
+
+    // Returns once the server has the query.
+    HeldQuery()
+    {
+        grpc::ServerBuilder builder;
+        int port = 0;
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(&service);
+        queue = builder.AddCompletionQueue();
+        server = builder.BuildAndStart();
+        assert(server);
+        stub = nix::remote::NixRemote::NewStub(
+            grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials()));
+        stub->async()->QueryValidPaths(&ctx, &request, &reply,
+                                       [this](const grpc::Status & status) -> void { ended.set_value(status); });
+        // Same connection, so the server has the query once it answers this.
+        grpc::ClientContext infoCtx;
+        nix::remote::StoreInfoReply info;
+        assert(stub->StoreInfo(&infoCtx, nix::remote::StoreInfoRequest{}, &info).ok());
+    }
+
+    HeldQuery(const HeldQuery &) = delete;
+    HeldQuery(HeldQuery &&) = delete;
+    auto operator=(const HeldQuery &) -> HeldQuery & = delete;
+    auto operator=(HeldQuery &&) -> HeldQuery & = delete;
+
+    ~HeldQuery()
+    {
+        server->Shutdown();
+        queue->Shutdown();
+        void * tag = nullptr;
+        bool okay = false;
+        while (queue->Next(&tag, &okay)) {
+        }
+    }
+
+    auto status() -> grpc::Status { return ended.get_future().get(); }
+};
+
 // A daemon that exits idle or is stopped calls Shutdown(). A call that had
 // arrived but that no handler had taken yet never ran, so it is retried.
 void retriesACallNoHandlerTookAtShutdown()
 {
-    StoreInfoOnly service;
-    grpc::ServerBuilder builder;
-    int port = 0;
-    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
-    builder.RegisterService(&service);
-    auto const queue = builder.AddCompletionQueue();
-    auto const server = builder.BuildAndStart();
-    assert(server);
-    auto const stub = nix::remote::NixRemote::NewStub(
-        grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials()));
-    grpc::ClientContext ctx;
-    nix::remote::QueryValidPathsRequest const request;
-    nix::remote::QueryValidPathsReply reply;
-    std::promise<grpc::Status> ended;
-    stub->async()->QueryValidPaths(&ctx, &request, &reply,
-                                   [&ended](const grpc::Status & status) -> void { ended.set_value(status); });
-    // Same connection, so the server has the query once it answers this.
-    grpc::ClientContext infoCtx;
-    nix::remote::StoreInfoReply info;
-    assert(stub->StoreInfo(&infoCtx, nix::remote::StoreInfoRequest{}, &info).ok());
-
-    server->Shutdown();
-    auto const status = ended.get_future().get();
+    HeldQuery held;
+    held.server->Shutdown();
+    auto const status = held.status();
     assert(status.error_code() == grpc::StatusCode::CANCELLED);
     assert(nixgrpc::goneAway(status));
+}
 
-    queue->Shutdown();
-    void * tag = nullptr;
-    bool okay = false;
-    while (queue->Next(&tag, &okay)) {
-    }
+// Our own cancel reads the same, so goneAway() takes it for one too: each
+// caller rules it out first.
+void ownCancelReadsAsGoneAway()
+{
+    HeldQuery held;
+    held.ctx.TryCancel();
+    auto const status = held.status();
+    assert(status.error_code() == grpc::StatusCode::CANCELLED && status.error_message() == "CANCELLED");
+    assert(nixgrpc::goneAway(status));
 }
 
 } // namespace
@@ -206,6 +241,7 @@ try {
     classifiesWhatAWorkerAnswersApartFromCutOffs();
     callCutOffByALeavingWorkerIsRetried();
     retriesACallNoHandlerTookAtShutdown();
+    ownCancelReadsAsGoneAway();
     return 0;
 } catch (...) {
     return 1;
