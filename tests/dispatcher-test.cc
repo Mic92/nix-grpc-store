@@ -1,13 +1,17 @@
 // The Dispatcher driven through the calls its transports make, without gRPC.
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <absl/base/thread_annotations.h>
@@ -83,10 +87,10 @@ struct Farm
         disp.clientGone(other);
     }
 
-    // The nix_grpc_sched_system series of the farm's one feature set.
+    // The nix_grpc_sched_system series of the farm's one feature set, 0 if not exported.
     [[nodiscard]] auto series(const std::string & kind) const -> double
     {
-        return metrics.schedSystemNow("x", "", kind);
+        return metrics.schedSystemNow("x", "", kind).value_or(0);
     }
 };
 
@@ -584,11 +588,90 @@ void anExpiryRevokeReachesAWorkerThatWritesAfterTheUnlock()
     disp.workerGone(worker);
 }
 
+// A chain's build kept for its lease (Want.lease_id) takes its worker's slot
+// and shows as the sixth series of its feature set, `lingering`. A Release
+// from another stream ends the lease: answered with Released and the number
+// of builds it held, the build revoked on its worker. Revoked, the build
+// holds its slot until its Done. Once its worker is gone, the feature set's
+// six series read 0 or are gone, on the stats thread's next round
+// (workerGone does not force an export).
+void aRevokedBuildHoldsItsSlotUntilItsDone()
+{
+    constexpr uint32_t lingerS = 600;
+    // The stats thread exports a round at a time: nothing to wait on but the series.
+    constexpr auto poll = std::chrono::milliseconds(100);
+    nixgrpc::Metrics metrics{""};
+    // No clock of the test's: the stats thread runs the rounds.
+    Dispatcher disp{
+        Dispatcher::Config{.defaultSystem = "x", .present = {}, .lookupThreads = 0, .maxLingerMs = defaultCapMs},
+        metrics};
+    Session worker;
+    nix::remote::WorkerMsgs hello;
+    auto * hel = hello.add_msgs()->mutable_hello();
+    hel->set_addr("w:1");
+    hel->add_systems("x");
+    hel->add_features("kvm");
+    hel->set_max_jobs(1);
+    disp.workerMsgs(worker.conn, hello);
+    auto const series = [&metrics](const char * kind) -> std::optional<double> {
+        return metrics.schedSystemNow("x", "kvm", kind);
+    };
+    auto const link = disp.connectClient([](const nix::remote::SchedMsg &) -> bool { return true; }, {});
+    nix::remote::ClientMsgs msgs;
+    auto * wnt = msgs.add_msgs()->mutable_want();
+    wnt->set_drv_path("a.drv");
+    wnt->set_system("x");
+    wnt->add_required_features("kvm");
+    wnt->set_linger_s(lingerS);
+    wnt->set_lease_id("chain-1");
+    disp.clientMsgs(link, msgs);
+    disp.clientGone(link);
+    // Exported within a round of the stats thread (Dispatcher::exportStats).
+    auto const settle = [&](const char * kind, double value) -> void {
+        while (series(kind) != value) {
+            std::this_thread::sleep_for(poll);
+        }
+    };
+    settle("lingering", 1);
+    assert(series("lingering") == 1 && series("running") == 1 && series("slots") == 1);
+    assert(worker.revoked.empty());
+
+    std::vector<nix::remote::Released> answers;
+    auto const releaser = disp.connectClient(
+        [&answers](const nix::remote::SchedMsg & msg) -> bool {
+            if (msg.has_released()) {
+                answers.push_back(msg.released());
+            }
+            return true;
+        },
+        {});
+    for (const auto * lease : {"unknown", "chain-1"}) {
+        nix::remote::ClientMsgs release;
+        release.add_msgs()->mutable_release()->set_lease_id(lease);
+        disp.clientMsgs(releaser, release);
+    }
+    assert(answers.size() == 2);
+    assert(answers.at(0).lease_id() == "unknown" && answers.at(0).builds() == 0);
+    assert(answers.at(1).lease_id() == "chain-1" && answers.at(1).builds() == 1);
+    assert(worker.revoked == std::vector<std::string>{"a.drv"});
+    // Revoked, it holds its slot until its Done: running, no longer lingering.
+    settle("lingering", 0);
+    assert(series("lingering") == 0 && series("free") == 0 && series("running") == 1);
+    disp.clientGone(releaser);
+
+    disp.workerGone(worker.conn);
+    auto const kinds = {"queued", "unplaceable", "running", "slots", "free", "lingering"};
+    while (!std::ranges::all_of(kinds, [&](const char * kind) -> bool { return series(kind).value_or(0) == 0; })) {
+        std::this_thread::sleep_for(poll);
+    }
+}
+
 } // namespace
 
 auto main() -> int
 try {
     anExpiryRevokeReachesAWorkerThatWritesAfterTheUnlock();
+    aRevokedBuildHoldsItsSlotUntilItsDone();
     aKeptAssignedBuildIsCountedAndRevokedOnce();
     aKeptWaitingBuildsEndIsExported();
     aClientBackForAKeptBuildIsToldUnplaceable();
