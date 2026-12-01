@@ -182,8 +182,9 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
             options.metricsListen = next();
         } else if (arg == "--idle-timeout") {
             auto secs = parseInt<unsigned>(next());
-            if (!secs) {
-                throw nix::Error("--idle-timeout expects a non-negative integer");
+            // 0 would exit with a connection accepted after the idle check.
+            if (!secs || *secs == 0) {
+                throw nix::Error("--idle-timeout expects a positive integer");
             }
             options.idleTimeout = std::chrono::seconds(*secs);
         } else if (arg == "--log-level") {
