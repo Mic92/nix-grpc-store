@@ -92,6 +92,8 @@ stdenv.mkDerivation {
         ../../tests/plugin-client.cc
         ../../tests/listen-test.py
         ../../tests/testdaemon-bound-test.py
+        ../../tests/testdaemon-test.py
+        ../../tests/client-gone-test.py
       ]
     );
   };

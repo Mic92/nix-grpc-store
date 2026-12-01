@@ -428,6 +428,11 @@ if build_server
   test('listen', python, args : ['-B', files('tests/listen-test.py'), daemon_exe], timeout : 180)
   # A test does not wait for good on a daemon that never logs its startup line.
   test('testdaemon-bound', python, args : ['-B', files('tests/testdaemon-bound-test.py')], timeout : 120)
+  # The tests' greeter is done before their interpreter finalizes, or a
+  # traceback it is still writing aborts a test that passed.
+  test('testdaemon', python, args : ['-B', files('tests/testdaemon-test.py')], timeout : 60)
+  # The build that only a vanished client wanted ends, and is not placed again.
+  test('client-gone', python, args : ['-B', files('tests/client-gone-test.py'), daemon_exe], timeout : 360)
 endif
 
 # --- fuzzers ----------------------------------------------------------------

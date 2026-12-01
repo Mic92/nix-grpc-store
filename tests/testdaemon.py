@@ -1,11 +1,15 @@
 """A nix-grpc-daemon for a test, on ports it binds itself: started on port 0,
 it says on its startup line which ports those became."""
 
+import atexit
 import os
 import re
 import socket
+import socketserver
+import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 # How long a test waits for a daemon before it fails.
@@ -15,12 +19,44 @@ PATIENCE = 60
 IDLE_READINGS = 100
 
 
-def start(daemon, tmp, *args, wrap=(), **popen):
+class Hello(socketserver.BaseRequestHandler):
+    def handle(self):
+        if self.request.recv(8):
+            self.request.sendall(struct.pack("<Q", 0x6478696F))
+        while self.request.recv(4096):
+            pass
+
+
+def greeter(path):
+    """A nix-daemon that only says hello: the builder takes no builds while
+    its local nix-daemon does not answer (Coordinator::askLocalDaemon).
+
+    A connection's error is printed, and the greeter goes on serving. It stops
+    and is joined at exit, before the interpreter finalizes: a daemon thread
+    still writing then holds stderr's lock, and finalization aborts the test
+    (testdaemon-test.py)."""
+    srv = socketserver.UnixStreamServer(path, Hello)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+
+    # Exit functions run before finalization, and after the interpreter joins
+    # the non-daemon threads, which is why this thread is a daemon one.
+    @atexit.register
+    def stop():
+        srv.shutdown()
+        thread.join()
+        srv.server_close()
+
+
+def start(daemon, tmp, *args, wrap=(), greet=False, **popen):
     """The daemon, and the file its log goes to, in a directory of its own
     under `tmp`, which the test removes. Its nix-daemon socket is a path there
-    where nothing listens, so a builder in it takes no builds."""
+    where nothing listens, so a builder in it takes no builds, unless `greet`
+    puts a greeter there."""
     own = tempfile.mkdtemp(dir=tmp)
     log = os.path.join(own, "daemon.log")
+    if greet:
+        greeter(os.path.join(own, "nix-daemon"))
     argv = [*wrap, daemon, "--proxy-socket", os.path.join(own, "nix-daemon"), *args]
     with open(log, "w") as out:
         return subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, **popen), log
