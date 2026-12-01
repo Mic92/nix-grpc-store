@@ -315,6 +315,14 @@ if build_server
       dependencies : [nix_util_dep, grpc_dep],
       cpp_args : ['-UNDEBUG'],
     ))
+
+    test('socket-activation', executable('socket-activation-test',
+      sources : ['tests/socket-activation-test.cc'],
+      include_directories : [src_inc, include_directories('src/daemon')],
+      dependencies : [nix_util_dep, grpc_dep, threads_dep],
+      cpp_args : ['-UNDEBUG'],
+      link_args : ['-Wl,--wrap=accept'],
+    ))
   endif
 
   test('take-over-option', executable('take-over-option-test',
