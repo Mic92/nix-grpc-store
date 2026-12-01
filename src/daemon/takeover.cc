@@ -4,6 +4,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <thread>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -361,14 +362,12 @@ Detached::Detached()
         throw nix::SysError("takeover: fork");
     }
     if (child > 0) {
-        // systemd's control process. Once it has reaped the child between
-        // them, the kernel has given the daemon to the manager: it says so.
-        // A signal does not end its waits: only the daemon's verdict, or
-        // systemd's SIGKILL, ends the reload.
+        // systemd's control process. A signal does not end its waits: only
+        // the daemon's verdict, or systemd's SIGKILL, ends the reload.
         verdictPipe.writeSide.close();
+        reloadPipe.readSide.close();
         while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
         }
-        static_cast<void>(::write(reloadPipe.writeSide.get(), &byte, 1));
         for (;;) {
             auto const len = ::read(verdictPipe.readSide.get(), &byte, 1);
             if (len < 0 && errno == EINTR) {
@@ -377,16 +376,30 @@ Detached::Detached()
             ::_exit(len == 1 ? EXIT_SUCCESS : EXIT_FAILURE);
         }
     }
-    // Only the control process may hold the write side of `reload`.
+    // The child between them: forks the daemon and leaves, so the kernel
+    // gives the daemon to the manager. Only the control process may hold the
+    // write side of `reload`.
     reloadPipe.writeSide.close();
-    // The child between them forks the daemon and leaves.
-    if (::fork() != 0) {
-        ::_exit(EXIT_SUCCESS);
+    middle = ::getpid();
+    if (auto const daemon = ::fork(); daemon != 0) {
+        ::_exit(daemon > 0 ? EXIT_SUCCESS : EXIT_FAILURE);
     }
     verdict = std::move(verdictPipe.writeSide);
     reload = std::move(reloadPipe.readSide);
-    // Until the control process has said so, or is gone.
-    static_cast<void>(::read(reload.get(), &byte, 1));
+}
+
+void Detached::adopted() const
+{
+    constexpr std::chrono::milliseconds step{10};
+    constexpr std::chrono::seconds patience{30};
+    auto const deadline = std::chrono::steady_clock::now() + patience;
+    while (::getppid() == middle) {
+        ensureReloadWaits();
+        if (std::chrono::steady_clock::now() > deadline) {
+            throw nix::Error("takeover: process %d never left", middle);
+        }
+        std::this_thread::sleep_for(step);
+    }
 }
 
 void Detached::ensureReloadWaits() const
@@ -450,6 +463,8 @@ Detached::Detached()
 {
     throw nix::Error("--take-over needs Linux");
 }
+
+void Detached::adopted() const {}
 
 void Detached::ensureReloadWaits() const {}
 

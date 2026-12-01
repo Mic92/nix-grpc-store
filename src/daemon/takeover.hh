@@ -162,9 +162,10 @@ private:
 
 // The forks for ExecReload, before any thread exists. The parent is systemd's
 // control process: it exits with success once the daemon reports, with
-// failure if the daemon ends without. The daemon, its grandchild, returns
-// once the child between them is gone, so that it is a child of systemd's
-// manager: systemd does not wait on stop for a main process that is not.
+// failure if the daemon ends without. The daemon, its grandchild, returns;
+// the child between them leaves at once, so that the daemon becomes a child
+// of systemd's manager: systemd does not wait on stop for a main process that
+// is not.
 class Detached
 {
 public:
@@ -175,12 +176,17 @@ public:
     {
         return reload.get();
     }
+    // Returns once the manager has adopted the daemon, which it supervises as
+    // a main process only then (see above). Throws if the control process is
+    // gone.
+    void adopted() const;
     // Throws if the control process is gone.
     void ensureReloadWaits() const;
     // The takeover is done.
     void report();
 
 private:
+    pid_t middle = 0;
     nix::AutoCloseFD verdict;
     nix::AutoCloseFD reload;
 };

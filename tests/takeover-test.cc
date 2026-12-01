@@ -16,6 +16,7 @@
 #include <linux/prctl.h>
 #include <sys/poll.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -135,6 +136,13 @@ void untilAsleep(pid_t pid)
     while (!sleeps(pid)) {
         assert(std::chrono::steady_clock::now() < deadline);
     }
+}
+
+// Whether process `pid` is in read(2) (/proc/<pid>/syscall: its number first).
+auto inRead(pid_t pid) -> bool
+{
+    auto const call = nix::readFile("/proc/" + std::to_string(pid) + "/syscall");
+    return call.starts_with(std::to_string(SYS_read) + " ");
 }
 
 void theSuccessorGetsTheSocketsAndSeesThePredecessorGo()
@@ -494,6 +502,8 @@ void theReloadWaitsForTheVerdictAcrossSignals()
     nix::Pipe goOn;
     goOn.create();
     auto const reload = spawn([&] -> bool {
+        // The test alone writes it: its end ends every read of it.
+        goOn.writeSide.close();
         ticked = handled.writeSide.get();
         // NOLINTBEGIN(misc-include-cleaner): <signal.h> forwards these.
         struct sigaction act{};
@@ -501,6 +511,7 @@ void theReloadWaitsForTheVerdictAcrossSignals()
         assert(::sigaction(SIGTERM, &act, nullptr) == 0);
         // NOLINTEND(misc-include-cleaner)
         Detached detached; // returns in the daemon only
+        detached.adopted();
         char byte = 0;
         if (::write(running.writeSide.get(), "u", 1) != 1 || ::read(goOn.readSide.get(), &byte, 1) != 1) {
             ::_exit(1);
@@ -510,8 +521,12 @@ void theReloadWaitsForTheVerdictAcrossSignals()
     });
     running.writeSide.close();
     assert(said(running.readSide.get()) == "u");
-    // Its next call after the daemon's start is the read of the verdict.
-    untilAsleep(reload);
+    // Once it has reaped the child between them, its only wait is the read
+    // of the verdict.
+    auto const deadline = std::chrono::steady_clock::now() + kLimit;
+    while (!(sleeps(reload) && inRead(reload))) {
+        assert(std::chrono::steady_clock::now() < deadline);
+    }
     assert(::kill(reload, SIGTERM) == 0);
     assert(said(handled.readSide.get()) == "t");
     assert(::write(goOn.writeSide.get(), "x", 1) == 1);
@@ -529,6 +544,8 @@ void aDaemonWhoseReloadWasKilledGivesUp()
         nix::Pipe verdict;
         verdict.create();
         auto const reload = spawn([&] -> bool {
+            // The test alone writes it: its end ends every read of it.
+            goOn.writeSide.close();
             Detached detached;
             char byte = 0;
             assert(::write(daemonUp.writeSide.get(), "u", 1) == 1);
@@ -655,6 +672,7 @@ void theDaemonIsTheManagersChild()
     pids.create();
     auto const reload = spawn([&] -> bool {
         Detached detached;
+        detached.adopted();
         std::array<pid_t, 2> const ours{::getpid(), ::getppid()};
         assert(::write(pids.writeSide.get(), ours.data(), sizeof(ours)) == sizeof(ours));
         detached.report();
@@ -669,6 +687,162 @@ void theDaemonIsTheManagersChild()
     assert(exitStatus(daemon) == 0);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): prctl(2) is variadic.
     assert(::prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0) == 0);
+}
+
+// NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,misc-include-cleaner): ptrace(2) is variadic.
+
+// ptrace(2): a stop's event is in the wait status from bit 16 on.
+constexpr unsigned kEventShift = 16;
+
+auto ptraceEvent(int status) -> unsigned
+{
+    return static_cast<unsigned>(status) >> kEventShift;
+}
+
+// The next change of traced process `which` (-1: any), by `deadline`.
+auto nextTraced(pid_t which, std::chrono::steady_clock::time_point deadline, int & status) -> pid_t
+{
+    for (;;) {
+        auto const pid = ::waitpid(which, &status, __WALL | WNOHANG);
+        if (pid != 0) {
+            return pid;
+        }
+        assert(std::chrono::steady_clock::now() < deadline);
+    }
+}
+
+// The processes a traced reload forked: the child between the control
+// process and the daemon, and the daemon.
+struct Forked
+{
+    pid_t middle = 0;
+    pid_t daemon = 0;
+};
+
+// Traces the forks of `control`, stopped at its start, until the child
+// between it and the daemon stops at its exit and both new processes run
+// (each first stops with SIGSTOP). That child stays stopped.
+auto holdTheMiddleAtItsExit(pid_t control) -> Forked
+{
+    auto const deadline = std::chrono::steady_clock::now() + kLimit;
+    int first = 0;
+    assert(nextTraced(control, deadline, first) == control && WIFSTOPPED(first));
+    // A failing assert ends the tracer, and with it every traced process:
+    // none is left holding the test's output.
+    assert(
+        ::ptrace(PTRACE_SETOPTIONS, control, nullptr, PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXIT | PTRACE_O_EXITKILL)
+        == 0);
+    assert(::ptrace(PTRACE_CONT, control, nullptr, nullptr) == 0);
+    Forked forked;
+    int starts = 0;
+    bool held = false;
+    while (!held || starts < 2) {
+        int status = 0;
+        auto const pid = nextTraced(-1, deadline, status);
+        assert(pid > 0 && WIFSTOPPED(status));
+        auto const event = ptraceEvent(status);
+        int sig = 0;
+        if (event == PTRACE_EVENT_FORK) {
+            unsigned long child = 0;
+            assert(::ptrace(PTRACE_GETEVENTMSG, pid, nullptr, &child) == 0);
+            (pid == control ? forked.middle : forked.daemon) = static_cast<pid_t>(child);
+        } else if (event == PTRACE_EVENT_EXIT) {
+            // Only the child between them exits now: the control process
+            // waits for it, the daemon for the test.
+            forked.middle = pid;
+            held = true;
+            continue;
+        } else if (WSTOPSIG(status) == SIGSTOP && pid != control) {
+            starts++;
+        } else {
+            sig = WSTOPSIG(status);
+        }
+        assert(::ptrace(PTRACE_CONT, pid, nullptr, sig) == 0);
+    }
+    assert(forked.daemon != 0);
+    return forked;
+}
+
+// Lets every traced process run to its end; `control` and `daemon` succeed.
+void runToTheEnd(pid_t control, pid_t daemon)
+{
+    bool controlEnded = false;
+    bool daemonEnded = false;
+    auto const deadline = std::chrono::steady_clock::now() + kLimit;
+    while (!controlEnded || !daemonEnded) {
+        int status = 0;
+        auto const pid = nextTraced(-1, deadline, status);
+        assert(pid > 0);
+        if (WIFSTOPPED(status)) {
+            int const sig = ptraceEvent(status) == 0 && WSTOPSIG(status) != SIGSTOP ? WSTOPSIG(status) : 0;
+            assert(::ptrace(PTRACE_CONT, pid, nullptr, sig) == 0);
+            continue;
+        }
+        if (pid == control || pid == daemon) {
+            assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+            (pid == control ? controlEnded : daemonEnded) = true;
+        }
+    }
+}
+
+// NOLINTEND(cppcoreguidelines-pro-type-vararg,misc-include-cleaner)
+
+// The daemon goes on only once the manager has adopted it. Here the child
+// between them is held at its exit (ptrace, PTRACE_O_TRACEEXIT) while the
+// daemon runs, as a slow exit, or a signal that ends a wait early, would have
+// it: the daemon's parent, once adopted() returns, is the manager.
+void theDaemonWaitsUntilTheManagerAdoptsIt()
+{
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,misc-include-cleaner): prctl(2) and ptrace(2) are variadic.
+    assert(::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0);
+    nix::Pipe started; // 'd': the daemon runs
+    started.create();
+    nix::Pipe parents; // the daemon's parent once adopted() returns
+    parents.create();
+    nix::Pipe goOn;
+    goOn.create();
+    auto const control = ::fork();
+    assert(control >= 0);
+    if (control == 0) {
+        (void) ::prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+        // The test alone may hold the write side: if it fails, the daemon's
+        // read ends and the daemon with it, instead of holding the test's
+        // output open.
+        goOn.writeSide.close();
+        if (::ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) != 0 || ::raise(SIGSTOP) != 0) {
+            ::_exit(2);
+        }
+        Detached detached; // returns in the daemon only
+        if (::write(started.writeSide.get(), "d", 1) != 1) {
+            ::_exit(1);
+        }
+        detached.adopted();
+        pid_t const parent = ::getppid();
+        char byte = 0;
+        if (::write(parents.writeSide.get(), &parent, sizeof(parent)) != sizeof(parent)
+            || ::read(goOn.readSide.get(), &byte, 1) != 1) {
+            ::_exit(1);
+        }
+        detached.report();
+        ::_exit(0);
+    }
+    started.writeSide.close();
+    parents.writeSide.close();
+    goOn.readSide.close();
+    auto const traced = holdTheMiddleAtItsExit(control);
+    assert(said(started.readSide.get()) == "d");
+    // Asleep: in adopted()'s wait, which goes on while the child between them
+    // lives.
+    untilAsleep(traced.daemon);
+    assert(::ptrace(PTRACE_CONT, traced.middle, nullptr, nullptr) == 0);
+    pid_t parent = 0;
+    assert(comes(parents.readSide.get()));
+    assert(::read(parents.readSide.get(), &parent, sizeof(parent)) == sizeof(parent));
+    assert(parent == ::getpid());
+    assert(::write(goOn.writeSide.get(), "x", 1) == 1);
+    runToTheEnd(control, traced.daemon);
+    assert(::prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0) == 0);
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg,misc-include-cleaner)
 }
 
 // Stands in for systemd at its notify socket: says each message on `seen`,
@@ -810,6 +984,8 @@ auto main() -> int
     aLineWithoutEqualsSetsNothing();
     theWaitForOkOutlastsSignals();
     theWaitForTheSocketsEndsWithTheReload();
+    // First: its wait is ordered, theDaemonIsTheManagersChild's is not.
+    theDaemonWaitsUntilTheManagerAdoptsIt();
     theDaemonIsTheManagersChild();
     theOldProcessKeepsTheUnitUnlessSystemdTakesALiveSuccessor();
     aSignalEndsAWait();
