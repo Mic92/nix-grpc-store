@@ -520,10 +520,8 @@ void Dispatcher::expireLingersLocked()
             continue;
         }
         logLine(LogLevel::info, {{"event", "linger_expired"}, {"drv", ent->drvPath}, {"state", "assigned"}});
-        // A scheduler handing over lets its builds run on.
-        if (!lettingGo) {
-            revokeOn(wid, ent->drvPath);
-        }
+        // As for a hold (tickLocked).
+        revokeOn(wid, ent->drvPath, lettingGo);
     }
     // Nothing else need happen for a while: without this the gauges kept
     // a forgotten build `lingering` until some other event exported them.
@@ -797,9 +795,10 @@ void Dispatcher::onRelease(Client & client, const nix::remote::Release & release
         held = core.release(lease, now, now + config.maxLingerMs, revokes);
     }
     for (auto [drv, wid] : revokes) {
-        // A scheduler handing over lets its builds run on.
-        if (const auto & ent = core.entry(drv); ent && !lettingGo) {
-            revokeOn(wid, ent->drvPath);
+        // A scheduler handing over revokes a build once no call waits for it
+        // (as at an expiry, tickLocked).
+        if (const auto & ent = core.entry(drv); ent) {
+            revokeOn(wid, ent->drvPath, lettingGo);
         }
     }
     logLine(
@@ -814,6 +813,24 @@ void Dispatcher::onRelease(Client & client, const nix::remote::Release & release
     client.send(reply);
     exportStats(false);
 }
+
+namespace {
+// The line for a build kept, queued or assigned, for its leases' clients.
+void logLingering(const auto & ent, double now)
+{
+    std::string ids;
+    for (const auto & lse : ent.leases) {
+        ids += (ids.empty() ? "" : ",") + (lse.id.empty() ? std::string("-") : lse.id.substr(0, leaseIdLogged));
+    }
+    logLine(
+        LogLevel::info,
+        {{"event", "lingering"},
+         {"drv", ent.drvPath},
+         {"state", ent.worker == sched::noWorker ? "queued" : "assigned"},
+         {"leases", ids},
+         {"linger_s", std::to_string(static_cast<int64_t>((ent.keptUntilMs - now) / msPerSecond))}});
+}
+} // namespace
 
 void Dispatcher::clientGone(const ClientPtr & clientPtr)
 {
@@ -837,26 +854,19 @@ void Dispatcher::clientGone(const ClientPtr & clientPtr)
     std::vector<sched::DrvId> kept;
     core.clientGone(client.id, now, revokes, kept);
     for (auto [drv, wid] : revokes) {
-        // A scheduler handing over lets its builds run on.
-        if (const auto & ent = core.entry(drv); ent && !lettingGo) {
-            revokeOn(wid, ent->drvPath);
+        // A scheduler handing over sent its clients to the new one: one that
+        // follows its build there still waits on the call it made here, so
+        // the build is revoked once no call waits for it (as at an expiry,
+        // tickLocked).
+        if (const auto & ent = core.entry(drv); ent) {
+            revokeOn(wid, ent->drvPath, lettingGo);
         }
     }
     // Kept, queued or assigned, for a client that will be back: until its
     // lease is over or released.
     for (auto const drv : kept) {
         if (const auto & ent = core.entry(drv); ent && !ent->leases.empty()) {
-            std::string ids;
-            for (const auto & lse : ent->leases) {
-                ids += (ids.empty() ? "" : ",") + (lse.id.empty() ? std::string("-") : lse.id.substr(0, leaseIdLogged));
-            }
-            logLine(
-                LogLevel::info,
-                {{"event", "lingering"},
-                 {"drv", ent->drvPath},
-                 {"state", ent->worker == sched::noWorker ? "queued" : "assigned"},
-                 {"leases", ids},
-                 {"linger_s", std::to_string(static_cast<int64_t>((ent->keptUntilMs - now) / msPerSecond))}});
+            logLingering(*ent, now);
         }
     }
     metrics.schedClients(-1);
