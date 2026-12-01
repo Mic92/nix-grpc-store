@@ -40,13 +40,15 @@ struct Bounce
 {
     bool refused = false; // the worker cannot serve builds now, or was not reachable
     bool cut = false;     // the build may go on there for us (buildGoesOn)
+    bool took = false;    // and the worker had sent the build's log: it held the build for this call
 };
 
-// How the call with context `ctx` that ended with `status` bounces.
-inline auto bounceOf(const grpc::Status & status, const grpc::ClientContext & ctx) -> Bounce
+// How the call with context `ctx` that ended with `status` bounces;
+// `logged`: the worker sent the build's log on it.
+inline auto bounceOf(const grpc::Status & status, const grpc::ClientContext & ctx, bool logged) -> Bounce
 {
     if (buildGoesOn(status, answered(ctx))) {
-        return {.cut = true};
+        return {.cut = true, .took = logged};
     }
     return {.refused = status.error_code() == grpc::StatusCode::UNAVAILABLE};
 }

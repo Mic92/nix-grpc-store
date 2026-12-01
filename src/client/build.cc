@@ -124,7 +124,7 @@ auto GrpcStore::tryBuildDerivation(const remote::BuildDerivationRequest & reques
   if (auto const found = trailers.find("x-nix-missing-input"); found != trailers.end()) {
     missingInput.assign(found->second.data(), found->second.size());
   }
-  bounce = nixgrpc::bounceOf(status, call.ctx());
+  bounce = nixgrpc::bounceOf(status, call.ctx(), act.opened());
   return status;
 }
 
@@ -349,7 +349,7 @@ struct GrpcStore::Run {
         work->job->result = std::move(*result);
         exe.finished(work->jid, succeeded);
       } else if (const auto * bounce = std::get_if<Bounced>(&res)) {
-        exe.bounced(work->jid, std::chrono::steady_clock::now(), bounce->refused, bounce->cut);
+        exe.bounced(work->jid, std::chrono::steady_clock::now(), bounce->refused, bounce->cut, bounce->took);
       }
             flushLocked();
     }

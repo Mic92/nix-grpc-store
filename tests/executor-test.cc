@@ -266,21 +266,126 @@ void interruptCancelsEveryFollow()
     assert((exe.takeCancels() == std::vector<JobId>{running}) && exe.remainingJobs() == 0);
 }
 
-// A job whose stream to the worker was cut stays followed while it rests:
-// a Cancel would have the scheduler revoke the build the worker kept.
-void cutBounceKeepsTheFollow()
+// A job whose build goes on (its stream to the worker broke) is followed
+// on, wanted again or not: a Cancel would have the scheduler revoke that
+// build.
+void brokenStreamKeepsTheBuild()
 {
     Executor exe({.threads = 1, .rescheduleRetries = Executor::defaultRescheduleRetries, .keepGoing = true});
-    auto const job = exe.add(0, {});
+    auto const job = exe.add(1, {});
     exe.connected();
-    for (int round = 0; round < 2; round++) {
+    exe.takeBatch();
+    auto const urgent = exe.add(9, {});
+    exe.onAssigned(job, place("a"));
+    exe.next();
+    exe.bounced(job, Clock::now(), false, true);
+    auto const batch = exe.takeBatch();
+    assert((batch.wants == std::vector<JobId>{urgent}));
+    assert(batch.cancels.empty());
+}
+
+// A job not wanted again after a give-back is cancelled, but not after the
+// worker refused it: its next Want names the refusal, which the scheduler
+// takes only from a follower.
+void givenBackNotWantedAgainCancelsUnlessRefused(bool refused)
+{
+    Executor exe({.threads = 1, .rescheduleRetries = Executor::defaultRescheduleRetries, .keepGoing = true});
+    auto const job = exe.add(1, {});
+    exe.connected();
+    exe.takeBatch();
+    auto const urgent = exe.add(9, {});
+    exe.onAssigned(job, place("a"));
+    exe.next();
+    exe.bounced(job, Clock::now(), refused);
+    auto batch = exe.takeBatch();
+    assert(batch.cancels == (refused ? std::vector<JobId>{} : std::vector<JobId>{job}));
+    if (!refused) {
+        assert(batch.wants.empty()); // a Cancel goes alone (takeBatch)
+        batch = exe.takeBatch();
+    }
+    assert((batch.wants == std::vector<JobId>{urgent}));
+}
+
+// A give-back that is no refusal, after which the scheduler sends the job
+// back to that very placement, is refunded; a refusal is not.
+void refundsAGiveBackSentBackToItsPlacement()
+{
+    for (bool const refused : {false, true}) {
+        Executor exe({.threads = 1, .rescheduleRetries = 1, .keepGoing = true});
+        auto const job = exe.add(0, {});
+        exe.connected();
         exe.takeWants();
         exe.onAssigned(job, place("a"));
         exe.next();
-        exe.bounced(job, Clock::now(), false, true);
+        exe.bounced(job, Clock::now(), refused);
+        assert((exe.takeWants() == std::vector<JobId>{job}));
+        exe.onAssigned(job, place("a"));
+        exe.next();
+        exe.bounced(job, Clock::now(), refused);
+        assert(std::holds_alternative<st::Done>(exe.at(job)) == refused);
     }
-    assert(std::holds_alternative<st::Resting>(exe.at(job)));
-    assert(exe.takeWants().empty() && exe.takeCancels().empty());
+}
+
+// A stream reset before the worker sent the build's log, again and again:
+// the placement stays (the cut is followed), so a refund for it would let
+// the job ask for ever. Each such cut counts, and the job ends after
+// reschedule-retries + 1 of them.
+void aCutBeforeTheBuildsLogCounts()
+{
+    constexpr unsigned retries = 3;
+    Executor exe({.threads = 1, .rescheduleRetries = retries, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    exe.connected();
+    exe.takeWants();
+    exe.onAssigned(job, place("a"));
+    exe.next();
+    auto const grace = std::chrono::minutes(2);
+    auto now = Clock::now();
+    for (unsigned round = 0; round < retries; round++) {
+        exe.bounced(job, now, false, true, false);
+        now = exe.reap(now, grace);
+        exe.reap(now, grace);
+        assert((exe.takeWants() == std::vector<JobId>{job}));
+        exe.onAssigned(job, place("a"));
+        exe.next();
+    }
+    exe.bounced(job, now, false, true, false);
+    assert(std::holds_alternative<st::Done>(exe.at(job)) && outcome(exe, job) == Outcome::gaveUp);
+}
+
+// A broken stream under a build the worker keeps: the scheduler sends the
+// job back to that very placement, and the bounce is refunded. Sent
+// elsewhere, it counts.
+void refundsABrokenStream()
+{
+    Executor exe({.threads = 1, .rescheduleRetries = 1, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    exe.connected();
+    exe.takeWants();
+    exe.onAssigned(job, place("a"));
+    exe.next();
+    auto const grace = std::chrono::minutes(2);
+    auto now = Clock::now();
+    // Each cut after the first rests as any other bounce (laterBouncesWait),
+    // then asks again.
+    auto const cut = [&] -> bool {
+        exe.bounced(job, now, false, true, true);
+        bool const rests = std::holds_alternative<st::Resting>(exe.at(job));
+        now = exe.reap(now, grace);
+        exe.reap(now, grace);
+        assert((exe.takeWants() == std::vector<JobId>{job}));
+        return rests;
+    };
+    for (int round = 0; round < 3; round++) {
+        assert(cut() == (round > 0));
+        exe.onAssigned(job, place("a"));
+        exe.next();
+    }
+    cut();
+    exe.onAssigned(job, place("b"));
+    exe.next();
+    exe.bounced(job, now, false, true, true);
+    assert(std::holds_alternative<st::Done>(exe.at(job)) && outcome(exe, job) == Outcome::gaveUp);
 }
 
 // A dropped stream ends the scheduler's follows: nothing left to cancel.
@@ -392,7 +497,12 @@ auto main() -> int
         missingInput();
         everyEndCancels();
         interruptCancelsEveryFollow();
-        cutBounceKeepsTheFollow();
+        brokenStreamKeepsTheBuild();
+        givenBackNotWantedAgainCancelsUnlessRefused(false);
+        givenBackNotWantedAgainCancelsUnlessRefused(true);
+        refundsAGiveBackSentBackToItsPlacement();
+        aCutBeforeTheBuildsLogCounts();
+        refundsABrokenStream();
         disconnectForgetsFollows();
         bounceNotWantedAgainCancels();
         restingBounceCancels();

@@ -104,7 +104,7 @@ public:
     {
         auto const jid = static_cast<JobId>(jobs.size());
         jobs.push_back(
-            {.state = state::Blocked{.waiting = 0}, .prio = prio, .dependants = {}, .failedInput = {}, .bounced = 0, .refused = 0, .followed = false});
+            {.state = state::Blocked{.waiting = 0}, .prio = prio, .dependants = {}, .failedInput = {}, .bounced = 0, .waits = 0, .refused = 0, .followed = false, .refundable = {}});
         remaining++;
         size_t waiting = 0;
         for (auto const input : inputs) {
@@ -277,6 +277,10 @@ public:
         }
         if (std::holds_alternative<state::Wanted>(job.state)) {
             progressed++;
+            if (auto const cut = std::exchange(job.refundable, std::nullopt);
+                cut && cut->addr == placement.addr && cut->assignId == placement.assignId) {
+                job.bounced--; // that worker still holds the build, only our stream to it broke
+            }
             to(jid, state::Assigned{.at = std::move(placement)});
             ready.push_back(jid);
         }
@@ -367,7 +371,8 @@ public:
 
     // `refused`: the worker did not start on it, so going back there is no use.
     // `cut`: the stream to the worker broke, and the worker may build on.
-    void bounced(JobId jid, Clock::time_point now, bool refused = false, bool cut = false)
+    // `took`: it had sent the build's log, so it held the build for us.
+    void bounced(JobId jid, Clock::time_point now, bool refused = false, bool cut = false, bool took = false)
     {
         auto & job = jobs.at(jid);
         auto * run = std::get_if<state::Running>(&job.state);
@@ -387,6 +392,13 @@ public:
         if (!refused && !cut) {
             unfollow(jid);
         }
+        // Refunded if the scheduler sends us back to that very placement. A
+        // cut only once the worker had sent the build's log: before that the
+        // placement stays, and the cut would be refunded again and again.
+        job.refundable.reset();
+        if (!refused && (!cut || took)) {
+            job.refundable = run->at;
+        }
         if (++job.bounced > cfg.rescheduleRetries) {
             settle(
                 jid,
@@ -397,8 +409,9 @@ public:
         }
         job.refused = refused ? run->at.assignId : 0;
         // The scheduler may know no better worker than the one that just failed.
-        if (job.bounced > 1 && !abandoned && !stopping) {
-            to(jid, state::Resting{.until = now + retryPause(job.bounced - 1)});
+        // Refunded bounces rest too: the worker may be out of reach for a while.
+        if (++job.waits > 1 && !abandoned && !stopping) {
+            to(jid, state::Resting{.until = now + retryPause(job.waits - 1)});
             return;
         }
         to(jid, state::Blocked{.waiting = 0});
@@ -441,10 +454,14 @@ private:
         std::vector<JobId> dependants;
         std::optional<JobId> failedInput;
         unsigned bounced;
+        unsigned waits; // bounces, refunded or not: how long the next one rests
         uint64_t refused; // assignment to name in the next Want
         // We sent a Want and no Cancel since. While set, the scheduler may
         // keep the job queued or placed for us.
         bool followed;
+        // A bounce refunded if the scheduler sends us back to that very
+        // placement (bounced).
+        std::optional<Placement> refundable;
     };
 
     Config cfg;

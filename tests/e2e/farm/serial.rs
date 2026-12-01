@@ -1034,7 +1034,8 @@ fn a_build_whose_stream_is_cut_while_its_client_rests_goes_on() {
             "nix",
             "build",
             "--store",
-            &envoy(),
+            // Cuts after which the client attaches again do not count.
+            &format!("{}&reschedule-retries=1", envoy()),
             "--eval-store",
             "auto",
             "-f",
@@ -1063,10 +1064,10 @@ fn a_build_whose_stream_is_cut_while_its_client_rests_goes_on() {
     // The scheduler's line for a build its builder ended.
     let ended = || journal_count(WORKER2, UNIT, "slow-flap.*outcome=CANCELLED");
     let ended0 = ended();
-    // The first cut finds the client frozen. After the second the client
+    // The first cut finds the client frozen. After the others the client
     // rests by itself before it asks again, and only its follow keeps the
     // scheduler from ending the build meanwhile.
-    for cut in 1..=2 {
+    for cut in 1..=3 {
         let attached = events(WORKER1, "attached");
         if cut == 1 {
             // Frozen, the client cannot ask for its build again.

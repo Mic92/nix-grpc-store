@@ -21,6 +21,7 @@
 #include "channel.hh"
 #include "nix_remote.grpc.pb.h"
 #include "nix_remote.pb.h"
+#include "store.hh"
 
 namespace {
 
@@ -198,14 +199,32 @@ void theWorkersMarkReachesTheClient()
             auto const status = reader->Finish();
             assert(status.error_code() == answer.error_code());
             assert(nixgrpc::answered(ctx) == marks);
-            auto const bounce = nixgrpc::bounceOf(status, ctx);
-            // Unmarked, as from a worker that predates the mark: its words
-            // read as a cut.
-            assert(bounce.cut == !marks);
-            assert(bounce.refused == (marks && answer.error_code() == grpc::StatusCode::UNAVAILABLE));
+            for (bool const logged : {true, false}) {
+                auto const bounce = nixgrpc::bounceOf(status, ctx, logged);
+                // Unmarked, as from a worker that predates the mark: its
+                // words read as a cut.
+                assert(bounce.cut == !marks);
+                assert(bounce.refused == (marks && answer.error_code() == grpc::StatusCode::UNAVAILABLE));
+                // Held for us only if the worker had logged the build to us.
+                assert(bounce.took == (bounce.cut && logged));
+            }
         }
     }
     server->Shutdown();
+}
+
+// The `logged` that buildAssigned passes to bounceOf: the worker sent the
+// build's log (a line or a phase), not just its result.
+void onlyTheBuildsLogCountsAsLogged()
+{
+    nix::GrpcStore::BuildLogActivity act("building 'a.drv'", {});
+    nix::remote::BuildDerivationChunk chunk;
+    chunk.mutable_done();
+    assert(!act.relay(chunk));
+    assert(!act.opened());
+    chunk.set_phase("buildPhase");
+    assert(act.relay(chunk));
+    assert(act.opened());
 }
 
 } // namespace
@@ -217,6 +236,7 @@ try {
     interruptRunsTheFunctionOfACallMadeWithOne();
     interruptRacingTheEndOfACallIsHarmless();
     theWorkersMarkReachesTheClient();
+    onlyTheBuildsLogCountsAsLogged();
     return 0;
 } catch (...) {
     return 1;

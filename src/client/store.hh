@@ -432,6 +432,8 @@ public:
       BuildLogActivity(std::string text, std::vector<Logger::Field> fields)
           : text(std::move(text)), fields(std::move(fields)) {}
 
+      [[nodiscard]] auto opened() const -> bool { return act.has_value(); }
+
       template <typename Chunk> auto relay(const Chunk & msg) -> bool {
         if (!msg.has_log_line() && !msg.has_phase()) {
           return false;
