@@ -100,7 +100,7 @@ class Metrics
     prometheus::Family<prometheus::Gauge> * schedSystemFam =
         &prometheus::BuildGauge()
              .Name("nix_grpc_sched_system")
-             .Help("Scheduler state per system and feature set: queued, unplaceable, running, slots, free")
+             .Help("Scheduler state per system and feature set: queued, unplaceable, running, slots, free, lingering")
              .Register(*registry);
     // Touched on every scheduler message; Family::Add hashes the label map each time.
     prometheus::Gauge * schedQueuedGauge = &sched->Add({{"kind", "queued"}});
@@ -300,6 +300,11 @@ public:
     void schedSystemRemove(prometheus::Gauge * gauge) const
     {
         schedSystemFam->Remove(gauge);
+    }
+    [[nodiscard]] auto schedSystemNow(const std::string & system, const std::string & features, const std::string & kind) const
+        -> double
+    {
+        return schedSystemFam->Add({{"system", system}, {"features", features}, {"kind", kind}}).Value();
     }
 
     void schedClients(int delta) const

@@ -24,6 +24,12 @@ namespace nix {
 struct GrpcStoreConfig;
 } // namespace nix
 
+namespace nixgrpc {
+// The `grpc-linger` setting (store-config.cc): seconds every Want asks the
+// scheduler to keep its build once this client leaves (Want.linger_s).
+auto lingerSeconds() -> unsigned;
+} // namespace nixgrpc
+
 // The one way into nix-grpc-store-impl: defined there (store.cc), looked up
 // with dlsym by GrpcStoreConfig::openStore (store-config.cc). Declared here
 // for both, so that the two cannot disagree on its type.

@@ -154,7 +154,7 @@ endif
 # process that opens no grpc:// store does not load it.
 # GrpcStoreConfig::openStore loads the gRPC client below from the same
 # directory. See src/client/store-config.hh.
-shared_module('nix-grpc-store',
+client_plugin = shared_library('nix-grpc-store',
   sources : ['src/client/store-config.cc'],
   include_directories : [src_inc],
   # nix_plugin_entry() skips registering the store when the running Nix
@@ -176,10 +176,15 @@ shared_module('nix-grpc-store-impl',
   cpp_pch : do_pch ? ['pch/client_pch.hh'] : [],
   cpp_args : nix_compat_args,
   dependencies : common_deps + nix_header_deps + [openssl_dep],
+  # For nixgrpc::lingerSeconds alone (store-config.cc). Its RUNPATH does not
+  # name its own directory: the dynamic linker binds it to the copy the
+  # loader already opened, which has the same soname.
+  link_with : client_plugin,
   link_args : plugin_link_args,
   name_prefix : '',
   install : true,
   install_dir : get_option('libdir') / 'nix' / 'nix-grpc-store-versions' / nix_soversion,
+  install_rpath : host_machine.system() == 'darwin' ? '@loader_path' : '',
 )
 
 # Loaded via nix.conf `plugin-files`. It dlopen()s the build matching the
