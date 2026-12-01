@@ -366,14 +366,25 @@ under their native system. So a plain x86_64 group scales on
 `{system="x86_64-linux",features="kvm"}` independently. `unplaceable`
 counts queued builds that no connected builder could take at all, so a
 group does not grow for builds it cannot run. Scale a group on `queued -
-unplaceable` for its label set. Scaling down drains the builder, see
+unplaceable` for its label set. `running` counts every build placed on
+a builder, which holds its slot until it ends, whether a client still
+follows it or not, one revoked and not yet ended too. `lingering` counts
+builds kept for a lease (`grpc-lease`, `grpc-linger`) after their
+clients left: a running one is also in `running`, since it holds its
+slot, and a queued one is not in `queued`, since nobody wants it placed
+until its client is back. Scaling down drains the builder, see
 below. [kubernetes.md](kubernetes.md#autoscale-a-worker-group) has a
 KEDA example.
 
 **Drain a builder.** `systemctl stop nix-grpc-daemon` makes the builder
 stop accepting builds and return the assignments that no client has
 claimed yet to the scheduler. The command returns once the claimed
-builds have published their outputs. After `TimeoutStopSec` (1h) the
+builds have published their outputs. A build kept for a lease still
+runs, so the drain waits for it too: for it to end, or for its lease to
+end and the scheduler to revoke it; a client of the lease may come back
+to it meanwhile. A restarted scheduler has lost its leases: a build a
+builder reports to it then is held a minute for a client to ask for it,
+and then revoked. After `TimeoutStopSec` (1h) the
 remaining builds are killed and their clients are sent to another
 worker. A second SIGTERM cancels the builds immediately. `nixos-rebuild
 switch` only signals the worker, and the next connection starts the new

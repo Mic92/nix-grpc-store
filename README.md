@@ -414,25 +414,37 @@ access rules, set `trustClients` (see above).
     `NIX_GRPC_DEBUG=1` does the same and also applies to the build hook.
 
 One Nix setting, not a URI parameter, asks the scheduler to keep this
-client's queued builds in their place once it leaves: `grpc-linger`
-(seconds; at most the scheduler's `--max-linger`). Set it per invocation
-(`--option grpc-linger 60`) or in `NIX_CONFIG`. A build that runs still
-ends with its last client. A build hook gets the setting only from a
-trusted user.
+client's builds once it leaves: `grpc-linger` (seconds; at most the
+scheduler's `--max-linger`). Set it per invocation
+(`--option grpc-linger 60`) or in `NIX_CONFIG`. A build hook gets the
+setting only from a trusted user.
 
 A second setting, `grpc-lease`, names whose promise that linger is: one
 id for every `nix build` of a chain that runs one after the other.
+Once a build's last client leaves, the scheduler keeps it while any
+lease on it is live, in whatever state it is: running, even while other
+builds wait for its slot; assigned to a builder (and back in its place
+in the queue should the builder give it back or go); or queued, in its
+place, though not placed while no client is there to take it. The next
+client to ask for it follows it again instead of starting it anew.
 Each lease counts on its own, from when the last client of that lease
 left; a client without a linger neither keeps a build nor ends another
-client's lease. When the chain is over, end its lease:
+client's lease. A linger without a lease keeps a build for the longest
+such linger and cannot be released. When the chain is over, end its
+lease:
 
     NIX_CONFIG="grpc-lease = $chain" nix store info --store "grpc://host:port?release-lease=true"
 
 This prints `released lease …: N builds`, N being the builds that
 carried the lease, and fails if `grpc-lease` is unset or the scheduler
 does not answer within `connect-timeout` plus 10 s (one that predates
-leases). Builds only that lease kept are let go, and for `--max-linger`
-a Want with that lease keeps nothing. Whoever knows the id and may schedule can
+leases). Builds only that lease kept are let go; one a client of the
+lease still follows runs on for it, and is let go as it leaves. For
+`--max-linger` a Want with that lease keeps nothing: the scheduler
+remembers each released id that long, a Release that came before any
+Want of its lease too, at most 65,536 of them, so Releases of fresh ids
+flooding in can drop a real one early. A restarted scheduler has
+forgotten them, as it has its leases. Whoever knows the id and may schedule can
 end the lease, so set it in the environment, not on the command line;
 the report and the scheduler's log show only its first 8 characters.
 
