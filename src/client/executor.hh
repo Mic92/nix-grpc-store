@@ -420,11 +420,16 @@ public:
 
     [[nodiscard]] auto refused(JobId jid) const -> uint64_t { return jobs.at(jid).refused; }
 
-    // The user interrupted. Every job that does not run ends now, and so
-    // is cancelled at the scheduler; a running one ends with its call.
+    // The user interrupted. Every job that does not run ends now; a running
+    // one ends with its call. None is cancelled at the scheduler, which
+    // treats them as a client that left: it holds their builds (holdMs), so
+    // a client that comes back finds them.
     void interrupted()
     {
         stopping = true;
+        for (auto & job : jobs) {
+            job.followed = false;
+        }
         for (JobId jid = 0; jid < jobs.size(); jid++) {
             if (!std::holds_alternative<state::Running>(jobs.at(jid).state)) {
                 settle(jid, cancelledDone());

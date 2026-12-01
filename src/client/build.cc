@@ -137,7 +137,7 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   request.set_assign_id(where.assignId);
   request.set_build_timeout(static_cast<uint64_t>(nixcompat::buildTimeout()));
   request.set_max_silent_time(static_cast<uint64_t>(nixcompat::maxSilentTime()));
-  request.set_cancels_at_scheduler(true); // Executor::unfollow, and Run::leave on SIGINT
+  request.set_cancels_at_scheduler(true); // Executor::unfollow
   {
     StringSink sink;
     nixcompat::writeDrv(sink, *this, job.drv);
@@ -489,8 +489,8 @@ struct GrpcStore::Run {
     flushLocked();
   }
 
-  // On SIGINT: the Cancels go out, and WritesDone once the running builds
-  // have ended, so the scheduler revokes them and closes the stream.
+  // On SIGINT: WritesDone once the running builds have ended, with no
+  // Cancel (Executor::interrupted), so the scheduler closes the stream.
   void leave() {
     std::scoped_lock const lock(mutex);
     exe.interrupted();

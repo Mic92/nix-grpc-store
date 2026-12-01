@@ -100,11 +100,11 @@ build running. The client asks the scheduler again and attaches to the
 build. Otherwise, when the client finds the builder unreachable, the
 scheduler stops the build and starts it again, unless another client
 waits for it there. The scheduler stops a build when its client cancels
-it, as Ctrl-C does, or a minute after the client's connection to the
-scheduler broke without the client returning. The minute is the
-scheduler's: it starts once a scheduler that knows the build is
-connected to its builder. This holds for older clients too, which send
-no Cancel: Ctrl-C on one stops its build only when that minute ends.
+it, or a minute after the client left without returning: its connection
+broke, or Ctrl-C ended it, which cancels nothing, so a client run again
+within the minute finds its build. The minute is the scheduler's: it
+starts once a scheduler that knows the build is connected to its
+builder.
 
 ## Before you begin
 

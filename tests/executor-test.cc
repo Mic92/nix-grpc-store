@@ -246,10 +246,10 @@ void everyEndCancels()
     assert(exe.takeCancels().empty());
 }
 
-// An interrupt ends every job that does not run, so the scheduler hears a
-// Cancel for each one we follow; a running one ends with its call, and is
-// not wanted again if that call ends as a bounce.
-void interruptCancelsEveryFollow()
+// An interrupt ends every job that does not run; a running one ends with
+// its call, and is not wanted again if that call ends as a bounce. No job is
+// cancelled at the scheduler, which holds them as a client's that left.
+void interruptCancelsNothing()
 {
     Executor exe({.threads = 2, .rescheduleRetries = Executor::defaultRescheduleRetries, .keepGoing = true});
     auto const running = exe.add(0, {});
@@ -261,9 +261,9 @@ void interruptCancelsEveryFollow()
     exe.next();
     exe.interrupted();
     assert(outcome(exe, wanted) == Outcome::cancelled);
-    assert((exe.takeCancels() == std::vector<JobId>{wanted}) && exe.remainingJobs() == 1);
+    assert(exe.takeCancels().empty() && exe.remainingJobs() == 1);
     exe.bounced(running, Clock::now());
-    assert((exe.takeCancels() == std::vector<JobId>{running}) && exe.remainingJobs() == 0);
+    assert(exe.takeCancels().empty() && exe.remainingJobs() == 0);
 }
 
 // A job whose build goes on (its stream to the worker broke) is followed
@@ -496,7 +496,7 @@ auto main() -> int
         reconnectAndAbandon();
         missingInput();
         everyEndCancels();
-        interruptCancelsEveryFollow();
+        interruptCancelsNothing();
         brokenStreamKeepsTheBuild();
         givenBackNotWantedAgainCancelsUnlessRefused(false);
         givenBackNotWantedAgainCancelsUnlessRefused(true);
