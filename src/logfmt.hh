@@ -98,8 +98,8 @@ public:
         return *lines;
     }
 
-    // `text` is whole lines, each with its newline, or a piece of a line
-    // too long to hold. It is written as it is, by its length.
+    // `text` is whole lines, each with its newline. It is written as it
+    // is, by its length.
     void add(std::string text)
     {
         {
@@ -237,8 +237,7 @@ private:
     }
 };
 
-// Hands `text` to the log writer: whole lines each with its newline, or, of
-// a line too long to hold, a piece.
+// Hands `text` to the log writer: whole lines, each with its newline.
 inline void logText(std::string text)
 {
     StderrLines::get().add(std::move(text));
