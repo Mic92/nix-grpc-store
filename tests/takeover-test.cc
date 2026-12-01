@@ -9,6 +9,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -39,6 +40,19 @@ using nixgrpc::takeover::Detached;
 using nixgrpc::takeover::Offer;
 using nixgrpc::takeover::Predecessor;
 using Event = Offer::Event;
+
+namespace {
+// What geteuid() says in this process, if not the kernel's.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables,misc-include-cleaner): geteuid() reads it; uid_t comes from <sys/types.h>.
+std::optional<uid_t> euid;
+} // namespace
+
+// takeover.cc's geteuid(): a test may play a process of another user.
+extern "C" auto geteuid() noexcept -> uid_t
+{
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall(2) is variadic.
+    return euid.value_or(static_cast<uid_t>(::syscall(SYS_geteuid)));
+}
 
 namespace {
 
@@ -538,6 +552,27 @@ void noTakeoverFromAnImpostor()
     assert(exitStatus(impostor) == 0);
 }
 
+// Nor from a process of another user, which may have come to have the pid
+// of the main process.
+void noTakeoverFromAProcessOfAnotherUser()
+{
+    Offer offer;
+    auto const self = ::getpid();
+    auto const child = spawn([&] -> bool {
+        euid = ::getuid() + 1;
+        try {
+            Predecessor const pred(self);
+        } catch (nix::Error & err) {
+            return std::string(err.what()).contains("answered for");
+        }
+        return false;
+    });
+    // One that took it for ours waits for the sockets: this ends the wait.
+    (void) offer.wait(kLimit);
+    offer.reject();
+    assert(exitStatus(child) == 0);
+}
+
 // Only a main process without an offer is told to drain. A takeover that
 // fails otherwise, as one an impostor answers, fails the reload, and the
 // process named gets no signal: it ends by ours.
@@ -812,6 +847,7 @@ auto main() -> int
     noTakeoverFromAProcessThatOffersNone();
     aMainProcessWithoutAnOfferIsToldToDrain();
     noTakeoverFromAnImpostor();
+    noTakeoverFromAProcessOfAnotherUser();
     aTakeoverThatFailsOtherwiseSignalsNobody();
     theReloadFailsIfTheDaemonReportsNothing();
     aDaemonWhoseReloadWasKilledGivesUp();
