@@ -103,9 +103,8 @@ waits for it there. The scheduler stops a build when its client cancels
 it, as Ctrl-C does, or a minute after the client's connection to the
 scheduler broke without the client returning. The minute is the
 scheduler's: it starts once a scheduler that knows the build is
-connected to its builder. An older client does not tell the builder that it cancels at
-the scheduler: the builder stops a build that only such clients called
-for once none of them is attached to it.
+connected to its builder. This holds for older clients too, which send
+no Cancel: Ctrl-C on one stops its build only when that minute ends.
 
 ## Before you begin
 

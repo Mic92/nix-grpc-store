@@ -109,7 +109,7 @@ void Builder::onRevoke(const nix::remote::Revoke & rev)
     sendDone(rev.drv_path(), assignId, nix::remote::Done::CANCELLED, {});
 }
 
-auto Builder::admit(const std::string & drvPath, bool keeps) -> std::optional<Admission>
+auto Builder::admit(const std::string & drvPath) -> std::optional<Admission>
 {
     auto lck = state.lock();
     auto const found = lck->expected.find(drvPath);
@@ -120,9 +120,7 @@ auto Builder::admit(const std::string & drvPath, bool keeps) -> std::optional<Ad
     Admission adm{.shared = ent.shared, .assignId = ent.assignId, .attach = ent.running};
     ent.claimed = true;
     ent.running = true;
-    if (keeps) {
-        ent.shared->kept = true;
-    }
+    ent.shared->kept = true;
     return adm;
 }
 

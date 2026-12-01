@@ -62,7 +62,8 @@ message BuildDerivationRequest {
   uint64 build_timeout = 6;
   uint64 max_silent_time = 7;
   // The client cancels the build at the scheduler when it no longer wants
-  // it, so the worker keeps it when this call breaks.
+  // it, so the worker keeps it when this call breaks. Workers since keep
+  // every build until a Revoke, and no longer read it.
   bool cancels_at_scheduler = 8;
 }
 

@@ -67,30 +67,25 @@ auto staleCallIsRefusedAtOnce() -> bool
     return call.wait_for(atOnce) == std::future_status::ready && !call.get();
 }
 
-// A build ends when its last call is gone, unless a caller that cancels at
-// the scheduler came for it: then only the scheduler ends it.
-auto aBrokenCallEndsOnlyABuildNoCallerKeeps() -> bool
+// A broken call does not end its build, whoever made it: only the
+// scheduler does, by a Revoke.
+auto aBrokenCallEndsNoBuild() -> bool
 {
     nixgrpc::Metrics metrics{""};
     Builder builder({.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 1}, metrics);
     builder.onExpect(expectOf(1));
-    auto const plain = builder.admit("a.drv");
-    if (!plain) {
+    auto const first = builder.admit("a.drv");
+    if (!first) {
         return false;
     }
-    auto & shared = *plain->shared;
-    bool const ends = shared.uncalled(true) && !shared.uncalled(false);
-    shared.attached++;
-    bool const waitedFor = !shared.uncalled(true);
-    shared.attached--;
-    auto const keeper = builder.admit("a.drv", true);
-    return ends && waitedFor && keeper && keeper->attach && !shared.uncalled(true);
+    auto const second = builder.admit("a.drv");
+    return second && second->attach && !first->shared->uncalled(true);
 }
 
 auto run() -> int
 {
-    if (!aBrokenCallEndsOnlyABuildNoCallerKeeps()) {
-        std::println("FAIL a broken call does not end exactly the builds no caller keeps");
+    if (!aBrokenCallEndsNoBuild()) {
+        std::println("FAIL a broken call ends the build of a caller that does not cancel at the scheduler");
         return EXIT_FAILURE;
     }
     if (!earlyCallWaits()) {
