@@ -274,6 +274,13 @@ if build_server
     cpp_args : ['-UNDEBUG'],
   ))
 
+  test('machines', executable('machines-test',
+    sources : ['tests/machines-test.cc'],
+    include_directories : [src_inc, include_directories('src/daemon')],
+    dependencies : [nix_util_dep, json_dep] + absl_dep,
+    cpp_args : ['-UNDEBUG'],
+  ))
+
   test('dispatcher', executable('dispatcher-test',
     sources : ['tests/dispatcher-test.cc'],
     include_directories : [include_directories('src/client')],
