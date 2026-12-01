@@ -863,6 +863,9 @@ void Dispatcher::workerMsgLocked(Worker & worker, const nix::remote::WorkerMsg &
         onDone(*worker.id, msg.done());
     } else if (msg.has_load()) {
         core.setDraining(*worker.id, msg.load().draining());
+        if (msg.load().has_max_jobs()) {
+            core.setMaxJobs(*worker.id, msg.load().max_jobs());
+        }
         membershipChangedLocked();
         placeabilityChangedLocked();
     }
