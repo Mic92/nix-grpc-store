@@ -54,6 +54,8 @@ pkgs.testers.runNixOSTest {
         enable = true;
         listen = "127.0.0.1:50051";
         trustClients = true;
+        # Test VM disk is ~1 GiB.
+        minFree = "0";
         package = config.programs.nix-grpc-store.package;
       };
 
