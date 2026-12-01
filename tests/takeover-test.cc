@@ -529,6 +529,18 @@ void aDaemonWhoseReloadWasKilledGivesUp()
     }
 }
 
+// A line without '=' sets nothing, though it names a listed variable.
+void aLineWithoutEqualsSetsNothing()
+{
+    // NOLINTBEGIN(concurrency-mt-unsafe): this test has no threads.
+    assert(::unsetenv("NOTIFY_SOCKET") == 0);
+    nixgrpc::takeover::applyNotifyEnv("NOTIFY_SOCKET\nWATCHDOG_USEC=1\n");
+    assert(!nix::getEnv("NOTIFY_SOCKET"));
+    assert(nix::getEnv("WATCHDOG_USEC") == "1");
+    assert(::unsetenv("WATCHDOG_USEC") == 0);
+    // NOLINTEND(concurrency-mt-unsafe)
+}
+
 // The successor's wait for "ok" goes on across signals, as the daemon's own
 // SIGTERM or any other: only `patience` ends it. Here a signal comes while it
 // sleeps in that wait, and "ok" only once its handler has run.
@@ -768,6 +780,7 @@ auto main() -> int
     aTakeoverThatFailsOtherwiseSignalsNobody();
     theReloadFailsIfTheDaemonReportsNothing();
     aDaemonWhoseReloadWasKilledGivesUp();
+    aLineWithoutEqualsSetsNothing();
     theWaitForOkOutlastsSignals();
     theWaitForTheSocketsEndsWithTheReload();
     theDaemonIsTheManagersChild();
