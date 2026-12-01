@@ -43,6 +43,10 @@ public:
 constexpr std::chrono::seconds readyPatience{120};
 // How long the old process may take to confirm.
 constexpr std::chrono::seconds okPatience{30};
+// How long the old process may take to send its sockets. A reload without a
+// timeout (TimeoutStartSec=infinity) would otherwise leave the successor
+// waiting for good on an old process that hangs.
+constexpr std::chrono::seconds socketsPatience{30};
 
 // The main process's side, driven from one thread.
 class Offer
@@ -90,8 +94,10 @@ class Predecessor
 public:
     // Connects to main process `pid` and receives what Offer::send() sent.
     // Throws NoOffer if nothing listens there, and an error if systemd gives
-    // up on `reload`, if any, meanwhile.
-    explicit Predecessor(pid_t pid, const Detached * reload = nullptr);
+    // up on `reload`, if any, meanwhile, or if the sockets do not come
+    // within `patience`.
+    explicit Predecessor(
+        pid_t pid, const Detached * reload = nullptr, std::chrono::milliseconds patience = socketsPatience);
 
     [[nodiscard]] auto fds() const -> const std::vector<int> &
     {

@@ -385,6 +385,24 @@ void aDaemonWhoseReloadWasKilledGivesUp()
     }
 }
 
+// An old process that never sends its sockets, as one that hangs: the
+// successor gives up once its patience is over, whatever the reload does.
+void theWaitForTheSocketsEndsWithItsPatience()
+{
+    Offer const offer; // listens, and is never asked to send
+    auto const self = ::getpid();
+    auto const child = spawn([self] -> bool {
+        try {
+            Predecessor const pred(self, nullptr, std::chrono::milliseconds(1));
+        } catch (nix::Error & err) {
+            return std::string(err.what()).contains("sent no sockets");
+        }
+        return false;
+    });
+    // Bounded by kLimit: a successor that waits on is a failed assertion here.
+    assert(exitStatus(child) == 0);
+}
+
 // Nor does one still waiting for the sockets when systemd kills its reload:
 // the wait ends with the reload ('g'), not with the offer or with a signal
 // that came first ('t').
@@ -585,6 +603,7 @@ auto main() -> int
     aTakeoverThatFailsOtherwiseSignalsNobody();
     theReloadFailsIfTheDaemonReportsNothing();
     aDaemonWhoseReloadWasKilledGivesUp();
+    theWaitForTheSocketsEndsWithItsPatience();
     theWaitForTheSocketsEndsWithTheReload();
     theDaemonIsTheManagersChild();
     theOldProcessKeepsTheUnitUnlessSystemdTakesALiveSuccessor();
