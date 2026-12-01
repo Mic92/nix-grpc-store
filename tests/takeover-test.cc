@@ -491,6 +491,42 @@ void theReloadFailsIfTheDaemonReportsNothing()
     assert(exitStatus(reload) == 1);
 }
 
+// A signal to the reload's control process, as main()'s SIGTERM handler sees
+// it, does not end its wait: it exits with the daemon's verdict. The verdict
+// comes only once the handler has run, so the signal is what the wait sees.
+void theReloadWaitsForTheVerdictAcrossSignals()
+{
+    nix::Pipe running; // 'u': the daemon runs, so the control process waits for its verdict
+    running.create();
+    nix::Pipe handled; // 't': the control process's handler ran
+    handled.create();
+    nix::Pipe goOn;
+    goOn.create();
+    auto const reload = spawn([&] -> bool {
+        ticked = handled.writeSide.get();
+        // NOLINTBEGIN(misc-include-cleaner): <signal.h> forwards these.
+        struct sigaction act{};
+        act.sa_handler = [](int) -> void { (void) ::write(ticked, "t", 1); };
+        assert(::sigaction(SIGTERM, &act, nullptr) == 0);
+        // NOLINTEND(misc-include-cleaner)
+        Detached detached; // returns in the daemon only
+        char byte = 0;
+        if (::write(running.writeSide.get(), "u", 1) != 1 || ::read(goOn.readSide.get(), &byte, 1) != 1) {
+            ::_exit(1);
+        }
+        detached.report();
+        ::_exit(0);
+    });
+    running.writeSide.close();
+    assert(said(running.readSide.get()) == "u");
+    // Its next call after the daemon's start is the read of the verdict.
+    untilAsleep(reload);
+    assert(::kill(reload, SIGTERM) == 0);
+    assert(said(handled.readSide.get()) == "t");
+    assert(::write(goOn.writeSide.get(), "x", 1) == 1);
+    assert(exitStatus(reload) == 0);
+}
+
 // A daemon whose reload systemd gave up on, and killed, does not take over.
 void aDaemonWhoseReloadWasKilledGivesUp()
 {
@@ -779,6 +815,7 @@ auto main() -> int
     noTakeoverFromAnImpostor();
     aTakeoverThatFailsOtherwiseSignalsNobody();
     theReloadFailsIfTheDaemonReportsNothing();
+    theReloadWaitsForTheVerdictAcrossSignals();
     aDaemonWhoseReloadWasKilledGivesUp();
     aLineWithoutEqualsSetsNothing();
     theWaitForOkOutlastsSignals();
