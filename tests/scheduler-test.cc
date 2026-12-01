@@ -72,8 +72,14 @@ void testFreeIndex()
     assert(fi.get(3) == -5 && *fi.emptiest() == 2);
     fi.set(2, 0);
     assert(!fi.emptiest());
-    fi.set(4, 100); // clamped bucket, value kept
+    fi.set(4, 100);
     assert(fi.get(4) == 100 && *fi.emptiest() == 4);
+    // Ties: the first in the count's bucket, a leaver's place taken by the last.
+    fi.set(0, 100);
+    fi.set(1, 100);
+    assert(*fi.emptiest() == 4);
+    fi.set(4, 99);
+    assert(*fi.emptiest() == 1);
 }
 
 auto hello(Core & shard, std::string_view addr, uint32_t jobs, const std::vector<std::string_view> & running = {}, std::vector<std::string> features = {}, std::vector<Core::Superseded> * superseded = nullptr) -> WorkerId
@@ -127,6 +133,49 @@ void testMostFreeAndLocality()
     shard.want(1, {.drvPath = "c.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
     shard.dispatch(out);
     assert(out.size() == 2 && out[1].worker == w0);
+}
+
+// A worker runs as many as it states, and no more.
+void testTakesMaxJobsAsStated()
+{
+    Core shard;
+    std::vector<Assign> out;
+    hello(shard, "w", 100);
+    for (int i = 0; i < 150; i++) {
+        shard.want(1, {.drvPath = std::to_string(i) + ".drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
+    }
+    shard.dispatch(out);
+    auto const sts = shard.stats()[{.system = "x", .features = ""}];
+    assert(out.size() == 100 && sts.slots == 100 && sts.free == 0);
+}
+
+// By exact free count, with and without features alike, and past 2^31.
+void testMostFreeIsExact()
+{
+    Core shard;
+    std::vector<Assign> out;
+    hello(shard, "small", 100, {}, {"kvm"});
+    auto const big = hello(shard, "big", 1000, {}, {"kvm"});
+    shard.want(1, {.drvPath = "p.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
+    shard.want(1, {.drvPath = "k.drv", .inputs = {}, .system = "x", .features = {"kvm"}, .cpHintMs = 0}, 0);
+    shard.dispatch(out);
+    assert(out.size() == 2 && out[0].worker == big && out[1].worker == big);
+    auto const a = hello(shard, "a", UINT32_MAX);
+    hello(shard, "b", UINT32_MAX);
+    for (int i = 0; i < 64; i++) {
+        shard.want(1, {.drvPath = std::to_string(i) + ".drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
+    }
+    shard.dispatch(out);
+    assert(out.size() == 66 && std::ranges::count(out, a, &Assign::worker) == 32);
+}
+
+// A Hello may report more running than it states: free stays at zero.
+void testFreeStaysAtZero()
+{
+    Core shard;
+    hello(shard, "w", 1, {"a.drv", "b.drv"});
+    auto const sts = shard.stats()[{.system = "x", .features = ""}];
+    assert(sts.running == 2 && sts.slots == 1 && sts.free == 0);
 }
 
 void testPriority()
@@ -787,6 +836,9 @@ try {
     testCancelAndClientGone();
     testRunningFollowsTheWorker();
     testDraining();
+    testTakesMaxJobsAsStated();
+    testMostFreeIsExact();
+    testFreeStaysAtZero();
     testFeatures();
     testStuckFeatureSet();
     testFeatureSetsWithCommas();

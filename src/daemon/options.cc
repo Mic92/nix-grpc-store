@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -16,6 +18,8 @@
 #include <string_view>
 #include <vector>
 
+#include <grp.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <grpc/grpc_security_constants.h>
@@ -23,6 +27,9 @@
 #include <grpcpp/security/tls_certificate_provider.h>
 #include <grpcpp/security/tls_credentials_options.h>
 
+#include <nix/store/globals.hh>
+#include <nix/store/local-settings.hh>
+#include <nix/util/configuration.hh>
 #include <nix/util/error.hh>
 #include <nix/util/file-system.hh>
 #include <nix/util/strings.hh>
@@ -32,7 +39,6 @@
 #include "logfmt.hh"
 #include "niks3-client.hh"
 #include "parse-int.hh"
-#include "scheduler.hh"
 #include "tunnel-protocol.hh"
 #include "tunnel.hh"
 #include "tunnels.hh"
@@ -130,6 +136,54 @@ auto bracketHost(std::string_view addr) -> std::string
         return std::string(addr);
     }
     return "[" + std::string(addr.substr(0, colon)) + "]" + std::string(addr.substr(colon));
+}
+
+// build-users-group as root reads it from nix's files and NIX_CONFIG: Nix's
+// own setting starts from the reader's uid, which is not nix-daemon's.
+struct RootsGroup : nix::Config
+{
+    nix::Setting<std::string> name{this, "nixbld", "build-users-group", ""};
+};
+
+// max-jobs, but no more than the nix-daemon at `socket` has build users
+// for: its auto-allocated uid slots, else the members of build-users-group,
+// as user-lock.cc takes them. Nix takes them as root alone: the socket's
+// owner stands for nix-daemon's uid; without a socket, root.
+auto servable(unsigned jobs, const std::string & socket) -> unsigned
+{
+    struct stat owner{};
+    if (stat(socket.c_str(), &owner) == 0 && owner.st_uid != 0) {
+        return jobs;
+    }
+    auto const & local = nix::settings.getLocalSettings();
+    RootsGroup root;
+    nix::loadConfFile(root);
+    std::optional<unsigned> users;
+    if (auto const * uids = local.getAutoAllocateUidSettings()) {
+        users = uids->uidCount / nix::maxIdsPerBuild;
+    } else if (auto const & name = root.name.get(); !name.empty()) {
+        group grp{};
+        group * found = nullptr;
+        // Grown until the entry fits.
+        std::vector<char> buf(sizeof grp);
+        while (getgrnam_r(name.c_str(), &grp, buf.data(), buf.size(), &found) == ERANGE) {
+            buf.resize(buf.size() * 2);
+        }
+        // Null when the group is missing and on any error.
+        if (found != nullptr) {
+            auto * const * const end = std::ranges::find(grp.gr_mem, std::unreachable_sentinel, nullptr);
+            users = static_cast<unsigned>(std::ranges::distance(grp.gr_mem, end));
+        }
+    }
+    // No group: nothing to go by. A group without members gives none:
+    // nix-daemon fails every build there.
+    if (!users || *users >= jobs) {
+        return jobs;
+    }
+    logLine(
+        LogLevel::info,
+        {{"event", "max_jobs_build_users"}, {"max_jobs", std::to_string(jobs)}, {"build_users", std::to_string(*users)}});
+    return *users;
 }
 } // namespace
 
@@ -232,8 +286,8 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
             options.extraSystems.emplace_back(next());
         } else if (arg == "--max-jobs") {
             auto jobs = parseInt<unsigned>(next());
-            if (!jobs || *jobs < 1 || *jobs > static_cast<unsigned>(sched::FreeIndex::maxSlots)) {
-                throw nix::Error("--max-jobs expects an integer in 1..%d", sched::FreeIndex::maxSlots);
+            if (!jobs || *jobs < 1) {
+                throw nix::Error("--max-jobs expects a positive integer");
             }
             options.maxJobs = *jobs;
         } else if (arg == "--lookup-threads") {
@@ -266,8 +320,9 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
     }
     if (!options.builder) {
         options.maxJobs = 0;
-    } else if (options.maxJobs == 0) {
-        options.maxJobs = std::clamp(nixcompat::maxBuildJobs(), 1U, static_cast<unsigned>(sched::FreeIndex::maxSlots));
+    } else {
+        options.maxJobs = servable(
+            options.maxJobs != 0 ? options.maxJobs : std::max(nixcompat::maxBuildJobs(), 1U), options.socketPath);
     }
     if (options.schedulerAddr.empty() && !options.scheduler) {
         throw nix::Error("--role builder without --scheduler has nobody to take work from");
