@@ -1,0 +1,313 @@
+#include "takeover.hh"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <sys/poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <stdlib.h> // NOLINT(modernize-deprecated-headers): setenv is POSIX, not in <cstdlib>.
+
+#include <nix/util/environment-variables.hh>
+#include <nix/util/error.hh>
+#include <nix/util/file-descriptor.hh>
+
+#include "socket-activation.hh"
+
+namespace nixgrpc::takeover {
+
+namespace {
+constexpr std::array<std::string_view, 2> notifyVars = {"NOTIFY_SOCKET", "WATCHDOG_USEC"};
+} // namespace
+
+auto notifyEnv() -> std::string
+{
+    std::string env;
+    for (auto const name : notifyVars) {
+        if (auto value = nix::getEnv(std::string(name))) {
+            env.append(name).append("=").append(*value).append("\n");
+        }
+    }
+    return env;
+}
+
+void applyNotifyEnv(std::string_view env)
+{
+    while (!env.empty()) {
+        auto const end = std::min(env.find('\n'), env.size());
+        auto const line = env.substr(0, end);
+        env.remove_prefix(std::min(end + 1, env.size()));
+        auto const sep = line.find('=');
+        if (std::ranges::find(notifyVars, line.substr(0, sep)) == notifyVars.end()) {
+            continue;
+        }
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): before any thread starts.
+        ::setenv(std::string(line.substr(0, sep)).c_str(), std::string(line.substr(sep + 1)).c_str(), 1);
+    }
+}
+
+namespace {
+constexpr std::string_view readyMsg = "ready";
+constexpr std::string_view okMsg = "ok";
+// As many as one message carries (SCM_MAX_FD), so none is cut off.
+constexpr size_t maxFds = 253;
+// "ready" and "ok" fit.
+constexpr size_t maxMsg = 8;
+// The sd_notify environment fits.
+constexpr size_t maxEnv = 4096;
+constexpr std::chrono::milliseconds noLimit{-1};
+
+// In the abstract namespace: it goes away with the process, and the name
+// says which main process listens. The peer checks decide who may use it.
+// NOLINTNEXTLINE(misc-include-cleaner): pid_t comes from <sys/types.h>.
+auto address(pid_t pid) -> std::pair<sockaddr_un, socklen_t>
+{
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    auto const name = "nix-grpc-daemon/takeover/" + std::to_string(pid);
+    // sun_path[0] stays '\0'.
+    std::ranges::copy(name, std::next(std::begin(addr.sun_path)));
+    return {addr, static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size())};
+}
+
+auto peerCred(int sock) -> ucred
+{
+    ucred cred{};
+    socklen_t len = sizeof(cred);
+    // NOLINTNEXTLINE(misc-include-cleaner): SOL_SOCKET and SO_PEERCRED come from <sys/socket.h>.
+    if (::getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+        // NOLINTNEXTLINE(misc-include-cleaner): which header has SysError differs per Nix version.
+        throw nix::SysError("takeover: SO_PEERCRED");
+    }
+    return cred;
+}
+
+// Whether `sock` gets readable within `timeout` (negative: no limit); a
+// signal ends the wait early. Throws if `reload`, unless -1, hangs up first.
+auto readable(int sock, std::chrono::milliseconds timeout, int reload = -1) -> bool
+{
+    // poll() skips a negative fd.
+    std::array<pollfd, 2> fds{{
+        {.fd = sock, .events = POLLIN, .revents = 0},
+        {.fd = reload, .events = POLLIN, .revents = 0},
+    }};
+    int const res = ::poll(fds.data(), fds.size(), static_cast<int>(timeout.count()));
+    if (res < 0 && errno != EINTR) {
+        throw nix::SysError("takeover: poll");
+    }
+    if (std::get<1>(fds).revents != 0) {
+        throw nix::Error("takeover: systemd gave up on the reload");
+    }
+    return res > 0;
+}
+
+// Whether the peer of `sock` has gone. For a connection on which no message
+// is due: only a hang-up makes it readable.
+auto gone(int sock) -> bool
+{
+    return readable(sock, std::chrono::milliseconds(0));
+}
+
+// `msg` with `fds` attached.
+void sendFds(int sock, std::string_view msg, const std::vector<int> & fds)
+{
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast,misc-include-cleaner): sendmsg only reads it; iovec comes from <sys/socket.h>.
+    iovec iov{.iov_base = const_cast<char *>(msg.data()), .iov_len = msg.size()};
+    std::vector<char> control(CMSG_SPACE(sizeof(int) * fds.size()));
+    msghdr hdr{};
+    hdr.msg_iov = &iov;
+    hdr.msg_iovlen = 1;
+    if (!fds.empty()) {
+        hdr.msg_control = control.data();
+        hdr.msg_controllen = control.size();
+        cmsghdr * cmsg = CMSG_FIRSTHDR(&hdr);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int) * fds.size());
+        std::memcpy(CMSG_DATA(cmsg), fds.data(), sizeof(int) * fds.size());
+    }
+    if (::sendmsg(sock, &hdr, 0) != static_cast<ssize_t>(msg.size())) {
+        throw nix::SysError("takeover: send");
+    }
+}
+
+// One message; empty if the peer has gone.
+auto receive(int sock) -> std::string
+{
+    std::array<char, maxMsg> buf{};
+    auto const len = ::recv(sock, buf.data(), buf.size(), MSG_DONTWAIT);
+    return {buf.data(), static_cast<size_t>(std::max<ssize_t>(len, 0))};
+}
+
+} // namespace
+
+Offer::Offer()
+    : listener(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0))
+{
+    auto const [addr, len] = address(::getpid());
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr API.
+    if (::bind(listener.get(), reinterpret_cast<const sockaddr *>(&addr), len) != 0
+        || ::listen(listener.get(), 1) != 0) {
+        throw nix::SysError("takeover: listening");
+    }
+}
+
+auto Offer::wait(std::chrono::milliseconds timeout) -> Event
+{
+    if (sent) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return Event::gone;
+        }
+        if (!readable(conn.get(), timeout)) {
+            return Event::none;
+        }
+        return receive(conn.get()) == readyMsg ? Event::ready : Event::gone;
+    }
+    if (!readable(listener.get(), timeout)) {
+        return Event::none;
+    }
+    nix::AutoCloseFD fresh(::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
+    auto const cred = peerCred(fresh.get());
+    // Every local user can connect to the name.
+    if (cred.uid != ::geteuid()) {
+        return Event::none;
+    }
+    conn = std::move(fresh);
+    peerPid = cred.pid;
+    return Event::requested;
+}
+
+void Offer::send(const std::vector<int> & fds, std::string_view env, std::chrono::milliseconds patience)
+{
+    // Never empty on the wire: a zero-length seqpacket reads as EOF.
+    sendFds(conn.get(), "\n" + std::string(env), fds);
+    sent = true;
+    deadline = std::chrono::steady_clock::now() + patience;
+}
+
+auto Offer::makeMain(std::chrono::milliseconds timeout) -> bool
+{
+    sdNotify("MAINPID=" + std::to_string(peerPid));
+    return sdNotifyBarrier(timeout) && !gone(conn.get());
+}
+
+void Offer::accept()
+{
+    sendFds(conn.get(), okMsg, {});
+}
+
+void Offer::reject()
+{
+    conn.close();
+    sent = false;
+}
+
+Predecessor::Predecessor(pid_t pid, const Detached * reload)
+    : pid_(pid)
+    , sock(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0))
+{
+    auto const [addr, len] = address(pid);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr API.
+    if (::connect(sock.get(), reinterpret_cast<const sockaddr *>(&addr), len) != 0) {
+        throw nix::SysError("process %d offers no takeover", pid);
+    }
+    // The name is no proof: anyone can listen on it while that process does not.
+    if (auto const cred = peerCred(sock.get()); cred.pid != pid) {
+        throw nix::Error("takeover: process %d answered for process %d", cred.pid, pid);
+    }
+    // Until the sockets come, or systemd gives up on the reload. Not until a
+    // signal: the read below would wait on without a look at the reload.
+    while (!readable(sock.get(), noLimit, reload != nullptr ? reload->reloadFd() : -1)) {
+    }
+    std::array<char, maxEnv> buf{};
+    iovec iov{.iov_base = buf.data(), .iov_len = buf.size()};
+    std::vector<char> control(CMSG_SPACE(sizeof(int) * maxFds));
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.data();
+    msg.msg_controllen = control.size();
+    auto const got = ::recvmsg(sock.get(), &msg, MSG_CMSG_CLOEXEC);
+    for (cmsghdr * cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            fds_.resize((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+            std::memcpy(fds_.data(), CMSG_DATA(cmsg), fds_.size() * sizeof(int));
+        }
+    }
+    if (got <= 0 || fds_.empty()) {
+        throw nix::Error("takeover: process %d did not hand over its sockets", pid);
+    }
+    env_ = std::string_view(buf.data(), static_cast<size_t>(got)).substr(1);
+}
+
+void Predecessor::ready(std::chrono::milliseconds patience)
+{
+    sendFds(sock.get(), readyMsg, {});
+    if (!readable(sock.get(), patience) || receive(sock.get()) != okMsg) {
+        throw nix::Error("takeover: process %d did not let go", pid_);
+    }
+}
+
+auto Predecessor::alive() -> bool
+{
+    return !gone(sock.get());
+}
+
+Detached::Detached()
+{
+    nix::Pipe verdictPipe;
+    verdictPipe.create();
+    // The control process holds the write side: its exit hangs it up.
+    nix::Pipe reloadPipe;
+    reloadPipe.create();
+    char byte = 0;
+    auto const child = ::fork();
+    if (child < 0) {
+        throw nix::SysError("takeover: fork");
+    }
+    if (child > 0) {
+        // systemd's control process. Once it has reaped the child between
+        // them, the kernel has given the daemon to the manager: it says so.
+        verdictPipe.writeSide.close();
+        ::waitpid(child, nullptr, 0);
+        static_cast<void>(::write(reloadPipe.writeSide.get(), &byte, 1));
+        ::_exit(::read(verdictPipe.readSide.get(), &byte, 1) == 1 ? EXIT_SUCCESS : EXIT_FAILURE);
+    }
+    // Only the control process may hold the write side of `reload`.
+    reloadPipe.writeSide.close();
+    // The child between them forks the daemon and leaves.
+    if (::fork() != 0) {
+        ::_exit(EXIT_SUCCESS);
+    }
+    verdict = std::move(verdictPipe.writeSide);
+    reload = std::move(reloadPipe.readSide);
+    // Until the control process has said so, or is gone.
+    static_cast<void>(::read(reload.get(), &byte, 1));
+}
+
+void Detached::ensureReloadWaits() const
+{
+    readable(-1, std::chrono::milliseconds(0), reload.get());
+}
+
+void Detached::report()
+{
+    char const byte = 0;
+    static_cast<void>(::write(verdict.get(), &byte, 1));
+}
+
+} // namespace nixgrpc::takeover
