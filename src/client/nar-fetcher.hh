@@ -227,6 +227,11 @@ inline void demuxNarFrames(Reader & reader, const std::vector<std::shared_ptr<Na
     nix::remote::NarFrame frame;
     bool first = true;
     while (reader.Read(&frame)) {
+        // A fresh stream starts at the NAR's first byte, or the client would
+        // put the rest behind bytes it never had.
+        if (first && offset == 0 && frame.offset() != 0) {
+            throw nix::Error("gRPC FetchNars started at byte %d instead of 0", frame.offset());
+        }
         if (std::exchange(first, false) && offset != 0
             && (frame.offset() != offset || !targets.front()->identify(frame.nar_hash()))) {
             throw NarNotResumed("gRPC FetchNars did not resume at byte %d of the same NAR", offset);
