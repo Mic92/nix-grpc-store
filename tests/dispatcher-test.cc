@@ -1,14 +1,26 @@
 // The Dispatcher driven through the calls its transports make, without gRPC.
 
+#include <algorithm>
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <future>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <ranges>
+#include <stdexcept>
 #include <string>
+#include <unordered_set>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "dispatcher.hh"
+#include "executor.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
 #include "scheduler.hh"
@@ -230,6 +242,29 @@ auto backOnGiverWhileOtherBusy(nix::remote::Done::Reason reason) -> bool
     return back;
 }
 
+// The hold of a build that only its worker's Hello names runs from the Hello.
+void aBuildOnlyItsWorkerNamesIsRevokedAfterTheHold()
+{
+    constexpr double later = 5e3;
+    Farm farm;
+    Session lone;
+    farm.nowMs = later;
+    nix::remote::WorkerMsgs msgs;
+    auto * hel = msgs.add_msgs()->mutable_hello();
+    hel->set_addr("w:1");
+    hel->add_systems("x");
+    hel->set_max_jobs(1);
+    hel->add_running()->set_drv_path("a.drv");
+    farm.disp.workerMsgs(lone.conn, msgs);
+    farm.nowMs = later + nixgrpc::sched::Core::holdMs - 1;
+    farm.disp.tick();
+    assert(lone.revoked.empty());
+    farm.nowMs = later + nixgrpc::sched::Core::holdMs;
+    farm.disp.tick();
+    assert(lone.revoked == std::vector<std::string>{"a.drv"});
+    farm.disp.workerGone(lone.conn);
+}
+
 void aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker()
 {
     assert(backOnGiverWhileOtherBusy(nix::remote::Done::INPUT_UNAVAILABLE));
@@ -315,6 +350,379 @@ void aSchedulerThatHandedOverRevokesNothing()
     }
 }
 
+// A message whose answer cannot be sent fails, and on a lookup thread that
+// ends its client. It has left the queue by then: the client's next message
+// is applied from where it is, and the failed one is not applied again.
+void aMessageThatFailsLeavesTheQueue()
+{
+    constexpr size_t tooLong = 65; // a system this long is answered Unplaceable
+    nixgrpc::Metrics metrics{""};
+    Dispatcher disp{
+        Dispatcher::Config{
+            .defaultSystem = "x",
+            .present = [](const std::vector<std::string> & /*keys*/) -> std::unordered_set<std::string> { return {}; },
+            .lookupThreads = 1,
+            .nowMs = [] -> double { return 0; }},
+        metrics};
+    int answers = 0;
+    std::promise<void> ended;
+    auto const client = disp.connectClient(
+        [&](const nix::remote::SchedMsg & msg) -> bool {
+            answers += msg.has_unplaceable() ? 1 : 0;
+            if (answers == 1) {
+                throw std::runtime_error("the stream is gone");
+            }
+            return true;
+        },
+        [&] -> void { ended.set_value(); });
+    auto const sends = [&](bool lookedUp) -> bool {
+        nix::remote::ClientMsgs msgs;
+        auto * want = msgs.add_msgs()->mutable_want();
+        want->set_drv_path("a.drv");
+        want->set_system(std::string(tooLong, 'x'));
+        if (lookedUp) {
+            want->add_out_keys("a.drv");
+        }
+        try {
+            disp.clientMsgs(client, msgs);
+        } catch (std::runtime_error &) {
+            return false;
+        }
+        return true;
+    };
+    assert(sends(true)); // fails on the lookup thread
+    assert(ended.get_future().wait_for(std::chrono::minutes(1)) == std::future_status::ready);
+    assert(sends(false));
+    assert(answers == 2);
+    disp.clientGone(client);
+}
+
+// A scheduler with a cache to ask looks the Wants of a stream message up on
+// side threads, and the lookups return in any order. One client's messages
+// are applied in the order they came all the same. A Want does not pass an
+// earlier one. A Cancel, which needs no lookup, waits for the earlier Want of
+// its job: applied first it would cancel nothing, and the job would then be
+// placed for a client that no longer follows it.
+void aClientsMessagesAreAppliedInTheirOrder()
+{
+    constexpr std::chrono::minutes bound{1}; // no wait below is without end
+    constexpr uint32_t slots = 4;
+    nixgrpc::Metrics metrics{""};
+    std::mutex mtx;
+    std::condition_variable cond;
+    std::vector<std::string> asked; // of the cache; under mtx, as the next two
+    bool answer = false;            // the cache may answer for first.drv
+    std::vector<std::string> told;  // what the worker was told
+    auto const has = [](const std::vector<std::string> & list, const std::string & item) -> bool {
+        return std::ranges::find(list, item) != list.end();
+    };
+    auto const seen = [&](const std::vector<std::string> & list, const std::string & item) -> bool {
+        std::unique_lock lock(mtx);
+        return cond.wait_for(lock, bound, [&] -> bool { return has(list, item); });
+    };
+    Dispatcher::Worker worker{
+        .send = [&](const nix::remote::SchedCmd & cmd) -> bool {
+            const std::scoped_lock lock(mtx);
+            if (cmd.has_expect()) {
+                told.push_back("expect " + cmd.expect().drv_path());
+            }
+            if (cmd.has_revoke()) {
+                told.push_back("revoke " + cmd.revoke().drv_path());
+            }
+            cond.notify_all();
+            return true;
+        },
+        .abort = [] -> void {},
+        .id = {}};
+    Dispatcher disp{
+        Dispatcher::Config{
+            .defaultSystem = "x",
+            .present = [&](const std::vector<std::string> & keys) -> std::unordered_set<std::string> {
+                std::unique_lock lock(mtx);
+                asked.insert(asked.end(), keys.begin(), keys.end());
+                cond.notify_all();
+                if (has(keys, "first.drv")) {
+                    cond.wait_for(lock, bound, [&] -> bool { return answer; });
+                }
+                return {};
+            },
+            .lookupThreads = 2,
+            .nowMs = [] -> double { return 0; }},
+        metrics};
+    {
+        nix::remote::WorkerMsgs msgs;
+        auto * hel = msgs.add_msgs()->mutable_hello();
+        hel->set_addr("w:1");
+        hel->add_systems("x");
+        hel->set_max_jobs(slots);
+        disp.workerMsgs(worker, msgs);
+    }
+    auto const quiet = [](const nix::remote::SchedMsg & /*msg*/) -> bool { return true; };
+    auto const client = disp.connectClient(quiet, [] -> void {});
+    auto const other = disp.connectClient(quiet, [] -> void {});
+    // The cache key of a Want is its name.
+    auto const wants = [&](const Dispatcher::ClientPtr & from, const std::string & drv) -> void {
+        nix::remote::ClientMsgs msgs;
+        auto * want = msgs.add_msgs()->mutable_want();
+        want->set_drv_path(drv);
+        want->set_system("x");
+        want->add_out_keys(drv);
+        disp.clientMsgs(from, msgs);
+    };
+
+    wants(client, "first.drv"); // its lookup waits for `answer`
+    assert(seen(asked, "first.drv"));
+    wants(client, "second.drv"); // its lookup returns at once
+    // The one free lookup thread comes to this when it is done with second.drv.
+    wants(other, "marker.drv");
+    assert(seen(asked, "marker.drv"));
+    {
+        nix::remote::ClientMsgs msgs; // needs no lookup
+        msgs.add_msgs()->mutable_cancel()->set_drv_path("first.drv");
+        disp.clientMsgs(client, msgs);
+    }
+    {
+        const std::scoped_lock lock(mtx);
+        assert(!has(told, "expect second.drv"));
+        answer = true;
+    }
+    cond.notify_all();
+    wants(client, "last.drv");
+    assert(seen(told, "expect last.drv"));
+    {
+        const std::scoped_lock lock(mtx);
+        std::erase(told, "expect marker.drv");
+        assert((told == std::vector<std::string>{"expect first.drv", "expect second.drv", "revoke first.drv", "expect last.drv"}));
+    }
+    disp.clientGone(client);
+    disp.clientGone(other);
+    disp.workerGone(worker);
+}
+
+// The client's executor and a scheduler that does not keep one client's
+// messages in order, joined as the client joins them. Such a scheduler
+// applies a stream message without a Want before it reads the next one, but
+// two messages with Wants in either order: here the test applies the later
+// first. A job that bounced while a more urgent one took its thread is
+// cancelled and wanted again in the next message; that Want must not be
+// applied before the Cancel, or the job is left wanted without an entry.
+void aCancelIsNotPassedByALaterWant()
+{
+    using nixgrpc::exec::Executor;
+    using nixgrpc::exec::JobId;
+    Farm farm;
+    std::map<std::string, uint64_t> ids; // the assignment of each Expect
+    Dispatcher::Worker only{
+        .send = [&](const nix::remote::SchedCmd & cmd) -> bool {
+            if (cmd.has_expect()) {
+                ids[cmd.expect().drv_path()] = cmd.expect().assign_id();
+            }
+            return true;
+        },
+        .abort = [] -> void {},
+        .id = {}};
+    farm.hello(only, "w:1");
+
+    Executor exe({.threads = 2, .rescheduleRetries = Executor::defaultRescheduleRetries, .keepGoing = true});
+    const std::vector<std::string> names{"other.drv", "slow.drv", "urgent.drv"};
+    auto const other = exe.add(5, {});
+    auto const slow = exe.add(1, {});
+    std::vector<nix::remote::Assigned> inbox;
+    auto const client = farm.disp.connectClient(
+        [&](const nix::remote::SchedMsg & msg) -> bool {
+            if (msg.has_assigned()) {
+                inbox.push_back(msg.assigned());
+            }
+            return true;
+        },
+        [] -> void {});
+    auto const answers = [&] -> void {
+        for (auto const & asg : std::exchange(inbox, {})) {
+            for (JobId jid = 0; jid < names.size(); jid++) {
+                if (names.at(jid) == asg.drv_path()) {
+                    exe.onAssigned(jid, {.addr = asg.worker_addr(), .assignId = asg.assign_id(), .system = {}});
+                }
+            }
+        }
+    };
+    auto const apply = [&](const nix::remote::ClientMsgs & msgs) -> void {
+        farm.disp.clientMsgs(client, msgs);
+        answers();
+    };
+    // One stream message per batch; those with Wants wait in `late`. As the
+    // client, a flush takes two batches (Cancels, then Wants); none is left.
+    std::vector<nix::remote::ClientMsgs> late;
+    auto const flush = [&] -> void {
+        for (int call = 0; call < 2; call++) {
+            auto const part = exe.takeBatch();
+            nix::remote::ClientMsgs msgs;
+            for (auto const jid : part.cancels) {
+                msgs.add_msgs()->mutable_cancel()->set_drv_path(names.at(jid));
+            }
+            for (auto const jid : part.wants) {
+                auto * want = msgs.add_msgs()->mutable_want();
+                want->set_drv_path(names.at(jid));
+                want->set_system("x");
+            }
+            if (part.wants.empty()) {
+                apply(msgs);
+            } else {
+                late.push_back(msgs);
+            }
+        }
+        auto const rest = exe.takeBatch();
+        assert(rest.wants.empty() && rest.cancels.empty());
+    };
+    auto const applyLate = [&] -> void {
+        for (auto const & msgs : std::views::reverse(late)) {
+            apply(msgs);
+        }
+        late.clear();
+    };
+    auto const ends = [&](const std::string & drv, nix::remote::Done::Outcome outcome) -> void {
+        nix::remote::WorkerMsgs msgs;
+        auto * done = msgs.add_msgs()->mutable_done();
+        done->set_drv_path(drv);
+        done->set_assign_id(ids.at(drv));
+        done->set_outcome(outcome);
+        farm.disp.workerMsgs(only, msgs);
+        answers();
+    };
+
+    exe.connected();
+    flush();
+    applyLate(); // other and slow are placed
+    assert(exe.next() && exe.next());
+    farm.want("q1.drv"); // another client's builds wait for a slot
+    farm.want("q2.drv");
+    exe.add(3, {}); // urgent
+    // slow's stream breaks: the worker ends the build, the slot goes on.
+    ends("slow.drv", nix::remote::Done::CANCELLED);
+    exe.bounced(slow, nixgrpc::exec::Clock::now());
+    flush(); // the urgent job takes the free thread
+    ends("other.drv", nix::remote::Done::BUILT);
+    exe.finished(other, true);
+    flush(); // a thread is free for slow again
+    applyLate();
+    ends("q1.drv", nix::remote::Done::BUILT);
+    ends("q2.drv", nix::remote::Done::BUILT);
+    for (int round = 0; round < 4; round++) {
+        auto const work = exe.next();
+        if (!work) {
+            break;
+        }
+        ends(names.at(work->first), nix::remote::Done::BUILT);
+        exe.finished(work->first, true);
+        flush();
+        applyLate();
+    }
+    const auto * done = std::get_if<nixgrpc::exec::state::Done>(&exe.at(slow));
+    assert(done != nullptr && done->succeeded);
+    farm.disp.clientGone(client);
+    farm.disp.workerGone(only);
+}
+
+// A client that leaves sends its Cancels and ends its stream. A Cancel that
+// still waits behind the lookup of an earlier message when the stream ends
+// revokes its build then, not when the hold of a client that left ends.
+void aCancelBehindALookupCountsWhenTheStreamEnds()
+{
+    constexpr std::chrono::minutes bound{1}; // no wait below is without end
+    nixgrpc::Metrics metrics{""};
+    std::mutex mtx;
+    std::condition_variable cond;
+    std::vector<std::string> asked; // of the cache; under mtx, as the next two
+    bool answer = false;            // the cache may answer for gate.drv
+    std::vector<std::string> told;  // what the worker was told
+    auto const has = [](const std::vector<std::string> & list, const std::string & item) -> bool {
+        return std::ranges::find(list, item) != list.end();
+    };
+    auto const seen = [&](const std::vector<std::string> & list, const std::string & item) -> bool {
+        std::unique_lock lock(mtx);
+        return cond.wait_for(lock, bound, [&] -> bool { return has(list, item); });
+    };
+    auto const revoked = [&] -> bool {
+        const std::scoped_lock lock(mtx);
+        return has(told, "revoke run.drv");
+    };
+    Dispatcher::Worker worker{
+        .send = [&](const nix::remote::SchedCmd & cmd) -> bool {
+            const std::scoped_lock lock(mtx);
+            if (cmd.has_expect()) {
+                told.push_back("expect " + cmd.expect().drv_path());
+            }
+            if (cmd.has_revoke()) {
+                told.push_back("revoke " + cmd.revoke().drv_path());
+            }
+            cond.notify_all();
+            return true;
+        },
+        .abort = [] -> void {},
+        .id = {}};
+    Dispatcher disp{
+        Dispatcher::Config{
+            .defaultSystem = "x",
+            .present = [&](const std::vector<std::string> & keys) -> std::unordered_set<std::string> {
+                std::unique_lock lock(mtx);
+                asked.insert(asked.end(), keys.begin(), keys.end());
+                cond.notify_all();
+                if (has(keys, "gate.drv")) {
+                    cond.wait_for(lock, bound, [&] -> bool { return answer; });
+                }
+                return {};
+            },
+            .lookupThreads = 1,
+            .nowMs = [] -> double { return 0; }},
+        metrics};
+    {
+        nix::remote::WorkerMsgs msgs;
+        auto * hel = msgs.add_msgs()->mutable_hello();
+        hel->set_addr("w:1");
+        hel->add_systems("x");
+        hel->set_max_jobs(2);
+        disp.workerMsgs(worker, msgs);
+    }
+    auto const quiet = [](const nix::remote::SchedMsg & /*msg*/) -> bool { return true; };
+    auto const client = disp.connectClient(quiet, [] -> void {});
+    auto const other = disp.connectClient(quiet, [] -> void {});
+    // The cache key of a Want is its name.
+    auto const wants = [&](const Dispatcher::ClientPtr & from, const std::string & drv) -> void {
+        nix::remote::ClientMsgs msgs;
+        auto * want = msgs.add_msgs()->mutable_want();
+        want->set_drv_path(drv);
+        want->set_system("x");
+        want->add_out_keys(drv);
+        disp.clientMsgs(from, msgs);
+    };
+
+    wants(client, "run.drv"); // placed: the build the client will cancel
+    assert(seen(told, "expect run.drv"));
+    wants(client, "gate.drv"); // its lookup waits for `answer`
+    assert(seen(asked, "gate.drv"));
+    {
+        nix::remote::ClientMsgs msgs; // needs no lookup, waits behind gate.drv
+        msgs.add_msgs()->mutable_cancel()->set_drv_path("run.drv");
+        disp.clientMsgs(client, msgs);
+    }
+    assert(!revoked());
+    disp.clientGone(client); // the stream ends, as after WritesDone
+    assert(revoked());
+    {
+        const std::scoped_lock lock(mtx);
+        answer = true;
+    }
+    cond.notify_all();
+    // The one lookup thread comes to this when it is done with gate.drv.
+    wants(other, "marker.drv");
+    assert(seen(told, "expect marker.drv"));
+    {
+        const std::scoped_lock lock(mtx);
+        assert(!has(told, "expect gate.drv"));
+    }
+    disp.clientGone(other);
+    disp.workerGone(worker);
+}
+
 } // namespace
 
 auto main() -> int
@@ -325,11 +733,16 @@ try {
     aClientThatCannotReachItsWorkerIsSentElsewhere();
     aWorkerThatRestedGetsItsDerivationBack();
     aFailingWorkerIsRested();
+    aBuildOnlyItsWorkerNamesIsRevokedAfterTheHold();
     aBuildGivenBackForAFailureOfItsWorkerWaitsForTheOther();
     aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker();
     loopbackWorkerMayAnswerACommand();
     endOfADroppedSessionKeepsTheNewOne();
     dropPlacesItsWorkElsewhere();
+    aMessageThatFailsLeavesTheQueue();
+    aClientsMessagesAreAppliedInTheirOrder();
+    aCancelIsNotPassedByALaterWant();
+    aCancelBehindALookupCountsWhenTheStreamEnds();
     return 0;
 } catch (std::exception &) {
     return 1;

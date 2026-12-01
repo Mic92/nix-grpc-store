@@ -120,6 +120,7 @@ auto Builder::admit(const std::string & drvPath) -> std::optional<Admission>
     Admission adm{.shared = ent.shared, .assignId = ent.assignId, .attach = ent.running};
     ent.claimed = true;
     ent.running = true;
+    ent.shared->kept = true;
     return adm;
 }
 
