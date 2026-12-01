@@ -12,6 +12,7 @@
 
 #include <grpcpp/support/status.h>
 
+#include "executor.hh"
 #include "retry-pause.hh"
 
 namespace nixgrpc {
@@ -76,6 +77,71 @@ inline auto goneAway(const grpc::Status & status) -> bool
 inline auto streamBroken(const grpc::Status & status) -> bool
 {
     return !credentialsFailed(status) && status.error_message().contains("Stream removed");
+}
+
+// The worker a build was assigned to does not hold it: the balancer could
+// not connect to it, or it answered that it does not expect the drv (also
+// from another worker, when the balancer routed past an unhealthy one).
+inline auto notTaken(const grpc::Status & status) -> bool
+{
+    auto const & msg = status.error_message();
+    switch (status.error_code()) {
+    case grpc::StatusCode::FAILED_PRECONDITION:
+        return true;
+    case grpc::StatusCode::UNAVAILABLE:
+        return msg.contains("connection failure") || msg.contains("connection timeout");
+    default:
+        return false;
+    }
+}
+
+// How a BuildDerivation to the assigned worker that ended with `status`
+// bounces its job (one buildAssigned bounces on).
+inline auto bounceOf(const grpc::Status & status) -> exec::Bounce
+{
+    return {.refused = status.error_code() == grpc::StatusCode::UNAVAILABLE || notTaken(status),
+            .left = notTaken(status) || goneAway(status)};
+}
+
+// What a call to the worker a build was assigned to may end with when that
+// worker went away or would not take the call: the build goes to the
+// scheduler again. The codes buildAssigned bounces a BuildDerivation on.
+inline auto workerLeft(const grpc::Status & status) -> bool
+{
+    if (credentialsFailed(status)) {
+        return false;
+    }
+    switch (status.error_code()) {
+    case grpc::StatusCode::FAILED_PRECONDITION:
+    case grpc::StatusCode::ABORTED:
+    case grpc::StatusCode::UNAVAILABLE:
+    case grpc::StatusCode::CANCELLED:
+    case grpc::StatusCode::UNKNOWN:
+    case grpc::StatusCode::INTERNAL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Runs `upload`, the upload of a build's inputs to its assigned worker,
+// which throws a `Failed` holding the call's `status` when the call fails.
+// Returns the status of a failure by which the worker left (workerLeft), so
+// the caller hands the build back as after the same answer to
+// BuildDerivation, and OK after an upload that went through. Any other
+// failure fails the build.
+template<typename Failed, typename Upload>
+auto uploadOrLeft(const Upload & upload) -> grpc::Status
+{
+    try {
+        upload();
+    } catch (const Failed & failed) {
+        if (!workerLeft(failed.status)) {
+            throw;
+        }
+        return failed.status;
+    }
+    return grpc::Status::OK;
 }
 
 // The pauses of one retry loop, under a deadline.

@@ -162,11 +162,11 @@ auto GrpcStore::connectHint(const std::string & msg) const -> std::string
   return more.empty() ? "" : "\nhint:" + more;
 }
 
-auto GrpcStore::statusError(const grpc::Status & status, const char * opName) const -> Error
+auto GrpcStore::statusError(const grpc::Status & status, const char * opName) const -> GrpcStatusError
 {
   if (auto const detail = nixgrpc::credentialsFailed(status)) {
     // NOLINTNEXTLINE(modernize-return-braced-init-list): Error ctor is explicit
-    return Error("gRPC %s on '%s' failed: %s", opName, config->authority.to_string(), *detail);
+    return GrpcStatusError(status, "gRPC %s on '%s' failed: %s", opName, config->authority.to_string(), *detail);
   }
   std::string hint;
   auto const code = status.error_code();
@@ -179,8 +179,8 @@ auto GrpcStore::statusError(const grpc::Status & status, const char * opName) co
            "$XDG_DATA_HOME/nix-grpc-store or /var/lib/nix-grpc-store.";
   }
   // NOLINTNEXTLINE(modernize-return-braced-init-list): Error ctor is explicit
-  return Error("gRPC %s on '%s' failed: %s%s", opName, config->authority.to_string(),
-               status.error_message(), hint);
+  return GrpcStatusError(status, "gRPC %s on '%s' failed: %s%s", opName, config->authority.to_string(),
+                         status.error_message(), hint);
 }
 
 auto GrpcStore::isTrustedClient() -> std::optional<TrustedFlag> {
