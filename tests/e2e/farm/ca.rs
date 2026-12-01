@@ -45,6 +45,81 @@ fn build_ca(attr: &str, tag: &str) -> Out {
     )
 }
 
+/// The output path STORE has a realisation for, of ca.nix's `attr` for
+/// `tag`. Nothing is built for this: a missing one fails.
+fn realised(attr: &str, tag: &str) -> String {
+    let info = succeed(
+        CLIENT,
+        &[
+            "env",
+            "NIX_CONFIG=extra-experimental-features = ca-derivations",
+            "nix",
+            "store",
+            "build-trace",
+            "info",
+            "--store",
+            STORE,
+            "-f",
+            EXPR,
+            attr,
+            "--argstr",
+            "tag",
+            tag,
+        ],
+    );
+    info.split_whitespace().last().unwrap_or_default().to_string()
+}
+
+fn content(path: &str) -> String {
+    succeed(CLIENT, &["nix", "store", "cat", "--store", STORE, path])
+        .trim()
+        .to_string()
+}
+
+/// The client resolves `b`, on the floating `a`, and the farm builds both;
+/// the client's store records the realisations of both.
+#[test]
+fn a_floating_derivation_on_another_is_resolved_by_the_client() {
+    farm_ready();
+    // The farm's own planner needs output paths before the build.
+    write_file(CLIENT, EXPR, include_str!("../ca.nix"));
+    let planned = run_t(
+        CLIENT,
+        &[
+            "env",
+            "NIX_CONFIG=extra-experimental-features = ca-derivations",
+            "nix",
+            "build",
+            "--store",
+            &envoy(),
+            "--eval-store",
+            STORE,
+            "-f",
+            EXPR,
+            "a",
+            "--argstr",
+            "tag",
+            "planned",
+        ],
+        300,
+    );
+    assert_ne!(planned.code, 0, "{}", planned.combined());
+    assert!(
+        planned
+            .combined()
+            .contains("needs statically known input and output paths"),
+        "{}",
+        planned.combined()
+    );
+
+    let o = build_ca("b", "fb");
+    assert_eq!(o.code, 0, "{}", o.combined());
+    let out = o.stdout.trim();
+    assert_eq!(content(out), "b-a-fb");
+    assert_eq!(realised("b", "fb"), out);
+    assert_eq!(content(&realised("a", "fb")), "a-fb");
+}
+
 /// The farm builds the floating, text-hashed producer, the floating
 /// derivation it outputs, and the derivation that reads that one's output,
 /// each resolved by the client.

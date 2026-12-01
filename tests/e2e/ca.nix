@@ -12,6 +12,9 @@ let
   };
 in
 rec {
+  # b reads the output of a, both floating.
+  a = ca "ca-a-${tag}" "echo a-${tag} > $out";
+  b = ca "ca-b-${tag}" "read x < ${a}; echo b-$x > $out";
   # dynamic reads the output of inner, the floating derivation that the
   # text-hashed producer outputs byte for byte.
   inner = ca "ca-inner-${tag}" "echo inner-${tag} > $out";
