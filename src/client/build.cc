@@ -126,6 +126,8 @@ auto GrpcStore::tryBuildDerivation(const remote::BuildDerivationRequest & reques
     missingInput.assign(found->second.data(), found->second.size());
   }
   bounce = nixgrpc::bounceOf(status, nixgrpc::answered(call.ctx()));
+  // The worker had the call if it sent the build's log on it.
+  bounce.took = bounce.held && act.opened();
   return status;
 }
 
