@@ -56,7 +56,8 @@ void applyNotifyEnv(std::string_view env)
         auto const line = env.substr(0, end);
         env.remove_prefix(std::min(end + 1, env.size()));
         auto const sep = line.find('=');
-        if (std::ranges::find(notifyVars, line.substr(0, sep)) == notifyVars.end()) {
+        // A line without '=' sets nothing.
+        if (sep == std::string_view::npos || std::ranges::find(notifyVars, line.substr(0, sep)) == notifyVars.end()) {
             continue;
         }
         // NOLINTNEXTLINE(concurrency-mt-unsafe): before any thread starts.
