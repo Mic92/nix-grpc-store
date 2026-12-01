@@ -16,6 +16,8 @@
 // Not standalone: needs signals.hh first, so keep it in a block of its own.
 #include <nix/util/signals-impl.hh> // IWYU pragma: keep
 
+#include "bounce.hh"
+#include "build-answer.hh"
 #include "channel.hh"
 #include "nix_remote.grpc.pb.h"
 #include "nix_remote.pb.h"
@@ -150,6 +152,62 @@ void interruptRacingTheEndOfACallIsHarmless()
     nix::setInterrupted(false);
 }
 
+// A worker whose BuildDerivation answers `answer`, in a code a cut call
+// also ends with; marked as main.cc marks its answers, unless `marks` is off.
+class Answers final : public nix::remote::NixRemote::Service
+{
+public:
+    bool marks = false;
+    grpc::Status answer;
+
+    auto BuildDerivation(grpc::ServerContext * ctx, const nix::remote::BuildDerivationRequest * /*request*/,
+                         grpc::ServerWriter<nix::remote::BuildDerivationChunk> * /*writer*/) -> grpc::Status override
+    {
+        if (marks) {
+            nixgrpc::markAnswered(*ctx);
+        }
+        return answer;
+    }
+};
+
+// The client reads the worker's mark off the ended call (build-answer.hh),
+// and a marked answer is no cut: refused if UNAVAILABLE (bounce.hh).
+void theWorkersMarkReachesTheClient()
+{
+    Answers service;
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service);
+    auto const server = builder.BuildAndStart();
+    assert(server);
+    auto const stub = nix::remote::NixRemote::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials()));
+    for (auto const & answer :
+         {grpc::Status{grpc::StatusCode::INTERNAL, "node: corrupt shared result"},
+          grpc::Status{grpc::StatusCode::UNAVAILABLE, "node: worker shutting down: cannot fetch: Stream removed"}}) {
+        for (bool const marks : {true, false}) {
+            service.answer = answer;
+            service.marks = marks;
+            grpc::ClientContext ctx;
+            nix::remote::BuildDerivationRequest const request;
+            auto reader = stub->BuildDerivation(&ctx, request);
+            nix::remote::BuildDerivationChunk chunk;
+            while (reader->Read(&chunk)) {
+            }
+            auto const status = reader->Finish();
+            assert(status.error_code() == answer.error_code());
+            assert(nixgrpc::answered(ctx) == marks);
+            auto const bounce = nixgrpc::bounceOf(status, ctx);
+            // Unmarked, as from a worker that predates the mark: its words
+            // read as a cut.
+            assert(bounce.cut == !marks);
+            assert(bounce.refused == (marks && answer.error_code() == grpc::StatusCode::UNAVAILABLE));
+        }
+    }
+    server->Shutdown();
+}
+
 } // namespace
 
 auto main() -> int
@@ -158,6 +216,7 @@ try {
     startingAfterInterruptThrows();
     interruptRunsTheFunctionOfACallMadeWithOne();
     interruptRacingTheEndOfACallIsHarmless();
+    theWorkersMarkReachesTheClient();
     return 0;
 } catch (...) {
     return 1;
