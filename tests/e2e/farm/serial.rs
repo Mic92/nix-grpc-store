@@ -457,7 +457,7 @@ fn a_builder_serves_the_build_the_cache_published() {
         &["systemd-run", "--unit", "twice-local", "nix-store", "--realise", &drv],
     );
     wait_until_succeeds(winner, BUILDER, 60);
-    run_t(winner, &["pkill", "-f", "read -t [9]0 x"], 60);
+    run_t(winner, &["pkill", "-f", SLOW_BUILD], 60);
     wait_until_succeeds(winner, &["sh", "-c", "! systemctl is-active twice-local"], 60);
     let mut eval = vec!["nix", "eval", "--raw"];
     eval.extend_from_slice(&args);
@@ -466,7 +466,7 @@ fn a_builder_serves_the_build_the_cache_published() {
     let push = format!("{} {out}", env("NGS_NIKS3_PUSH"));
     succeed(winner, &["sh", "-c", &push]);
 
-    run_t(loser, &["pkill", "-f", "read -t [9]0 x"], 60);
+    run_t(loser, &["pkill", "-f", SLOW_BUILD], 60);
     wait_unit_done("twice", 120);
     assert_unit_success("twice");
     let hash = |w| succeed(w, &["nix-store", "--query", "--hash", &out]);
@@ -674,7 +674,7 @@ fn a_deploy_mid_build_drains_and_the_new_generation_takes_over() {
     }
     succeed(busy, BUILDER);
     build(&envoy(), "during-drain", &[]);
-    succeed(busy, &["pkill", "-f", "read -t [9]0 x"]);
+    succeed(busy, &["pkill", "-f", SLOW_BUILD]);
     wait_unit_done("sw", 90);
     assert_unit_success("sw");
     wait_until_succeeds(
