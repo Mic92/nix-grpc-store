@@ -381,10 +381,19 @@ Detached::Detached()
     if (child > 0) {
         // systemd's control process. Once it has reaped the child between
         // them, the kernel has given the daemon to the manager: it says so.
+        // A signal does not end its waits: only the daemon's verdict, or
+        // systemd's SIGKILL, ends the reload.
         verdictPipe.writeSide.close();
-        ::waitpid(child, nullptr, 0);
+        while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
+        }
         static_cast<void>(::write(reloadPipe.writeSide.get(), &byte, 1));
-        ::_exit(::read(verdictPipe.readSide.get(), &byte, 1) == 1 ? EXIT_SUCCESS : EXIT_FAILURE);
+        for (;;) {
+            auto const len = ::read(verdictPipe.readSide.get(), &byte, 1);
+            if (len < 0 && errno == EINTR) {
+                continue;
+            }
+            ::_exit(len == 1 ? EXIT_SUCCESS : EXIT_FAILURE);
+        }
     }
     // Only the control process may hold the write side of `reload`.
     reloadPipe.writeSide.close();
