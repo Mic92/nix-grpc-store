@@ -397,24 +397,20 @@ void noTakeoverFromAProcessThatOffersNone()
     assert(refused);
 }
 
-// A main process that makes no offer, as one started before takeovers
-// existed, gets what a reload gave it then: SIGTERM, and the reload succeeds.
-void aMainProcessWithoutAnOfferIsToldToDrain()
+// A reload's successor that takes over from main process `old`, as main()
+// does: it leaves without a report if that fails.
+auto reloadFrom(pid_t old) -> pid_t
 {
-    nix::Pipe hold; // never written: the old process waits for its signal
-    hold.create();
-    auto const old = spawn([&] -> bool {
-        char byte = 0;
-        (void) ::read(hold.readSide.get(), &byte, 1);
-        return false;
+    return spawn([old] -> bool {
+        Detached detached; // returns in the daemon only
+        try {
+            Predecessor const pred(old, &detached);
+        } catch (nix::Error &) {
+            ::_exit(1);
+        }
+        detached.report();
+        ::_exit(0);
     });
-    auto const reload = spawn([&] -> bool {
-        Detached detached;
-        ::_exit(nixgrpc::takeover::takeOverOrDrain(old, detached) ? 1 : 0);
-    });
-    assert(exitStatus(reload) == 0);
-    auto const status = endOf(old);
-    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
 }
 
 // A process that takes takeover.cc's name for the offer of process `pid`,
@@ -457,9 +453,8 @@ void noTakeoverFromAnImpostor()
     assert(exitStatus(impostor) == 0);
 }
 
-// Only a main process without an offer is told to drain. A takeover that
-// fails otherwise, as one an impostor answers, fails the reload, and the
-// process named gets no signal: it ends by ours.
+// A takeover that fails, as one an impostor answers, fails the reload, and
+// the process named gets no signal: it ends by ours.
 void aTakeoverThatFailsOtherwiseSignalsNobody()
 {
     nix::Pipe hold; // never written: the old process waits for a signal
@@ -470,11 +465,7 @@ void aTakeoverThatFailsOtherwiseSignalsNobody()
         return false;
     });
     auto const impostor = impostorOf(old);
-    auto const reload = spawn([&] -> bool {
-        Detached detached;
-        ::_exit(nixgrpc::takeover::takeOverOrDrain(old, detached) ? 1 : 0);
-    });
-    assert(exitStatus(reload) == 1);
+    assert(exitStatus(reloadFrom(old)) == 1);
     assert(exitStatus(impostor) == 0);
     ::kill(old, SIGKILL);
     auto const status = endOf(old);
@@ -811,7 +802,6 @@ auto main() -> int
     aSuccessorThatDoesNotServeGivesTheNodeBack();
     aRejectedSuccessorDoesNotTakeOver();
     noTakeoverFromAProcessThatOffersNone();
-    aMainProcessWithoutAnOfferIsToldToDrain();
     noTakeoverFromAnImpostor();
     aTakeoverThatFailsOtherwiseSignalsNobody();
     theReloadFailsIfTheDaemonReportsNothing();
