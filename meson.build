@@ -359,12 +359,13 @@ if build_server
     cpp_args : ['-UNDEBUG'],
   ))
 
-  test('local-store', executable('local-store-test',
+  local_store_test = executable('local-store-test',
     sources : ['tests/local-store-test.cc', gen],
     include_directories : [gen_inc, src_inc, include_directories('src/daemon')],
     dependencies : common_deps + [nix_store_dep, nix_util_dep],
     cpp_args : nix_compat_args + ['-UNDEBUG'],
-  ))
+  )
+  test('local-store', local_store_test)
 
   test('tunnel', executable('tunnel-test',
     sources : ['tests/tunnel-test.cc', 'src/daemon/tunnel.cc', 'src/daemon/tunnels.cc'],
@@ -448,6 +449,9 @@ if build_server
   test('testdaemon', python, args : ['-B', files('tests/testdaemon-test.py')], timeout : 60)
   # The build that only a vanished client wanted ends, and is not placed again.
   test('client-gone', python, args : ['-B', files('tests/client-gone-test.py'), daemon_exe], timeout : 360)
+  # A placement nobody claims whose outputs the node's store has is settled
+  # from that store by the daemon's own thread, while its client still waits.
+  test('built-here', python, args : ['-B', files('tests/built-here-test.py'), daemon_exe, local_store_test], timeout : 120)
   # A client waiting on its Schedule stream notices a partition by its own
   # pings, which get it no GOAWAY too_many_pings, and a store query they cut
   # off is asked again.
