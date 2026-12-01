@@ -79,6 +79,48 @@ inline auto streamBroken(const grpc::Status & status) -> bool
     return !credentialsFailed(status) && status.error_message().contains("Stream removed");
 }
 
+// What a call to the worker a build was assigned to may end with when that
+// worker went away or would not take the call: the build goes to the
+// scheduler again. The codes buildAssigned bounces a BuildDerivation on.
+inline auto workerLeft(const grpc::Status & status) -> bool
+{
+    if (credentialsFailed(status)) {
+        return false;
+    }
+    switch (status.error_code()) {
+    case grpc::StatusCode::FAILED_PRECONDITION:
+    case grpc::StatusCode::ABORTED:
+    case grpc::StatusCode::UNAVAILABLE:
+    case grpc::StatusCode::CANCELLED:
+    case grpc::StatusCode::UNKNOWN:
+    case grpc::StatusCode::INTERNAL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Runs `upload`, the upload of a build's inputs to its assigned worker,
+// which throws a `Failed` holding the call's `status` when the call fails.
+// Returns the status of a failure that reads as a lost connection to the
+// worker (goneAway, streamBroken), so the caller hands the build back, and
+// OK after an upload that went through. Any other failure is the worker's
+// answer, or our own, and fails the build: an upload's answers are not
+// marked (build-answer.hh), so only the connection tells.
+template<typename Failed, typename Upload>
+auto uploadOrLeft(const Upload & upload) -> grpc::Status
+{
+    try {
+        upload();
+    } catch (const Failed & failed) {
+        if (!goneAway(failed.status) && !streamBroken(failed.status)) {
+            throw;
+        }
+        return failed.status;
+    }
+    return grpc::Status::OK;
+}
+
 // The pauses of one retry loop, under a budget counted from its first
 // failure: a call cut off late still gets the whole budget.
 class Backoff
