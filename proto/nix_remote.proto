@@ -295,6 +295,9 @@ message Expect {
 
 message Revoke {
   string drv_path = 1;
+  // From a scheduler handing over: end the build only once no call waits
+  // for it. Older builders ignore it and end the build at once.
+  bool once_uncalled = 2;
 }
 
 message SchedCmd {

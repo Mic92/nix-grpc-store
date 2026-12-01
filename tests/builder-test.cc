@@ -45,6 +45,16 @@ auto expectOf(uint64_t assignId) -> nix::remote::Expect
     return exp;
 }
 
+// A Revoke of a.drv: from a scheduler handing over if `onceUncalled`,
+// otherwise outright.
+auto revokeOf(bool onceUncalled) -> nix::remote::Revoke
+{
+    nix::remote::Revoke rev;
+    rev.set_drv_path("a.drv");
+    rev.set_once_uncalled(onceUncalled);
+    return rev;
+}
+
 // The scheduler tells the worker and the client at the same time, on two
 // streams. The client's call may be the first to arrive.
 auto earlyCallWaits() -> bool
@@ -82,8 +92,84 @@ auto aBrokenCallEndsNoBuild() -> bool
     return second && second->attach && !first->shared->uncalled(true);
 }
 
+// A scheduler handing over revokes a build once no call waits for it
+// (Revoke.once_uncalled): a kept build then ends when its caller is gone, and
+// not while it waits.
+auto aRevokeOnceUncalledMarksAKeptBuild() -> bool
+{
+    nixgrpc::Metrics metrics{""};
+    Builder builder({.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 1}, metrics);
+    builder.onExpect(expectOf(1));
+    auto const first = builder.admit("a.drv");
+    if (!first || first->shared->uncalled(true)) {
+        return false;
+    }
+    builder.onRevoke(revokeOf(true));
+    auto const & shared = *first->shared;
+    return !shared.revoked && shared.revokeOnceUncalled && !shared.uncalled(false) && shared.uncalled(true);
+}
+
+// The owner's cancel poll that ends such a build uncalled marks it so.
+auto anEndUncalledIsMarked() -> bool
+{
+    nixgrpc::Metrics metrics{""};
+    Builder builder({.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 1}, metrics);
+    builder.onExpect(expectOf(1));
+    auto const first = builder.admit("a.drv");
+    if (!first) {
+        return false;
+    }
+    builder.onRevoke(revokeOf(true));
+    auto & shared = *first->shared;
+    return !shared.endsUncalled(false) && !shared.endedUncalled && shared.endsUncalled(true) && shared.endedUncalled;
+}
+
+// A running build revoked once uncalled, outright, or both, ends cancelled;
+// one revoke ended it, counted once however it came, and a build no revoke
+// ended counts none. Only an outright one tells its caller it was superseded.
+auto revokedEndsCountOnce() -> bool
+{
+    for (bool const onceUncalled : {false, true}) {
+        for (bool const outright : {false, true}) {
+            nixgrpc::Metrics metrics{""};
+            Builder builder({.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 1}, metrics);
+            builder.onExpect(expectOf(1));
+            auto const owner = builder.admit("a.drv");
+            if (!owner) {
+                return false;
+            }
+            if (onceUncalled) {
+                builder.onRevoke(revokeOf(true));
+            }
+            static_cast<void>(owner->shared->endsUncalled(true));
+            if (outright) {
+                builder.onRevoke(revokeOf(false));
+            }
+            builder.finished("a.drv", nix::remote::Done::CANCELLED, {}, {});
+            bool const superseded = builder.endedCancelled(*owner->shared, "a.drv");
+            double const want = onceUncalled || outright ? 1 : 0;
+            if (metrics.eventCounter("revoked").Value() != want || superseded != outright) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 auto run() -> int
 {
+    if (!aRevokeOnceUncalledMarksAKeptBuild()) {
+        std::println("FAIL a revoke once uncalled does not mark a kept build to end once uncalled");
+        return EXIT_FAILURE;
+    }
+    if (!anEndUncalledIsMarked()) {
+        std::println("FAIL a build ended uncalled after a revoke once uncalled is not marked so");
+        return EXIT_FAILURE;
+    }
+    if (!revokedEndsCountOnce()) {
+        std::println("FAIL a revoked build is not counted once as revoked");
+        return EXIT_FAILURE;
+    }
     if (!aBrokenCallEndsNoBuild()) {
         std::println("FAIL a broken call ends the build of a caller that does not cancel at the scheduler");
         return EXIT_FAILURE;

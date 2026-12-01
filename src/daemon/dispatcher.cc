@@ -108,12 +108,11 @@ void Dispatcher::tickLocked()
         dispatchLocked();
         placeabilityChangedLocked();
     }
-    // A scheduler that handed its clients over lets their builds run on:
-    // each call still waits at its builder, which ends a build nobody calls.
-    if (!lettingGo) {
-        for (const auto & [wid, drvPath] : revokes) {
-            revokeOn(wid, drvPath);
-        }
+    for (const auto & [wid, drvPath] : revokes) {
+        // A scheduler handing over sent its clients to the new one, and one
+        // that follows its build still waits on the call it made here: such a
+        // build runs on until that call is gone.
+        revokeOn(wid, drvPath, lettingGo);
     }
     if (core.wake(nowMs())) {
         membershipChangedLocked();
@@ -492,11 +491,12 @@ void Dispatcher::supersede(sched::DrvId drv, sched::WorkerId loser)
          {"revoke", core.worker(loser).addr}});
 }
 
-void Dispatcher::revokeOn(sched::WorkerId wid, const std::string & drvPath)
+void Dispatcher::revokeOn(sched::WorkerId wid, const std::string & drvPath, bool onceUncalled)
 {
     if (auto const wit = workers.find(wid); wit != workers.end()) {
         SchedCmd cmd;
         cmd.mutable_revoke()->set_drv_path(drvPath);
+        cmd.mutable_revoke()->set_once_uncalled(onceUncalled);
         wit->second->send(cmd);
     }
 }

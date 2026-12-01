@@ -50,10 +50,26 @@ struct Expected
         // a Revoke says that none will, also for a client that does not
         // cancel at the scheduler.
         std::atomic<bool> kept{false};
+        // A scheduler handing over revoked it once no call waits for it
+        // (Revoke.once_uncalled): kept or not, it ends when uncalled.
+        std::atomic<bool> revokeOnceUncalled{false};
+        // The owner ended it because it was uncalled after such a revoke.
+        std::atomic<bool> endedUncalled{false};
         // Nobody waits for the build and nobody will: it ends.
         [[nodiscard]] auto uncalled(bool callerGone) const -> bool
         {
-            return callerGone && attached == 0 && !kept;
+            return callerGone && attached == 0 && (!kept || revokeOnceUncalled);
+        }
+        // Owner only: uncalled(), noting when a revoke once uncalled is why.
+        [[nodiscard]] auto endsUncalled(bool callerGone) -> bool
+        {
+            if (!uncalled(callerGone)) {
+                return false;
+            }
+            if (revokeOnceUncalled) {
+                endedUncalled = true;
+            }
+            return true;
         }
         bool finished = false;
         std::string resultWire; // BuildDerivationDone serialised
@@ -119,6 +135,11 @@ public:
         const std::vector<std::pair<std::string, uint64_t>> & outputs,
         std::string resultWire,
         nix::remote::Done::Reason reason = nix::remote::Done::REASON_UNSPECIFIED);
+    // The owner's build ended cancelled, after its finished(). Counts a revoke
+    // that ended it as one `revoked` event: the owner may have ended it
+    // uncalled and an outright Revoke for it still come before it gets here.
+    // True if one came outright: its caller hears it was superseded.
+    auto endedCancelled(const Expected::Shared & shared, const std::string & drvPath) -> bool;
     [[nodiscard]] auto holding() const -> size_t;
 
     // Sent on every (re)connect. Reports the builds a client came for and
