@@ -183,6 +183,8 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
         std::erase_if(self.systems, [&seen](const std::string & system) -> bool { return !seen.insert(system).second; });
         self.features.append_range(nix::settings.systemFeatures.get());
         builder.emplace(std::move(self), metrics);
+        // The scheduler hears whether this builder can publish.
+        cache.onPublished([this](bool works) -> void { builder->published(works); });
         metrics.buildSlots(options.maxJobs);
     }
     if (options.scheduler) {
