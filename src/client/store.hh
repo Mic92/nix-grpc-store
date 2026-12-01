@@ -295,10 +295,14 @@ public:
     // RemoteStore would tunnel this even with an eval store at hand.
     auto queryPartialDerivationOutputMap(const StorePath & path, Store * evalStore)
         -> std::map<std::string, std::optional<StorePath>> override {
-      if (evalStore != nullptr && evalStore != this) {
-        return evalStore->queryStaticPartialDerivationOutputMap(path);
+      if ((evalStore == nullptr || evalStore == this) && isTrustedClient() == Trusted) {
+        return RemoteStore::queryPartialDerivationOutputMap(path, nullptr);
       }
-      return RemoteStore::queryPartialDerivationOutputMap(path, nullptr);
+      // Store's answer names every output of the derivation, with the path
+      // its realisation gives or none; a local evaluation store's static map
+      // leaves out floating ones, which reads as nothing to build.
+      // NOLINTNEXTLINE(bugprone-parent-virtual-call)
+      return Store::queryPartialDerivationOutputMap(path, evalStore);
     }
 
     auto isValidPathUncached(const StorePath & path) -> bool override {
@@ -552,6 +556,15 @@ private:
        instead of one round trip per path. */
     std::mutex prefetchMutex;
     PathInfoMap prefetchedInfos;
+
+    /* The paths topoSortPaths()'s QueryPathInfos left out: this thread's
+       queryPathInfoUncached() answers them as absent while Nix's sort runs.
+       No other thread or store, and no lookup after the sort, reads them. */
+    struct SortAbsent {
+      const GrpcStore * store;
+      const StorePathSet * paths;
+    };
+    static inline thread_local SortAbsent sortAbsent{};
 
     auto queryPathInfosNative(const StorePathSet &paths) -> PathInfoMap;
 

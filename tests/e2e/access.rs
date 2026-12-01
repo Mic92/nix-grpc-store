@@ -115,6 +115,37 @@ fn acl_read_only_role() {
 }
 
 #[test]
+fn a_derivations_output_map_needs_no_tunnel_unless_trusted() {
+    wait_for_mtls();
+    wait_for_unit("mock-oidc.service");
+    wait_for_open_port(8081);
+    let p = hello_path();
+    let dir = workdir("output-map");
+    let drv = succeed(&[
+        "nix",
+        "eval",
+        "--store",
+        STORE,
+        "--impure",
+        "--raw",
+        "-f",
+        "/etc/hello.nix",
+        "drvPath",
+    ]);
+    let target = format!("{}^out", drv.trim());
+    // The tunnel is refused to this role: the client reads the derivation.
+    let ro = cert_store("ro");
+    let out = succeed(&["nix", "build", "--store", &ro, "--dry-run", "--json", &target]);
+    assert!(out.contains(p), "{out}");
+    // A trusted caller still asks the daemon over the tunnel.
+    let admin = token_store(&dir, "admin", &["sub=output-map-admin", "repository_owner=admins"]);
+    let out = succeed(&["nix", "build", "--store", &admin, "--dry-run", "--json", &target]);
+    assert!(out.contains(p), "{out}");
+    let connect = "event=rpc method=Connect cn=oidc:mock:output-map-admin ";
+    wait_journal_above(MTLS, connect, 0, 20);
+}
+
+#[test]
 fn acl_write_role_enforces_signatures() {
     wait_for_mtls();
     let dir = workdir("acl-sig");
@@ -432,6 +463,64 @@ fn prometheus_metrics_are_labelled_by_certificate_cn() {
             && l.contains(r#"method="Connect""#)),
         "{lines:#?}"
     );
+}
+
+#[test]
+fn sorting_paths_the_daemon_lacks_takes_one_path_info_query() {
+    wait_for_mtls();
+    wait_for_unit("mock-oidc.service");
+    wait_for_open_port(8081);
+    let dir = workdir("sort-absent");
+    // A subject of its own, so that the count is this one command's.
+    let store = token_store(&dir, "sorter", &["sub=repo:myorg/sort"]);
+    let expr = format!("{dir}/absent.nix");
+    write_file(
+        &expr,
+        r#"builtins.genList (i: derivation { name = "absent-${toString i}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo > $out" ]; }) 8"#,
+    );
+    // Only the evaluation store has the eight derivations Nix sorts to list them.
+    let eval = format!("local?root={dir}/eval");
+    let dry = [
+        "nix",
+        "build",
+        "--dry-run",
+        "--store",
+        &store,
+        "--eval-store",
+        &eval,
+        "--impure",
+        "-f",
+        &expr,
+    ];
+    let queries = || -> Vec<String> {
+        metrics(MACHINE, 9464)
+            .iter()
+            .filter(|l| {
+                l.starts_with("nix_grpc_rpcs_total{")
+                    && l.contains(r#"cn="oidc:mock:repo:myorg/sort""#)
+                    && l.contains(r#"method="QueryPathInfos""#)
+            })
+            .filter_map(|l| l.rsplit(' ').next().map(str::to_string))
+            .collect()
+    };
+    let out = run_t(&dry, 300).combined();
+    let listed: Vec<&str> = out.lines().filter(|l| l.contains("-absent-")).collect();
+    assert!(listed.len() == 8 && listed.is_sorted(), "{out}");
+    assert_eq!(queries(), ["1"]);
+    // With one of them uploaded, the listing keeps Nix's order.
+    succeed(&[
+        "nix",
+        "copy",
+        "--from",
+        &eval,
+        "--to",
+        &cert_store("client"),
+        listed[0].trim(),
+    ]);
+    let out = run_t(&dry, 300).combined();
+    let mixed: Vec<&str> = out.lines().filter(|l| l.contains("-absent-")).collect();
+    assert_eq!(mixed, listed, "{out}");
+    assert_eq!(queries(), ["2"]);
 }
 
 #[test]
