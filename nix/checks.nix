@@ -143,6 +143,19 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     module = nixosModule;
   };
 
+  # Reloads while older generations still build, among them a rollback.
+  handover-chain = import ../tests/handover.nix {
+    e2eTests = pkgs.callPackage ../tests/e2e { };
+    inherit pkgs;
+    nixPkgs = nixPackages;
+    module = nixosModule;
+    # A daemon that predates the links between generations (takeover.hh),
+    # as a rollback starts one: the takeover before them.
+    oldDaemon =
+      (builtins.getFlake "github:Mic92/nix-grpc-store/4a1f866c92cd3181544d449ccfa30ee7f959e8eb")
+      .packages.${pkgs.stdenv.hostPlatform.system}.default;
+  };
+
   helm = import ../tests/helm.nix {
     inherit pkgs;
     chart = ../deploy/helm/nix-grpc-farm;
