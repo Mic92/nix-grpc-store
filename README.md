@@ -441,7 +441,7 @@ access rules, set `trustClients` (see above).
     `--tls-cert/--tls-key`), or both.
   * `--session-ttl SECS` is how long a client's session keeps the paths
     it was told are present, uploaded or built from the garbage collector
-    after its last call, 3600 by default.
+    after its last call, at least 1, 3600 by default.
   * `--log-level info|debug` sets the access log verbosity, `info` by
     default.
 
