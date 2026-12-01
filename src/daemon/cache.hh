@@ -5,10 +5,14 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <curl/curl.h>
 
 #include <nlohmann/json.hpp>
 
@@ -39,12 +43,17 @@ class Cache
         PushProcess push;
         // Only spawned on first use.
         PushProcess verifyingPush;
+        std::string cacheUrl;
 
         explicit Remote(const Niks3Config & cfg)
             : client(cfg)
             , push(cfg.pushArgv)
             , verifyingPush(withVerify(cfg.pushArgv))
+            , cacheUrl(cfg.cacheUrl)
         {
+            while (cacheUrl.ends_with('/')) {
+                cacheUrl.pop_back();
+            }
         }
 
         static auto withVerify(PushProcess::Argv argv) -> PushProcess::Argv
@@ -110,6 +119,56 @@ public:
             return {};
         }
         return (verify ? remote->verifyingPush : remote->push).pushWait(paths, cancelled);
+    }
+
+    // The cache URL lost() asks, if niks3 and its cache URL are configured.
+    [[nodiscard]] auto lostUrl() const -> const std::string *
+    {
+        return remote && !remote->cacheUrl.empty() ? &remote->cacheUrl : nullptr;
+    }
+
+    // Whether lost() can tell.
+    [[nodiscard]] auto tellsLost() const -> bool
+    {
+        return lostUrl() != nullptr;
+    }
+
+    // Whether the cache lost the path whose hash part is `hashPart`: niks3
+    // says it can serve it (holds), and the bucket has no narinfo for it, or
+    // the narinfo's NAR answers 404. False for a path niks3 does not list,
+    // such as one only another substituter offers, when the cache did not
+    // answer either way, and without --niks3-cache-url. Throws on transport
+    // errors.
+    [[nodiscard]] auto lost(std::string_view hashPart) -> bool
+    {
+        constexpr long notFound = 404;
+        auto const * url = lostUrl();
+        if (url == nullptr) {
+            return false;
+        }
+        auto const & cacheUrl = *url;
+        auto const key = std::string(hashPart) + ".narinfo";
+        if (!holds({key}).contains(key)) {
+            return false;
+        }
+        http::Call narinfo(cacheUrl + "/" + key, "", std::nullopt);
+        auto const status = narinfo.perform();
+        if (status == notFound) {
+            return true;
+        }
+        if (!http::ok(status)) {
+            return false;
+        }
+        constexpr std::string_view urlField = "URL: ";
+        for (const auto & line : std::views::split(std::string_view(narinfo.body()), '\n')) {
+            auto const field = std::string_view(line.begin(), line.end());
+            if (field.starts_with(urlField)) {
+                http::Call nar(cacheUrl + "/" + std::string(field.substr(urlField.size())), "", std::nullopt);
+                nar.opt(CURLOPT_NOBODY, 1L);
+                return nar.perform() == notFound;
+            }
+        }
+        return false;
     }
 
     // Keeps the log of a failed build in the cache, where `nix log` finds it.
