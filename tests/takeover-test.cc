@@ -193,6 +193,35 @@ void theSuccessorGetsTheSocketsAndSeesThePredecessorGo()
     assert(exitStatus(child) == 0);
 }
 
+// Once it has handed over, the old generation no longer listens: nothing
+// connects to it again, and its name is free.
+void theOldGenerationStopsListeningOnceItHandedOver()
+{
+    Offer offer;
+    auto const self = ::getpid();
+    nix::Pipe listening;
+    listening.create();
+    auto const child = spawn([&] -> bool {
+        // Without our copy of the offer's socket, as a successor systemd starts.
+        ::close_range(3, ~0U, 0);
+        Predecessor pred(self);
+        pred.ready();
+        return true;
+    });
+    assert(offer.wait(kLimit) == Event::requested);
+    offer.send({listening.readSide.get()}, "");
+    assert(offer.wait(kLimit) == Event::ready);
+    offer.accept();
+    bool freed = true;
+    try {
+        Offer const again;
+    } catch (nix::Error &) {
+        freed = false;
+    }
+    assert(freed);
+    assert(exitStatus(child) == 0);
+}
+
 // Three generations: this process, `second` that took over from it, and
 // `third` that took over from `second`. With its confirmation `second` passes
 // on its link to this one, so `third` sees each of the two go by itself:
@@ -837,6 +866,7 @@ void aSignalEndsAWait()
 auto main() -> int
 {
     theSuccessorGetsTheSocketsAndSeesThePredecessorGo();
+    theOldGenerationStopsListeningOnceItHandedOver();
     theSuccessorWatchesTheOlderGenerationsItIsPassed();
     aSuccessorThatPredatesLinksDoesNotWatchTheOlderGenerations();
     aSuccessorThatDoesNotServeGivesTheNodeBack();
