@@ -77,11 +77,13 @@ struct Session
     bool ended = false;
     std::vector<std::string> expected;
     std::vector<std::string> revoked;
+    std::vector<bool> onceUncalled; // of each revoke
     uint64_t lastAssignId = 0;
     Dispatcher::Worker conn{
         .send = [this](const nix::remote::SchedCmd & cmd) -> bool {
             if (alive && cmd.has_revoke()) {
                 revoked.push_back(cmd.revoke().drv_path());
+                onceUncalled.push_back(cmd.revoke().once_uncalled());
             }
             if (alive && cmd.has_expect()) {
                 expected.push_back(cmd.expect().drv_path());
@@ -328,10 +330,11 @@ void aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes()
     farm.disp.workerGone(tunnelled.conn);
 }
 
-// The hold of a build whose client left ends in a revoke. Not once the
-// scheduler has told its clients to go to its successor: their calls still
-// wait at the builder, so the build runs on.
-void aSchedulerThatHandedOverRevokesNothing()
+// The hold of a build whose client left ends in a revoke. Once the scheduler
+// has told its clients to go to its successor, the revoke ends the build
+// only once no call waits for it: a client that follows its build still waits
+// on the call it made here.
+void aSchedulerThatHandedOverRevokesOnceUncalled()
 {
     for (bool const handedOver : {false, true}) {
         Farm farm;
@@ -345,7 +348,8 @@ void aSchedulerThatHandedOverRevokesNothing()
         farm.disp.clientGone(farm.client);
         farm.nowMs = nixgrpc::sched::Core::holdMs;
         farm.disp.tick();
-        assert(only.revoked.empty() == handedOver);
+        assert(only.revoked == std::vector<std::string>{"a.drv"});
+        assert(only.onceUncalled == std::vector<bool>{handedOver});
         farm.disp.workerGone(only.conn);
     }
 }
@@ -727,7 +731,7 @@ void aCancelBehindALookupCountsWhenTheStreamEnds()
 
 auto main() -> int
 try {
-    aSchedulerThatHandedOverRevokesNothing();
+    aSchedulerThatHandedOverRevokesOnceUncalled();
     aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes();
     aSystemWithoutBuildersGetsEveryBuilder();
     aClientThatCannotReachItsWorkerIsSentElsewhere();

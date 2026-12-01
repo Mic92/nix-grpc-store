@@ -235,7 +235,9 @@ private:
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void wakeWatchersLocked();
     // Per-system gauges. O(entries), so at most once a second unless forced.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void exportStats(bool force);
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void revokeOn(sched::WorkerId wid, const std::string & drvPath);
+    // `onceUncalled`: the builder ends it only once no call waits for it.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void revokeOn(
+        sched::WorkerId wid, const std::string & drvPath, bool onceUncalled = false);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void tickLocked();
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void placeabilityChangedLocked();
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void sendToFollowers(sched::DrvId drv, const nix::remote::SchedMsg & msg);

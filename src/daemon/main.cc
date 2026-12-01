@@ -1007,8 +1007,7 @@ public:
         } catch (nixgrpc::CancelledWait &) {
             outcome = nix::remote::Done::CANCELLED;
             report();
-            if (adm->shared->revoked) {
-                metrics.event("revoked");
+            if (builder.endedCancelled(*adm->shared, drvName)) {
                 return {grpc::StatusCode::ABORTED, "superseded, another worker was already building this"};
             }
             throw;
@@ -1047,7 +1046,7 @@ public:
         std::vector<std::pair<std::string, uint64_t>> & outputs) -> grpc::Status
     {
         auto const cancelled = [&] -> bool {
-            return shared.uncalled(caller.gone()) || shared.revoked || stopSignal >= nixgrpc::kCancelBuilds;
+            return shared.revoked || shared.endsUncalled(caller.gone()) || stopSignal >= nixgrpc::kCancelBuilds;
         };
         nixgrpc::Metrics::Phase phase(metrics, "BuildDerivation", "substitute");
         // Roots inputs and outputs until publish is done.

@@ -349,6 +349,29 @@ fn a_reload_that_systemd_times_out_leaves_the_old_generation_serving() {
     quick_build("timeout-after");
 }
 
+// The client of a build that runs across a takeover goes for good. Once the
+// old scheduler's hold of the build is over (Core::holdMs, 60 s) it revokes
+// the build; with no call left the old generation's builder ends it, and the
+// old generation, with nothing left to drain, exits.
+#[test]
+fn the_hold_of_a_build_nobody_follows_after_a_takeover_ends_in_a_revoke() {
+    quick_build("warm-orphan");
+    start_build("orphan");
+    // Whichever configuration the tests before left: one with another daemon.
+    let to = if exe(&main_pid()).contains("nix-grpc-daemon-next") {
+        "."
+    } else {
+        "specialisation/next"
+    };
+    let (old, _) = hand_over_to(to);
+    succeed(&["systemctl", "kill", "--signal=KILL", "orphan"]);
+    retry(STEP_SECS, "the orphan's build revoked once uncalled", || {
+        journal_count(MACHINE, UNIT, "event=revoked_uncalled drv=.*-slow-orphan.drv") > 0
+    });
+    retry(STEP_SECS, "the old generation exited", || !alive(&old));
+    quick_build("after-orphan");
+}
+
 // Connects to the main process's takeover offer from a process that is not
 // its successor: it is refused and the main process serves on.
 fn refused(prefix: &str, what: &str) {

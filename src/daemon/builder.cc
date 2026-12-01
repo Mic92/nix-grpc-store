@@ -97,6 +97,12 @@ void Builder::onRevoke(const nix::remote::Revoke & rev)
         if (found == lck->expected.end()) {
             return;
         }
+        if (found->second.running && rev.once_uncalled()) {
+            // The build RPC kills the build once no call waits for it.
+            found->second.shared->revokeOnceUncalled = true;
+            logLine(LogLevel::info, {{"event", "revoke_once_uncalled"}, {"drv", rev.drv_path()}});
+            return;
+        }
         if (found->second.running) {
             // The build RPC notices, kills the build and reports Done itself.
             found->second.shared->revoked = true;
@@ -122,6 +128,19 @@ auto Builder::admit(const std::string & drvPath) -> std::optional<Admission>
     ent.running = true;
     ent.shared->kept = true;
     return adm;
+}
+
+auto Builder::endedCancelled(const Expected::Shared & shared, const std::string & drvPath) -> bool
+{
+    bool const uncalled = shared.endedUncalled;
+    bool const outright = shared.revoked;
+    if (uncalled) {
+        logLine(LogLevel::info, {{"event", "revoked_uncalled"}, {"drv", drvPath}});
+    }
+    if (uncalled || outright) {
+        metrics.event("revoked");
+    }
+    return outright;
 }
 
 void Builder::finished(
