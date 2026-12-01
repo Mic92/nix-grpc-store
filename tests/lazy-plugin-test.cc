@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -27,6 +28,7 @@
 #include <nix/store/store-api.hh>
 #include <nix/store/store-open.hh>
 #include <nix/store/store-reference.hh>
+#include <nix/util/configuration.hh>
 #include <nix/util/error.hh>
 #include <nix/util/terminal.hh>
 
@@ -46,6 +48,13 @@ auto mapped(std::string_view part) -> std::string
         },
         &search);
     return search.second;
+}
+
+auto settingValue(const nix::AbstractConfig & config, const std::string & name) -> std::string
+{
+    std::map<std::string, nix::AbstractConfig::SettingInfo> settings;
+    config.getSettings(settings);
+    return settings.contains(name) ? settings.at(name).value : "<unknown>";
 }
 
 } // namespace
@@ -85,7 +94,8 @@ auto main(int argc, char ** argv) -> int
 
     // The store type and its parameters are there without gRPC.
     auto const config = nix::resolveStoreConfig(
-        nix::StoreReference::parse("grpc://127.0.0.1:1?insecure=true&token-file=/nonexistent"));
+        nix::StoreReference::parse("grpc://127.0.0.1:1?insecure=true&max-builds=3&token-file=/nonexistent"));
+    assert(settingValue(*config, "max-builds") == "3");
     for (std::string_view const part : {"libgrpc", "libprotobuf", "nix-grpc-store-impl"}) {
         if (!mapped(part).empty()) {
             std::cerr << "lazy-plugin-test: " << part << " is mapped before a grpc:// store is opened\n";
@@ -104,7 +114,11 @@ auto main(int argc, char ** argv) -> int
             return 1;
         }
     }
-    static_cast<void>(nix::openStore("grpc://127.0.0.1:1?insecure=true"));
+    if (mapped("nix-grpc-store-impl").empty()) {
+        std::cerr << "lazy-plugin-test: opening a store did not map the client\n";
+        return 1;
+    }
+    assert(settingValue(nix::openStore("grpc://127.0.0.1:1?insecure=true&max-builds=3")->config, "max-builds") == "3");
     std::cout << "lazy-plugin-test: ok\n";
     return 0;
 }
