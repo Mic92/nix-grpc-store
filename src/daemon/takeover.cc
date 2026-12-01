@@ -180,6 +180,7 @@ void sendFds(int sock, std::string_view msg, const std::vector<int> & fds)
 }
 
 // One message, empty if the peer has gone, and the fds attached to it.
+// Throws if either did not fit.
 auto receive(int sock) -> std::pair<std::string, std::vector<nix::AutoCloseFD>>
 {
     std::array<char, maxMsg> buf{};
@@ -202,6 +203,9 @@ auto receive(int sock) -> std::pair<std::string, std::vector<nix::AutoCloseFD>>
                 }
             }
         }
+    }
+    if (len > 0 && (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
+        throw nix::Error("takeover: a message did not fit");
     }
     return {std::string(buf.data(), static_cast<size_t>(std::max<ssize_t>(len, 0))), std::move(fds)};
 }
@@ -319,7 +323,7 @@ Predecessor::Predecessor(pid_t pid, const Detached * reload)
             std::memcpy(fds_.data(), CMSG_DATA(cmsg), fds_.size() * sizeof(int));
         }
     }
-    if (got <= 0 || fds_.empty()) {
+    if (got <= 0 || fds_.empty() || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
         throw nix::Error("takeover: process %d did not hand over its sockets", pid);
     }
     env_ = std::string_view(buf.data(), static_cast<size_t>(got)).substr(1);

@@ -13,9 +13,11 @@
 #include <string_view>
 #include <vector>
 
+#include <fcntl.h>
 #include <linux/prctl.h>
 #include <sys/poll.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -403,6 +405,68 @@ void anOfferPassesNoMoreSocketsThanASuccessorReads()
     assert(exitStatus(child) == 0);
 }
 
+// What the successor does not take in whole is an error, not a part taken:
+// an environment longer than it reads...
+void anEnvironmentThatDoesNotFitIsAnError()
+{
+    constexpr size_t tooLong = 8192;
+    Offer offer;
+    auto const self = ::getpid();
+    nix::Pipe listening;
+    listening.create();
+    auto const child = spawn([&] -> bool {
+        try {
+            Predecessor const pred(self);
+        } catch (nix::Error & err) {
+            return std::string(err.what()).contains("did not hand over");
+        }
+        return false;
+    });
+    assert(offer.wait(kLimit) == Event::requested);
+    offer.send({listening.readSide.get()}, std::string(tooLong, 'x'));
+    assert(exitStatus(child) == 0);
+}
+
+// ... and links it has no room for, here at its limit of open files.
+void linksThatDoNotArriveAreAnError()
+{
+    Offer offer;
+    auto const self = ::getpid();
+    nix::Pipe listening;
+    listening.create();
+    auto const child = spawn([&] -> bool {
+        Predecessor pred(self);
+        // Room for the pipe ready() makes, and for nothing it receives.
+        int room = 0;
+        {
+            // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open(2) is variadic.
+            nix::AutoCloseFD const first(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+            nix::AutoCloseFD const second(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+            // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+            room = second.get() + 1;
+        }
+        rlimit limit{};
+        if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+            return false;
+        }
+        limit.rlim_cur = static_cast<rlim_t>(room);
+        if (::setrlimit(RLIMIT_NOFILE, &limit) != 0) {
+            return false;
+        }
+        try {
+            pred.ready();
+        } catch (nix::Error & err) {
+            return std::string(err.what()).contains("did not fit");
+        }
+        return false;
+    });
+    assert(offer.wait(kLimit) == Event::requested);
+    offer.send({listening.readSide.get()}, "");
+    assert(offer.wait(kLimit) == Event::ready);
+    offer.accept({listening.readSide.get()});
+    assert(exitStatus(child) == 0);
+}
+
 void noTakeoverFromAProcessThatOffersNone()
 {
     bool refused = false;
@@ -743,6 +807,8 @@ auto main() -> int
     aSuccessorThatDoesNotServeGivesTheNodeBack();
     aRejectedSuccessorDoesNotTakeOver();
     anOfferPassesNoMoreSocketsThanASuccessorReads();
+    anEnvironmentThatDoesNotFitIsAnError();
+    linksThatDoNotArriveAreAnError();
     noTakeoverFromAProcessThatOffersNone();
     aMainProcessWithoutAnOfferIsToldToDrain();
     noTakeoverFromAnImpostor();
