@@ -288,6 +288,7 @@ if build_server
   test('query-missing', find_program('python3'),
     args : [files('tests/query-missing-test.py'), daemon_exe, query_missing_client, client_plugin],
     timeout : 300,
+    verbose : true,
   )
 
   test('scheduler', executable('scheduler-test',
