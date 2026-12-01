@@ -324,6 +324,13 @@ if build_server
     cpp_args : nix_compat_args + ['-UNDEBUG'],
   ))
 
+  test('session-ttl-option', executable('session-ttl-option-test',
+    sources : ['tests/session-ttl-option-test.cc', 'src/daemon/options.cc', 'src/daemon/tunnel.cc', 'src/daemon/tunnels.cc'],
+    include_directories : [src_inc, include_directories('src/daemon')],
+    dependencies : [nix_util_dep, nix_store_dep, grpc_dep, threads_dep, openssl_dep, ssl_dep, curl_dep, json_dep],
+    cpp_args : nix_compat_args + ['-UNDEBUG'],
+  ))
+
   test('acl', executable('acl-test',
     sources : ['tests/acl-test.cc'],
     include_directories : [src_inc, include_directories('src/daemon')],
