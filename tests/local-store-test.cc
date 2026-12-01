@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <print>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -242,11 +243,28 @@ auto run() -> int
     return status;
 }
 
+// For built-here-test.py: a drv whose one output is valid in the store at
+// `root`, as one a predecessor built; prints the drv's path.
+auto builtDrv(const std::filesystem::path & root) -> int
+{
+    nix::initLibStore();
+    LocalStore local("local?root=" + root.string());
+    auto const store = local.scoped();
+    auto const [drv, drvPath] = writeDrv(*store, {"out"});
+    addOutput(*store, drv, "out");
+    std::println("{}", drvPath);
+    return EXIT_SUCCESS;
+}
+
 } // namespace
 
-auto main() -> int
+auto main(int argc, char ** argv) -> int
 {
     try {
+        auto const args = std::span(argv, static_cast<size_t>(argc)).subspan(1);
+        if (args.size() == 2 && std::string_view(args.front()) == "--built-drv") {
+            return builtDrv(args.back());
+        }
         return run();
     } catch (...) {
         return EXIT_FAILURE;
