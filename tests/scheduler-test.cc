@@ -84,7 +84,7 @@ auto hello(Core & shard, std::string_view addr, uint32_t jobs, const std::vector
         runs.emplace_back(drv, 7);
     }
     std::vector<Core::Superseded> ignored;
-    return shard.hello({.addr = addr, .systems = {"x"}, .features = std::move(features), .maxJobs = jobs, .running = std::move(runs)}, superseded != nullptr ? *superseded : ignored);
+    return shard.hello({.addr = addr, .systems = {"x"}, .features = std::move(features), .maxJobs = jobs, .running = std::move(runs)}, superseded != nullptr ? *superseded : ignored, 0);
 }
 
 // The drv's current assignment on `wid`.
@@ -148,7 +148,7 @@ void testPriority()
     assert(out.size() == 2 && shard.entry(out[1].drv)->drvPath == "high.drv");
 }
 
-using Revokes = std::vector<std::pair<WorkerId, std::string>>;
+using Revokes = std::vector<Core::Revoke>;
 
 // A worker whose session broke may still be building. Its drv is not started
 // a second time unless it stays away, returns without it, or a client says
@@ -173,7 +173,7 @@ void testWorkerGoneHolds()
         std::vector<Assign> out;
         placedOnW0(shard, out);
         std::vector<Core::Superseded> sup;
-        shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 1, .running = {{"a.drv", out[0].assignId}}}, sup);
+        shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 1, .running = {{"a.drv", out[0].assignId}}}, sup, 0);
         assert(!shard.expire(Core::holdMs, revokes) && shard.queued() == 0);
     }
     {
@@ -264,7 +264,7 @@ void testCancelAndClientGone()
     shard.expire(Core::holdMs + 29, revokes);
     assert(revokes.empty());
     shard.expire(Core::holdMs + 30, revokes);
-    assert(revokes.size() == 1 && revokes[0].first == w0);
+    assert(revokes.size() == 1 && revokes[0].worker == w0);
     assert(!shard.cancel(9, "nope.drv"));
 }
 
@@ -412,7 +412,7 @@ void testHelloAdoptsQueued()
     std::vector<Core::Superseded> sup;
     shard.want(1, {.drvPath = "q.drv", .inputs = {}, .system = "x86_64", .features = {}, .cpHintMs = 0}, 0);
     auto const wkr = shard.hello(
-        {.addr = "w", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {{"q.drv", 7}}}, sup);
+        {.addr = "w", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {{"q.drv", 7}}}, sup, 0);
     assert(sup.size() == 1 && sup.at(0).loser == noWorker);
     assert(shard.entry(sup.at(0).drv)->worker == wkr && shard.entry(sup.at(0).drv)->assignId == 7);
 }
@@ -425,10 +425,10 @@ void testPlaceabilityFlips()
     std::vector<DrvId> changed;
     auto const res = shard.want(1, {.drvPath = "k.drv", .inputs = {}, .system = "x86_64", .features = {"kvm"}, .cpHintMs = 0}, 0);
     shard.markUnplaceable(res.drv, true);
-    shard.hello({.addr = "plain", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+    shard.hello({.addr = "plain", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
     shard.placeabilityChanges(changed);
     assert(changed.empty());
-    auto const kvm = shard.hello({.addr = "kvm", .systems = {"x86_64"}, .features = {"kvm"}, .maxJobs = 1, .running = {}}, sup);
+    auto const kvm = shard.hello({.addr = "kvm", .systems = {"x86_64"}, .features = {"kvm"}, .maxJobs = 1, .running = {}}, sup, 0);
     shard.placeabilityChanges(changed);
     assert(changed.size() == 1 && !shard.entry(res.drv)->unplaceable);
     changed.clear();
@@ -444,7 +444,7 @@ void testGiveBack()
     Core shard;
     std::vector<Core::Superseded> sup;
     std::vector<Assign> out;
-    auto const first = shard.hello({.addr = "a", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+    auto const first = shard.hello({.addr = "a", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
     auto const res = shard.want(1, {.drvPath = "g.drv", .inputs = {}, .system = "x86_64", .features = {}, .cpHintMs = 0}, 0);
     shard.dispatch(out);
     assert(out.size() == 1 && out.at(0).worker == first);
@@ -453,7 +453,7 @@ void testGiveBack()
     shard.dispatch(out);
     assert(out.size() == 1 && out.at(0).worker == first); // sole worker
     out.clear();
-    auto const second = shard.hello({.addr = "b", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+    auto const second = shard.hello({.addr = "b", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
     shard.giveBack(lease(shard, first, "g.drv"), GaveBack::drv);
     shard.dispatch(out);
     assert(out.size() == 1 && out.at(0).worker == second);
@@ -527,7 +527,7 @@ void testCrossSystemPriority()
         Core shard;
         std::vector<Core::Superseded> sup;
         std::vector<Assign> out;
-        shard.hello({.addr = "w", .systems = {"x86_64", "i686"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+        shard.hello({.addr = "w", .systems = {"x86_64", "i686"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
         for (auto const * system : {"x86_64", "i686"}) {
             auto const hint = std::string_view(system) == urgent ? 1000.0 : 0.0;
             shard.want(1, {.drvPath = std::string(system) + ".drv", .inputs = {}, .system = system, .features = {}, .cpHintMs = hint}, 0);
@@ -542,8 +542,8 @@ void testSystems()
     Core shard;
     std::vector<Assign> out;
     std::vector<Core::Superseded> sup;
-    auto const arm = shard.hello({.addr = "arm", .systems = {"aarch64"}, .features = {}, .maxJobs = 2, .running = {}}, sup);
-    auto const both = shard.hello({.addr = "both", .systems = {"x86_64", "i686"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+    auto const arm = shard.hello({.addr = "arm", .systems = {"aarch64"}, .features = {}, .maxJobs = 2, .running = {}}, sup, 0);
+    auto const both = shard.hello({.addr = "both", .systems = {"x86_64", "i686"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
     shard.want(1, {.drvPath = "a.drv", .inputs = {}, .system = "i686", .features = {}, .cpHintMs = 0}, 0);
     shard.want(1, {.drvPath = "b.drv", .inputs = {}, .system = "aarch64", .features = {}, .cpHintMs = 0}, 0);
     shard.want(1, {.drvPath = "c.drv", .inputs = {}, .system = "x86_64", .features = {}, .cpHintMs = 0}, 0);

@@ -45,7 +45,11 @@ struct Expected
         std::mutex mutex;
         std::condition_variable cv;
         std::atomic<bool> revoked{false}; // scheduler moved the drv to a worker further along
-        std::atomic<unsigned> attached{0};  // callers waiting in attach(); the build outlives its first caller for them
+        // Revoked once no call waits for it (SchedCmd.revoke_uncalled).
+        std::atomic<bool> revokedUncalled{false};
+        // Calls attached to it, counted from their admission (Builder::admit,
+        // under the builder's lock) to their end (Waiting).
+        std::atomic<unsigned> attached{0};
         bool finished = false;
         std::string resultWire; // BuildDerivationDone serialised
         // Written before `finished`.
@@ -60,6 +64,50 @@ struct Expected
             const std::scoped_lock lock(mutex);
             cv.notify_all();
         }
+
+        // Whether the build ends, `callerGone` for its owner's call. Its owner
+        // polls this, and nothing else ends it but the builder stopping.
+        [[nodiscard]] auto ends(bool callerGone) const -> bool
+        {
+            return revoked || (revokedUncalled && callerGone && attached == 0);
+        }
+    };
+
+    // An attached call, counted in Shared::attached until it ends.
+    class Waiting
+    {
+    public:
+        Waiting() = default;
+        explicit Waiting(std::shared_ptr<Shared> shared)
+            : shared_(std::move(shared))
+        {
+            shared_->attached++;
+        }
+        Waiting(const Waiting &) = delete;
+        auto operator=(const Waiting &) -> Waiting & = delete;
+        Waiting(Waiting && other) noexcept
+            : shared_(std::exchange(other.shared_, nullptr))
+        {
+        }
+        auto operator=(Waiting && other) noexcept -> Waiting &
+        {
+            if (this != &other) {
+                release();
+                shared_ = std::exchange(other.shared_, nullptr);
+            }
+            return *this;
+        }
+        ~Waiting() { release(); }
+
+    private:
+        void release()
+        {
+            if (shared_) {
+                shared_->attached--;
+                shared_.reset();
+            }
+        }
+        std::shared_ptr<Shared> shared_;
     };
 
     std::shared_ptr<Shared> shared = std::make_shared<Shared>();
@@ -87,6 +135,7 @@ public:
     // From the scheduler.
     void onExpect(const nix::remote::Expect & exp);
     void onRevoke(const nix::remote::Revoke & rev);
+    void onRevokeUncalled(const nix::remote::RevokeUncalled & rev);
 
     // BuildDerivation entry: nullopt => FAILED_PRECONDITION. `attach` set if
     // the drv already runs. Caller then waits on it instead of building.
@@ -95,6 +144,8 @@ public:
         std::shared_ptr<Expected::Shared> shared;
         uint64_t assignId = 0;
         bool attach = false;
+        // An attaching call waits from here on, counted before it can.
+        Expected::Waiting waiting;
     };
 
     // Any BuildDerivation for the drv, also one answered NOT_FOUND.
@@ -154,6 +205,9 @@ public:
 private:
     Config config;
     Metrics & metrics;
+
+    // `onceUncalled`: a running build ends only once no call waits for it.
+    void revoke(const std::string & drvPath, bool onceUncalled);
 
     struct State
     {

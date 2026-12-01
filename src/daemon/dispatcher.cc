@@ -103,13 +103,13 @@ void Dispatcher::tick()
 
 void Dispatcher::tickLocked()
 {
-    std::vector<std::pair<sched::WorkerId, std::string>> revokes;
+    std::vector<sched::Core::Revoke> revokes;
     if (core.expire(nowMs(), revokes)) {
         dispatchLocked();
         placeabilityChangedLocked();
     }
-    for (const auto & [wid, drvPath] : revokes) {
-        revokeOn(wid, drvPath);
+    for (const auto & rev : revokes) {
+        revokeOn(rev.worker, rev.drvPath, rev.onceUncalled);
     }
     if (core.wake(nowMs())) {
         membershipChangedLocked();
@@ -478,7 +478,7 @@ void Dispatcher::supersede(sched::DrvId drv, sched::WorkerId loser)
     if (loser == sched::noWorker) {
         return; // was queued: only the followers need telling
     }
-    revokeOn(loser, ent->drvPath);
+    revokeOn(loser, ent->drvPath, false);
     metrics.event("superseded");
     log(
         LogLevel::info,
@@ -488,11 +488,15 @@ void Dispatcher::supersede(sched::DrvId drv, sched::WorkerId loser)
          {"revoke", core.worker(loser).addr}});
 }
 
-void Dispatcher::revokeOn(sched::WorkerId wid, const std::string & drvPath)
+void Dispatcher::revokeOn(sched::WorkerId wid, const std::string & drvPath, bool onceUncalled)
 {
     if (auto const wit = workers.find(wid); wit != workers.end()) {
         SchedCmd cmd;
-        cmd.mutable_revoke()->set_drv_path(drvPath);
+        if (onceUncalled) {
+            cmd.mutable_revoke_uncalled()->set_drv_path(drvPath);
+        } else {
+            cmd.mutable_revoke()->set_drv_path(drvPath);
+        }
         wit->second->send(cmd);
     }
 }
@@ -701,7 +705,7 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
         return;
     }
     if (auto const wid = core.refuse(client.id, want.drv_path(), want.refused())) {
-        revokeOn(*wid, want.drv_path());
+        revokeOn(*wid, want.drv_path(), false);
         metrics.event("refused");
     }
     auto res = core.want(
@@ -731,7 +735,7 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
 void Dispatcher::onCancel(Client & client, const nix::remote::Cancel & cancel)
 {
     if (auto wid = core.cancel(client.id, cancel.drv_path())) {
-        revokeOn(*wid, cancel.drv_path());
+        revokeOn(*wid, cancel.drv_path(), false);
     }
 }
 
@@ -805,7 +809,7 @@ void Dispatcher::onHello(Worker & worker, const nix::remote::Hello & hel)
          .features = {hel.features().begin(), hel.features().end()},
          .maxJobs = hel.max_jobs(),
          .running = std::move(running)},
-        superseded);
+        superseded, nowMs());
     workers[*worker.id] = &worker;
     membershipChangedLocked();
     for (auto const sup : superseded) {

@@ -95,12 +95,20 @@ scheduler keeps building. The scheduler waits a minute for it to
 reconnect before it starts those builds on another builder, or less if
 a client reports that it cannot reach the builder.
 
-When a client loses its connection to the builder, the builder stops
-the build once no other client is attached to it. The client asks the
-scheduler again. If it reaches the builder while the build still runs,
-it attaches to it. If another client kept it running and it has
-finished, the client gets its outputs. Otherwise the build starts from
-the beginning. Ctrl-C stops the build immediately.
+When a client loses its connection to the builder, the builder keeps
+building. The client asks the scheduler again and attaches to the
+build, or gets its outputs if it has finished. The scheduler stops the
+build when its client cancels it, as Ctrl-C does at once when the
+client has its stream to the scheduler; a build cut and not yet asked
+for again on the current stream ends with the old stream's hold.
+Without that stream (the scheduler unreachable or restarting), and when
+the client is killed or is an older client interrupted, the build ends
+when the scheduler's hold ends: a minute after the scheduler saw the
+client's stream end, or a minute after a restarted scheduler came back,
+once no client's call to the builder waits for it. With no scheduler
+up, it runs on until one is back. Upgrade the scheduler before the
+builders: an older scheduler never stops a build only a builder's
+report names, so under it such a build runs to its end.
 
 ## Before you begin
 

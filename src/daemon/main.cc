@@ -857,14 +857,12 @@ public:
     {
         const auto & log = caller.log;
         log({.text = "attached to the build already running on this worker"});
-        shared.attached++;
         auto const completed = nixgrpc::followSpill(
             shared.spill, shared.mutex, shared.cv, shared.finished, nixgrpc::cancelPoll,
             [&] -> bool { return caller.gone() || stopSignal >= nixgrpc::kCancelBuilds; },
             [&](nixgrpc::SpillKind kind, std::string_view text) -> void {
                 log({.kind = static_cast<nixgrpc::BuildEvent::Kind>(kind), .text = std::string(text)});
             });
-        shared.attached--;
         if (!completed) {
             return std::nullopt;
         }
@@ -1059,8 +1057,15 @@ public:
         nix::remote::Done::Outcome & outcome,
         std::vector<std::pair<std::string, uint64_t>> & outputs) -> grpc::Status
     {
+        // Once decided, the end stands: a call that attaches after the kill
+        // must not turn it back, or the killed build would read as failed.
+        // Polled by the backend's canceller thread too.
+        std::atomic<bool> ended = false;
         auto const cancelled = [&] -> bool {
-            return (caller.gone() && shared.attached == 0) || shared.revoked || stopSignal >= nixgrpc::kCancelBuilds;
+            if (shared.ends(caller.gone()) || stopSignal >= nixgrpc::kCancelBuilds) {
+                ended = true;
+            }
+            return ended;
         };
         nixgrpc::Metrics::Phase phase(metrics, "BuildDerivation", "substitute");
         // Roots inputs and outputs until publish is done.

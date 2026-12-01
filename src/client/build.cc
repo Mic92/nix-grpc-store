@@ -105,7 +105,7 @@ void GrpcStore::uploadDrvClosure(Store & evalStore, std::vector<StorePath> drvPa
 
 auto GrpcStore::tryBuildDerivation(const remote::BuildDerivationRequest & request, const Metadata & headers,
                         std::optional<BuildResult> & res, std::string & missingInput) -> grpc::Status {
-  // ^C cancels the stream so the worker stops the build at once.
+  // ^C cancels the call; the job's Cancel (Run::leave) has the scheduler stop the build.
   nixgrpc::Call call;
   addHeaders(call.ctx(), headers);
   auto reader = stub->BuildDerivation(&call.ctx(), request);
