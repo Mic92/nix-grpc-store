@@ -433,6 +433,19 @@ if build_server
   test('testdaemon', python, args : ['-B', files('tests/testdaemon-test.py')], timeout : 60)
   # The build that only a vanished client wanted ends, and is not placed again.
   test('client-gone', python, args : ['-B', files('tests/client-gone-test.py'), daemon_exe], timeout : 360)
+  # A client waiting on its Schedule stream notices a partition by its own
+  # pings, which get it no GOAWAY too_many_pings, and a store query they cut
+  # off is asked again.
+  keepalive_client = executable('keepalive-client',
+    sources : ['tests/keepalive-client.cc', 'src/client/channel.cc', gen],
+    include_directories : [gen_inc, src_inc, include_directories('src/client')],
+    cpp_args : nix_compat_args,
+    dependencies : common_deps + [nix_store_dep, nix_util_dep, openssl_dep],
+  )
+  test('client-keepalive', python,
+    args : ['-B', files('tests/client-keepalive-test.py'), daemon_exe, keepalive_client, plugin_client, client_plugin],
+    timeout : 360,
+  )
 endif
 
 # --- fuzzers ----------------------------------------------------------------

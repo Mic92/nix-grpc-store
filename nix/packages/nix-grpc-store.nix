@@ -94,6 +94,8 @@ stdenv.mkDerivation {
         ../../tests/testdaemon-bound-test.py
         ../../tests/testdaemon-test.py
         ../../tests/client-gone-test.py
+        ../../tests/client-keepalive-test.py
+        ../../tests/keepalive-client.cc
       ]
     );
   };

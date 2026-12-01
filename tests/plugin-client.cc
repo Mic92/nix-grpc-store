@@ -1,6 +1,7 @@
 // A store query as nix makes it through the grpc:// store: loads the plugin
-// as nix loads plugin-files, opens the store and asks QueryValidPaths. One
-// line on stdout, written once the query returned.
+// as nix loads plugin-files, opens the store and asks QueryValidPaths, then
+// again after each line on stdin. One line per query on stdout, written once
+// the query returned.
 //
 // usage: plugin-client <nix-grpc-store plugin> <store URI>
 
@@ -64,7 +65,12 @@ try {
     nix::initLibStore();
     loadPlugin(plugin);
     auto const store = nix::openStore(uri);
-    ask(*store, store->parseStorePath("/nix/store/00000000000000000000000000000000-plugin-client"));
+    auto const path = store->parseStorePath("/nix/store/00000000000000000000000000000000-plugin-client");
+    ask(*store, path);
+    std::string request;
+    while (std::getline(std::cin, request)) {
+        ask(*store, path);
+    }
     return 0;
 } catch (const std::exception & err) {
     std::cerr << "error: " << err.what() << "\n";
