@@ -248,11 +248,7 @@ message Hello {
   // gets a build only while, by the scheduler's count, one of them that
   // can run it has a free slot. A build none can run is bounded by
   // max_jobs alone.
-  Machines machines = 7;
-}
-
-message Machines {
-  repeated Machine machines = 1;
+  repeated Machine machines = 7;
 }
 
 message Machine {
@@ -296,8 +292,8 @@ message Load {
   bool draining = 1;
   // The worker's capacity changed: as Hello.max_jobs. Unset: as it was.
   optional uint32 max_jobs = 3;
-  // Its machines changed: as Hello.machines, all of them. Unset: as they were.
-  Machines machines = 4;
+  // As Hello.machines, all of them, whenever max_jobs is present.
+  repeated Machine machines = 4;
 }
 
 message WorkerMsg {

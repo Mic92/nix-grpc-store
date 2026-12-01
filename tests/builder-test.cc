@@ -3,6 +3,7 @@
 // metric shows which ones hold.
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <future>
@@ -114,11 +115,17 @@ auto tellsItsMachines() -> bool
     // A Load always states the drain: the one with the machines repeats it.
     builder.setUnavailable(Builder::Unavailable::lowDisk, true);
     builder.setMachines(one);
-    const auto & said = sent.at(0).hello().machines().machines();
+    builder.setMaxJobs(2);
+    // The scheduler takes the machines with max_jobs: each Load of either has both.
+    constexpr size_t allSent = 7;
+    const auto & said = sent.at(0).hello().machines();
     return said.size() == 1 && said.Get(0).jobs() == 1 && said.Get(0).systems().at("x86_64-linux").features().Get(0) == "kvm"
-           && sent.at(1).load().has_machines() && sent.at(1).load().machines().machines().empty()
-           && !sent.at(2).load().has_machines() && !sent.at(3).hello().has_machines() && builder.machineCount() == 1
-           && sent.back().load().machines().machines().size() == 1 && sent.back().load().draining();
+           && sent.at(1).load().max_jobs() == 4 && sent.at(1).load().machines().empty()
+           && sent.at(2).load().max_jobs() == 3 && sent.at(2).load().machines().empty()
+           && sent.at(3).hello().machines().empty() && builder.machineCount() == 1
+           && sent.size() == allSent && sent.at(sent.size() - 2).load().machines().size() == 1
+           && sent.at(sent.size() - 2).load().max_jobs() == 3 && sent.at(sent.size() - 2).load().draining()
+           && sent.back().load().machines().size() == 1 && sent.back().load().max_jobs() == 2;
 }
 
 auto run() -> int

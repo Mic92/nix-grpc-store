@@ -200,9 +200,9 @@ void aLoadWithMaxJobsChangesTheSlots()
     farm.disp.workerGone(worker.conn);
 }
 
-// Hello.machines reaches the scheduler with the features a machine offers,
-// a Load that states none leaves them, and one that states machines, an
-// empty list too, replaces them.
+// Hello.machines reaches the scheduler with the features a machine offers.
+// A Load with max_jobs replaces them with its own, an empty list too, and
+// one without max_jobs leaves them.
 void aWorkersMachinesReachTheScheduler()
 {
     Farm farm;
@@ -215,7 +215,7 @@ void aWorkersMachinesReachTheScheduler()
     hel->set_max_jobs(3);
     nix::remote::MachineFeatures offered;
     offered.add_features("kvm");
-    auto * machine = hel->mutable_machines()->add_machines();
+    auto * machine = hel->add_machines();
     machine->mutable_systems()->emplace("x", offered);
     machine->set_jobs(1);
     farm.disp.workerMsgs(worker.conn, msgs);
@@ -231,20 +231,43 @@ void aWorkersMachinesReachTheScheduler()
     }
     assert(worker.expected == std::vector<std::string>{"a.drv"});
 
-    nix::remote::WorkerMsgs silent;
-    silent.add_msgs()->mutable_load()->set_max_jobs(3);
-    farm.disp.workerMsgs(worker.conn, silent);
+    nix::remote::WorkerMsgs drain;
+    drain.add_msgs()->mutable_load();
+    farm.disp.workerMsgs(worker.conn, drain);
     assert(worker.expected.size() == 1);
 
+    // As read from the wire: max_jobs in field 3, and each machine one field 4
+    // {1: map entry {1: system, 2: {1: feature}}, 2: jobs}.
+    auto const varint = [](uint64_t value) -> std::string {
+        constexpr uint64_t low = 0x7f;
+        constexpr uint64_t more = 0x80;
+        constexpr int bits = 7;
+        std::string out;
+        for (; value > low; value >>= bits) {
+            out.push_back(static_cast<char>((value & low) | more));
+        }
+        out.push_back(static_cast<char>(value));
+        return out;
+    };
+    constexpr int tagBits = 3;
+    auto const number = [&](uint64_t field, uint64_t value) -> std::string { return varint(field << tagBits) + varint(value); };
+    auto const bytes = [&](uint64_t field, const std::string & value) -> std::string {
+        constexpr uint64_t lengthDelimited = 2;
+        return varint(field << tagBits | lengthDelimited) + varint(value.size()) + value;
+    };
+    constexpr uint64_t maxJobsField = 3;
+    constexpr uint64_t machineField = 4;
+    std::string const entry = bytes(1, "x") + bytes(2, bytes(1, "kvm"));
+    std::string const two = bytes(1, entry) + number(2, 2);
     nix::remote::WorkerMsgs some;
-    auto * again = some.add_msgs()->mutable_load()->mutable_machines()->add_machines();
-    again->mutable_systems()->emplace("x", offered);
-    again->set_jobs(2);
+    bool const parsed =
+        some.add_msgs()->mutable_load()->ParseFromString(number(maxJobsField, 3) + bytes(machineField, two));
+    assert(parsed);
     farm.disp.workerMsgs(worker.conn, some);
     assert((worker.expected == std::vector<std::string>{"a.drv", "b.drv"}));
 
     nix::remote::WorkerMsgs none;
-    none.add_msgs()->mutable_load()->mutable_machines();
+    none.add_msgs()->mutable_load()->set_max_jobs(3);
     farm.disp.workerMsgs(worker.conn, none);
     assert(worker.expected.size() == 3);
     farm.disp.workerGone(worker.conn);
