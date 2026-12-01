@@ -160,5 +160,10 @@ pkgs.testers.runNixOSTest {
         # error of that fetch does not say why.
         said = machine.fail(f"nix copy --store '${client}' --to '${store}&restart-grace=1' {uses_src} 2>&1", timeout=300)
         assert "out of space: " in said and ", retrying" in said, said
+
+    with subtest("the full builder answers a path query out of space"):
+        absent = "/nix/store/00000000000000000000000000000000-absent"
+        said = machine.fail(f"nix path-info --store '${store}&restart-grace=1' {absent} 2>&1", timeout=300)
+        assert "out of space: " in said, said
   '';
 }

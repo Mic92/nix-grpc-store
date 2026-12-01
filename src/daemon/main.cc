@@ -569,6 +569,9 @@ public:
                     if (nixgrpc::LocalStore::lost(err)) {
                         throw;
                     }
+                    if (noRoomFor(*localStore, path, err)) {
+                        return noSpace(err.what());
+                    }
                     // invalid here and not substitutable: omitted from the reply
                     logDebug({{"event", "path_info_miss"}, {"path", name}, {"error", err.what()}});
                     continue;
