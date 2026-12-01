@@ -68,8 +68,8 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     quint typecheck scheduler.qnt
     quint typecheck push.qnt
     quint run scheduler.qnt --main schedFixed --invariant=safety --max-steps=30 --max-samples=30000
-    ! quint run scheduler.qnt --main schedNoPush --invariant=safety --max-steps=30 --max-samples=30000
-    ! quint run scheduler.qnt --main schedTerminal --invariant=safety --max-steps=30 --max-samples=30000
+    if quint run scheduler.qnt --main schedNoPush --invariant=safety --max-steps=30 --max-samples=30000 --seed=1; then echo "schedNoPush must break safety" >&2; exit 1; fi
+    if quint run scheduler.qnt --main schedTerminal --invariant=safety --max-steps=30 --max-samples=30000 --seed=1; then echo "schedTerminal must break safety" >&2; exit 1; fi
     # The scripted traces state what each of these variants breaks.
     quint test scheduler.qnt --main schedFixed --max-samples=100
     quint test scheduler.qnt --main schedNoRevoke --match dupBuildTest --max-samples=100
