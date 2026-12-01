@@ -4,25 +4,39 @@
 // leave without them: not by a normal exit, not by flushLog and _Exit (the
 // shutdown watchdog's way), not on a fatal signal while stderr has room. A
 // fatal signal does not wait for a full stderr, nor for more looks than its
-// grace has milliseconds.
+// grace has milliseconds. A child of fork writes its own lines, not its
+// parent's.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
+#include <ios>
+#include <iterator>
+#include <print>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
+#include <vector>
 
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h> // NOLINT(modernize-deprecated-headers): sigaction is POSIX, not in <csignal>.
 #include <stdio.h> // NOLINT(modernize-deprecated-headers): flockfile is POSIX, not in <cstdio>.
+#include <stdlib.h> // NOLINT(modernize-deprecated-headers): mkdtemp is POSIX, not in <cstdlib>.
+#include <sys/syscall.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -30,6 +44,10 @@
 #include "logfmt.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
+
+// LeakSanitizer's, where it runs.
+extern "C" void __lsan_disable() __attribute__((weak)); // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+extern "C" void __lsan_enable() __attribute__((weak)); // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
 
 namespace {
 
@@ -48,6 +66,52 @@ constexpr int flushed = 42;
 // A crash's grace that no child here waits out, and one that is soon over.
 constexpr std::chrono::hours longGrace{1};
 constexpr std::chrono::milliseconds shortGrace{1};
+
+// Waits for another process are bounded by this many readings, not a clock.
+constexpr int steps = 1'000'000;
+
+auto firstLine(const std::string & path) -> std::string
+{
+    std::ifstream file(path);
+    std::string line;
+    std::getline(file, line);
+    return line;
+}
+
+// A task's state, or '?' once it is gone.
+auto state(const std::string & task) -> char
+{
+    auto const line = firstLine(task + "/stat");
+    auto const end = line.rfind(')');
+    return end != std::string::npos && end + 2 < line.size() ? line.at(end + 2) : '?';
+}
+
+auto writesToStderr(const std::string & task) -> bool
+{
+    std::istringstream fields(firstLine(task + "/syscall"));
+    long number = -1;
+    long descriptor = -1;
+    return state(task) == 'S' && fields >> number >> std::hex >> descriptor && number == SYS_write
+           && descriptor == STDERR_FILENO;
+}
+
+auto waitsOnAFutex(const std::string & task) -> bool
+{
+    std::istringstream fields(firstLine(task + "/syscall"));
+    long number = -1;
+    return state(task) == 'S' && fields >> number && number == SYS_futex;
+}
+
+auto tasks(pid_t pid) -> std::vector<std::string> // NOLINT(misc-include-cleaner): pid_t comes from <sys/types.h>.
+{
+    std::vector<std::string> found;
+    std::error_code error;
+    auto const dir = "/proc/" + std::to_string(pid) + "/task";
+    for (std::filesystem::directory_iterator it(dir, error), end; !error && it != end; it.increment(error)) {
+        found.push_back(it->path().string());
+    }
+    return found;
+}
 
 // The state of a process's first thread, from /proc: 'R' while it runs, 'S'
 // asleep, 'Z' once the process is gone.
@@ -218,6 +282,109 @@ void aCrashEnds(Held held, std::chrono::milliseconds grace)
     assert(WIFEXITED(left.status) && WEXITSTATUS(left.status) == SIGABRT && "the crash left another way than it was to");
 }
 
+// A child of fork has neither its parent's writer nor the lines its parent
+// queued. With our stderr a full pipe, so that lines of ours wait in the
+// queue and our writer sleeps writing, a child logs to a file of its own,
+// flushes and exits. Its line must be there and none of ours, and it must
+// exit 0. A child that took its parent's writer for its own would wait for
+// it for good: found with one thread, asleep on a futex, three readings
+// running.
+void aForkedChildLogsOnlyItsOwn()
+{
+    constexpr int ourLines = 4;
+    constexpr size_t chunkBytes = 65536;
+    std::string dir = (std::filesystem::temp_directory_path() / "logfmt-test-XXXXXX").string();
+    assert(mkdtemp(dir.data()) != nullptr);
+    auto const file = std::filesystem::path(dir) / "stderr";
+    std::array<int, 2> err{};
+    assert(pipe2(err.data(), O_CLOEXEC) == 0);
+    auto const [errRead, errWrite] = err;
+    std::string const room(static_cast<size_t>(fcntl(errWrite, F_GETPIPE_SZ)), '\0'); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    // NOLINTNEXTLINE(misc-include-cleaner): ssize_t comes from <sys/types.h>.
+    assert(write(errWrite, room.data(), room.size()) == static_cast<ssize_t>(room.size()));
+    int const ourStderr = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    assert(ourStderr >= 0 && dup2(errWrite, STDERR_FILENO) >= 0);
+    // No assertion may fail while our stderr is the pipe: its message would
+    // wait for room too.
+    // A child that exits leaks the line our writer is writing at the fork:
+    // only the writer's stack, which the child does not have, holds it.
+    // LeakSanitizer is told to ignore these lines.
+    if (__lsan_disable != nullptr) {
+        __lsan_disable();
+    }
+    for (int seq = 0; seq < ourLines; seq++) {
+        logLine(LogLevel::info, {{"event", "parents"}, {"n", std::to_string(seq)}});
+    }
+    if (__lsan_enable != nullptr) {
+        __lsan_enable();
+    }
+    // The fork comes once our writer is found asleep writing to the pipe.
+    bool ready = false;
+    auto const self = "/proc/" + std::to_string(getpid()) + "/task/" + std::to_string(gettid());
+    for (int i = 0; i < steps && !ready; i++) {
+        auto const ours = tasks(getpid());
+        ready = std::ranges::any_of(ours, [&](const std::string & task) -> bool { return task != self && writesToStderr(task); });
+        std::this_thread::yield();
+    }
+    static_cast<void>(std::fflush(stdout)); // the child's exit would write it again
+    pid_t const child = fork();
+    if (child == 0) {
+        int const out = open(file.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600); // NOLINT(cppcoreguidelines-pro-type-vararg)
+        if (out < 0 || dup2(out, STDERR_FILENO) < 0) {
+            std::_Exit(2);
+        }
+        logLine(LogLevel::info, {{"event", "childs"}});
+        nixgrpc::flushLog();
+        // By exit: its atexit handler, the writer's, finds no writer to join.
+        std::exit(0); // NOLINT(concurrency-mt-unsafe): what is tested, a normal exit.
+    }
+    int status = 0;
+    bool exited = false;
+    bool stuck = false;
+    int alone = 0;
+    auto const main = "/proc/" + std::to_string(child) + "/task/" + std::to_string(child);
+    for (int i = 0; child > 0 && i < steps && !exited && !stuck; i++) {
+        exited = waitpid(child, &status, WNOHANG) == child;
+        alone = !exited && tasks(child).size() == 1 && waitsOnAFutex(main) ? alone + 1 : 0;
+        stuck = alone == 3;
+        std::this_thread::yield();
+    }
+    if (child > 0 && !exited) {
+        kill(child, SIGKILL);
+        waitpid(child, &status, 0);
+    }
+    // Our writer goes on once the pipe is read.
+    std::string ours;
+    std::thread reader([&] -> void {
+        std::array<char, chunkBytes> chunk{};
+        for (ssize_t got = 0; (got = read(errRead, chunk.data(), chunk.size())) > 0;) {
+            ours.append(chunk.data(), static_cast<size_t>(got));
+        }
+    });
+    nixgrpc::flushLog();
+    dup2(ourStderr, STDERR_FILENO);
+    close(ourStderr);
+    close(errWrite);
+    reader.join();
+    close(errRead);
+    std::ifstream stream(file);
+    std::string const text{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+    std::println("logfmt-test: forked: ready={} exited={} stuck={} status={:#x}", ready, exited, stuck, status);
+    // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has them.
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        std::println("logfmt-test: the child's stderr:\n{}", text);
+    }
+    static_cast<void>(std::fflush(stdout)); // before an assertion ends us
+    assert(ready && child > 0 && "our writer was not found writing to the full pipe before the fork");
+    assert(!stuck && exited && "a child of fork waited for its parent's log writer");
+    // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has them.
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0 && "a child of fork did not leave by its exit");
+    assert(!text.contains("event=parents") && "a child of fork wrote lines its parent had queued");
+    assert(text.contains("event=childs") && "a line a child of fork logged is missing");
+    assert(ours.contains("event=parents n=" + std::to_string(ourLines - 1)) && "a line we logged before a fork is missing");
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 auto main() -> int
@@ -253,6 +420,9 @@ try {
         },
         0,
         " n=3\nleft\n");
+    // Last: it starts our own writer.
+    nixgrpc::startLogWriter(longGrace);
+    aForkedChildLogsOnlyItsOwn();
     return 0;
 } catch (std::exception &) {
     return 1;

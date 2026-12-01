@@ -16,12 +16,14 @@
 #include <cstdlib>
 #include <ctime>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h> // NOLINT(modernize-deprecated-headers): sigaction is POSIX, not in <csignal>.
 #include <unistd.h>
 
@@ -134,6 +136,10 @@ public:
         running = true;
         crashTicks = crashGrace.count();
         static_cast<void>(std::atexit([] -> void { get().close(); }));
+        // A child of fork has neither the writer nor the lines queued: they
+        // are its parent's. It writes its own lines itself.
+        static_cast<void>(::pthread_atfork(
+            [] -> void { get().mutex.lock(); }, [] -> void { get().mutex.unlock(); }, [] -> void { get().forked(); }));
     }
 
     // From a fatal signal's handler: waits for the writer to write what was
@@ -196,7 +202,25 @@ private:
             closed = true;
         }
         queued.notify_all();
-        writer.join();
+        if (writer.joinable()) {
+            writer.join();
+        }
+    }
+
+    // In the child of fork, whose one thread forked holding the lock.
+    void forked()
+    {
+        lines.clear();
+        written = pushed.load();
+        running = false;
+        // The parent's thread: dropped, neither joined nor destroyed.
+        std::construct_at(&writer);
+        // A condition variable may count the parent's waiters, or hold its
+        // internal lock as a thread of the parent left it in a notify: anew,
+        // for the exit's notify.
+        std::construct_at(&queued);
+        std::construct_at(&drained);
+        mutex.unlock();
     }
 };
 
