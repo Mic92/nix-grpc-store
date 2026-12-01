@@ -252,23 +252,26 @@ void testCancelAndClientGone()
     std::vector<Assign> out;
     shard.want(1, {.drvPath = "a.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
     shard.want(2, {.drvPath = "a.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
-    assert(!shard.cancel(1, "a.drv"));
+    assert(!shard.cancel(1, "a.drv", 0));
     assert(shard.queued() == 1);
-    assert(!shard.cancel(2, "a.drv"));
+    assert(!shard.cancel(2, "a.drv", 0));
     assert(shard.queued() == 0);
     shard.want(1, {.drvPath = "b.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
     auto const w0 = hello(shard, "w0", 1);
     shard.dispatch(out);
     // The build is kept for a client that left, counted from its last leave.
-    shard.clientGone(1, 0);
+    std::vector<std::pair<DrvId, WorkerId>> gone;
+    std::vector<DrvId> kept;
+    shard.clientGone(1, 0, gone, kept);
     shard.want(1, {.drvPath = "b.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
-    shard.clientGone(1, 30);
+    shard.clientGone(1, 30, gone, kept);
+    assert(gone.empty() && kept.empty());
     Revokes revokes;
     shard.expire(Core::holdMs + 29, revokes);
     assert(revokes.empty());
     shard.expire(Core::holdMs + 30, revokes);
     assert(revokes.size() == 1 && revokes[0].first == w0);
-    assert(!shard.cancel(9, "nope.drv"));
+    assert(!shard.cancel(9, "nope.drv", 0));
 }
 
 void testDraining()
@@ -387,7 +390,7 @@ void checkStats(Core & shard)
     sts = shard.stats();
     assert(stat("aarch64", "big,kvm").queued == 1 && stat("aarch64", "big,kvm").unplaceable == 1);
     assert(stat("aarch64").queued == 0);
-    shard.cancel(1, "e.drv");
+    shard.cancel(1, "e.drv", 0);
 }
 
 // Wants for systems no worker offers are kept, but only for a few systems,
@@ -402,7 +405,7 @@ void testUnofferedSystems()
     }
     assert(!shard.admitsSystem("one-too-many"));
     assert(shard.admitsSystem("sys0"));
-    shard.cancel(1, "sys0.drv");
+    shard.cancel(1, "sys0.drv", 0);
     assert(shard.admitsSystem("one-too-many"));
     assert(!shard.stats().contains({.system = "sys0", .features = ""}));
 }
@@ -632,7 +635,7 @@ void testRunningFollowsTheWorker()
     std::vector<Assign> out;
     shard.want(1, {.drvPath = "a.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
     shard.dispatch(out);
-    assert(out.size() == 1 && shard.cancel(1, "a.drv") == w0);
+    assert(out.size() == 1 && shard.cancel(1, "a.drv", 1000) == w0);
     assert(stat().free == 0 && stat().running == 1);
 }
 
@@ -781,8 +784,10 @@ void testOwnersShareTheirPlace()
     assert(std::ranges::count_if(out, [](const Assign & asg) -> bool { return asg.clients == std::vector<ClientId>{4}; }) == 2);
 
     // The owner's count ends with its clients.
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    std::vector<DrvId> kept;
     for (ClientId client = 1; client <= 3; client++) {
-        shard.clientGone(client, 0);
+        shard.clientGone(client, 0, revokes, kept);
     }
     shard.clientOwner(5, "ci");
     shard.want(5, {.drvPath = "5a", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
@@ -813,7 +818,7 @@ void testARestingClientRefusesADeadWorker()
     auto const flush = [&] -> void {
         auto part = exe.takeBatch();
         for (size_t idx = 0; idx < part.cancels.size(); idx++) {
-            shard.cancel(client, drv.drvPath);
+            shard.cancel(client, drv.drvPath, 0);
         }
         if (!part.cancels.empty()) {
             part = exe.takeBatch();
@@ -854,6 +859,532 @@ void testARestingClientRefusesADeadWorker()
     assert(run && run->second.addr == "w1");
 }
 
+// A linger without a lease id, as clients before Want.lease_id send it.
+auto lingerWant(std::string_view drv, double lingerMs) -> Core::WantInfo
+{
+    return {.drvPath = drv, .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0, .lingerMs = lingerMs};
+}
+
+auto leaseWant(std::string_view drv, double lingerMs, std::string_view lease) -> Core::WantInfo
+{
+    return {
+        .drvPath = drv,
+        .inputs = {},
+        .system = "x",
+        .features = {},
+        .cpHintMs = 0,
+        .lingerMs = lingerMs,
+        .leaseId = lease};
+}
+
+struct Gone
+{
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    std::vector<DrvId> kept;
+};
+
+auto gone(Core & shard, ClientId client, double nowMs) -> Gone
+{
+    Gone left;
+    shard.clientGone(client, nowMs, left.revokes, left.kept);
+    return left;
+}
+
+// A chain of time-bounded clients asks that its build be kept 600 s once
+// it leaves (Want.linger_s). Its first link goes while another drv waits for
+// the slot: the build stays assigned, holding the slot, and the next link,
+// 55 s on, follows the same assignment. Nothing is revoked while a follower
+// is left. The last link goes and nobody comes back: revoked when its
+// linger is over, not before, and the slot goes to the waiting drv.
+void testLingerKeepsAChainsBuild()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(1, lingerWant("chain.drv", 600e3), 0);
+    shard.dispatch(out);
+    assert(out.size() == 1 && out[0].worker == w0);
+    shard.want(9, lingerWant("waiting.drv", 0), 0);
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    std::vector<DrvId> kept;
+    shard.clientGone(1, 1000, revokes, kept);
+    assert(revokes.empty() && kept.size() == 1 && kept[0] == out[0].drv);
+    shard.dispatch(out);
+    assert(out.size() == 1); // the slot stays the chain's
+    shard.expireLingers(56000, revokes);
+    assert(revokes.empty());
+    auto res = shard.want(2, lingerWant("chain.drv", 600e3), 56000);
+    assert(res.assigned && res.assigned->first == w0 && res.assigned->second == out[0].assignId);
+    assert(res.idleMs && *res.idleMs == 55000);
+    shard.expireLingers(1e12, revokes);
+    assert(revokes.empty()); // a follower again: nothing kept
+    kept.clear();
+    shard.clientGone(2, 100000, revokes, kept);
+    assert(revokes.empty() && kept.size() == 1);
+    shard.expireLingers(100000 + 600e3 - 1, revokes);
+    assert(revokes.empty());
+    shard.expireLingers(100000 + 600e3, revokes);
+    assert(revokes.size() == 1 && revokes[0].first == out[0].drv && revokes[0].second == w0);
+    shard.expireLingers(1e12, revokes);
+    assert(revokes.size() == 1); // once
+    // Revoked, it holds the slot until its Done.
+    shard.dispatch(out);
+    assert(out.size() == 1);
+    shard.done(lease(shard, w0, "chain.drv"), {});
+    assert(!shard.findDrv("chain.drv"));
+    shard.dispatch(out);
+    assert(out.size() == 2 && shard.entry(out[1].drv)->drvPath == "waiting.drv");
+}
+
+// The longest linger any follower asked for counts, even when the last to
+// go asked for none; a client that asked for none on its own is revoked as
+// it goes (testCancelAndClientGone). A build that finishes while kept is
+// forgotten, and its linger with it.
+void testLingerLongestAndDone()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 2);
+    shard.want(1, lingerWant("a.drv", 600e3), 0);
+    shard.want(2, lingerWant("a.drv", 0), 0);
+    shard.want(3, lingerWant("b.drv", 0), 0);
+    shard.dispatch(out);
+    assert(out.size() == 2);
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    std::vector<DrvId> kept;
+    shard.clientGone(1, 0, revokes, kept);
+    assert(revokes.empty() && kept.empty()); // client 2 still follows it
+    shard.clientGone(2, 1000, revokes, kept);
+    assert(revokes.empty() && kept.size() == 1);
+    shard.clientGone(3, 1000, revokes, kept);
+    assert(revokes.empty() && kept.size() == 1); // b is held for client 3's return
+    Revokes held;
+    shard.expire(1000 + Core::holdMs, held);
+    assert(held.size() == 1 && held[0].first == w0 && held[0].second == "b.drv");
+    shard.done(lease(shard, w0, "a.drv"), {{"/nix/store/a-out", 1}});
+    assert(!shard.findDrv("a.drv"));
+    revokes.clear();
+    shard.expireLingers(1e12, revokes);
+    assert(revokes.empty());
+}
+
+// A chain's link leaves while its build still waits for the slot. Kept, it holds
+// its place but is not placed while nobody is there to take it: the slot
+// that frees in the gap goes to the drv queued after it, and the next link,
+// back 20 s on, gets the next slot ahead of a drv that came in the gap.
+// Without a linger it is forgotten as its client goes
+// (testCancelAndClientGone) and comes back behind that drv. A kept queued
+// drv nobody comes back for is forgotten when its linger is over.
+void testLingerKeepsAQueuedPlace()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(7, lingerWant("busy.drv", 0), 0);
+    shard.dispatch(out);
+    assert(out.size() == 1);
+    shard.want(1, lingerWant("chain.drv", 600e3), 1000);
+    shard.want(8, lingerWant("after.drv", 0), 2000);
+    shard.dispatch(out);
+    assert(out.size() == 1); // w0 is full
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    std::vector<DrvId> kept;
+    shard.clientGone(1, 45000, revokes, kept);
+    auto const chain = shard.findDrv("chain.drv");
+    assert(chain && revokes.empty() && kept.size() == 1 && kept[0] == *chain);
+    shard.done(lease(shard, w0, "busy.drv"), {});
+    shard.dispatch(out);
+    assert(out.size() == 2 && shard.entry(out[1].drv)->drvPath == "after.drv");
+    assert(shard.findDrv("chain.drv") == chain && shard.queued() == 1);
+    shard.want(9, lingerWant("later.drv", 0), 50000);
+    auto const res = shard.want(2, lingerWant("chain.drv", 600e3), 65000);
+    assert(!res.assigned && res.idleMs && *res.idleMs == 20000);
+    shard.done(lease(shard, w0, "after.drv"), {});
+    shard.dispatch(out);
+    assert(out.size() == 3 && out[2].drv == *chain && out[2].clients == std::vector<ClientId>{2});
+    shard.want(3, lingerWant("gone.drv", 1000), 70000);
+    kept.clear();
+    shard.clientGone(3, 71000, revokes, kept);
+    assert(kept.size() == 1 && shard.findDrv("gone.drv"));
+    assert(shard.expireLingers(71999, revokes).empty());
+    assert(shard.findDrv("gone.drv"));
+    // Forgotten, and said so: the dispatcher logs it and exports the stats.
+    assert(shard.expireLingers(72000, revokes) == std::vector<std::string>{"gone.drv"});
+    assert(revokes.empty() && !shard.findDrv("gone.drv"));
+}
+
+// Assigned and kept, a drv whose Expect runs out (Done NO_SHOW: its client
+// left before sending the build) goes back to its place in the queue, not
+// away. One whose worker goes is held for it (Core::holdMs), not forgotten;
+// a worker that comes back running it has it again, kept until its linger
+// is over.
+void testLingerOutlivesNoShowAndWorkerLoss()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(1, lingerWant("chain.drv", 600e3), 0);
+    shard.dispatch(out);
+    assert(out.size() == 1 && out[0].worker == w0);
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    std::vector<DrvId> kept;
+    shard.clientGone(1, 1000, revokes, kept);
+    assert(revokes.empty() && kept.size() == 1);
+    shard.giveBack(lease(shard, w0, "chain.drv"), GaveBack::drv);
+    auto const chain = shard.findDrv("chain.drv");
+    assert(chain && shard.entry(*chain)->worker == noWorker && shard.queued() == 1);
+    shard.dispatch(out);
+    assert(out.size() == 1); // nobody to take it
+    auto const res = shard.want(2, lingerWant("chain.drv", 600e3), 20000);
+    assert(res.idleMs && !res.assigned);
+    shard.dispatch(out);
+    assert(out.size() == 2 && out[1].drv == *chain && out[1].clients == std::vector<ClientId>{2});
+    kept.clear();
+    shard.clientGone(2, 30000, revokes, kept);
+    assert(revokes.empty() && kept.size() == 1);
+    shard.workerGone(w0, 30000);
+    assert(shard.findDrv("chain.drv") == chain && shard.entry(*chain)->worker == w0 && shard.queued() == 0);
+    hello(shard, "w0", 1, {"chain.drv"});
+    assert(shard.entry(*chain)->worker == w0 && shard.queued() == 0);
+    shard.expireLingers(30000 + 600e3 - 1, revokes);
+    assert(revokes.empty());
+    shard.expireLingers(30000 + 600e3, revokes);
+    assert(revokes.size() == 1 && revokes[0].first == *chain && revokes[0].second == w0);
+}
+
+// A kept build given back with no client to take it (a NO_SHOW, or a lost
+// Done: the worker's next Hello leaves it out) waits in its place, and is
+// placed again only for a client of it. With nobody back it is never
+// placed, so it meets no further Expect and no further NO_SHOW: once
+// requeued, it stays so until its lease ends, and is then forgotten.
+void testKeptBuildPlacedOnlyForAClient()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(1, leaseWant("chain.drv", 600e3, "chain"), 0);
+    shard.dispatch(out);
+    assert(out.size() == 1 && out[0].worker == w0);
+    assert(gone(shard, 1, 1000).kept.size() == 1);
+    // Its Done is lost; the worker reconnects and no longer runs it.
+    hello(shard, "w0", 1);
+    auto const chain = shard.findDrv("chain.drv");
+    assert(chain && shard.entry(*chain)->worker == noWorker && shard.entry(*chain)->idleSinceMs);
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    for (int tick = 0; tick < 60; tick++) {
+        assert(shard.expireLingers(2000 + (tick * 10000.0), revokes).empty());
+        shard.dispatch(out);
+        assert(out.size() == 1 && shard.entry(*chain)->worker == noWorker);
+    }
+    assert(shard.expireLingers(1000 + 600e3, revokes) == std::vector<std::string>{"chain.drv"});
+    assert(revokes.empty() && !shard.findDrv("chain.drv"));
+}
+
+// A kept build placed again keeps that placement against the earlier
+// placement's late give-back, as any build does (a Done ends only the
+// placement it names). The first placement's Done is lost (the worker's
+// next Hello leaves the drv out) and the build waits, kept; the chain's
+// next link is back, the build is placed on w0 again, and that link leaves
+// too. The first placement's give-back arrives then and ends nothing: it
+// would have put the kept build back in the queue and freed the slot the
+// builder still holds it in. The second placement's own give-back puts it
+// back, kept.
+void testStaleDoneLeavesAKeptPlacement()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(1, leaseWant("chain.drv", 600e3, "chain"), 0);
+    shard.dispatch(out);
+    assert(out.size() == 1 && out[0].worker == w0);
+    auto const first = out[0].assignId;
+    assert(gone(shard, 1, 1000).kept.size() == 1);
+    hello(shard, "w0", 1);
+    auto const chain = shard.findDrv("chain.drv");
+    assert(chain && shard.entry(*chain)->worker == noWorker && shard.queued() == 1);
+    shard.want(2, leaseWant("chain.drv", 600e3, "chain"), 20000);
+    shard.dispatch(out);
+    assert(out.size() == 2 && out[1].drv == *chain && out[1].worker == w0 && out[1].assignId != first);
+    auto const second = out[1].assignId;
+    assert(gone(shard, 2, 30000).kept.size() == 1);
+    assert(!shard.giveBack({.worker = w0, .drvPath = "chain.drv", .assignId = first}, GaveBack::drv));
+    assert(shard.entry(*chain)->worker == w0 && shard.entry(*chain)->assignId == second && shard.queued() == 0);
+    assert(shard.giveBack({.worker = w0, .drvPath = "chain.drv", .assignId = second}, GaveBack::drv));
+    assert(shard.entry(*chain)->worker == noWorker && shard.entry(*chain)->idleSinceMs && shard.queued() == 1);
+}
+
+// Two chains keep x.drv, each by its own lease. One stops and releases its
+// lease: the build stays kept for the other, whose next link follows it The second chain's release lets it go.
+void testReleaseEndsOnlyItsLease()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(1, leaseWant("x.drv", 600e3, "chain1"), 0);
+    shard.want(2, leaseWant("x.drv", 600e3, "chain2"), 0);
+    shard.dispatch(out);
+    assert(out.size() == 1);
+    assert(gone(shard, 1, 1000).kept.empty()); // chain 2's link still follows
+    auto const left = gone(shard, 2, 2000);
+    assert(left.revokes.empty() && left.kept.size() == 1);
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    assert(shard.release("chain1", 3000, 3000 + 600e3, revokes) == 1);
+    assert(revokes.empty());
+    auto const res = shard.want(4, leaseWant("x.drv", 600e3, "chain2"), 30000);
+    assert(res.assigned && res.assigned->first == w0 && res.idleMs && *res.idleMs == 28000);
+    assert(gone(shard, 4, 40000).kept.size() == 1);
+    assert(shard.release("chain2", 41000, 41000 + 600e3, revokes) == 1);
+    assert(revokes.size() == 1 && revokes[0].first == out[0].drv && revokes[0].second == w0);
+    assert(shard.release("chain2", 42000, 42000 + 600e3, revokes) == 0); // once
+}
+
+// A lease id is one chain, so its latest link says how long the lease
+// lasts, a shorter linger too; without an id the longest counts
+// (testLingerLongestAndDone).
+void testLeaseLatestLingerCounts()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(1, leaseWant("x.drv", 600e3, "chain"), 0);
+    shard.dispatch(out);
+    assert(gone(shard, 1, 1000).kept.size() == 1);
+    shard.want(2, leaseWant("x.drv", 30e3, "chain"), 2000);
+    assert(gone(shard, 2, 3000).kept.size() == 1);
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    // The latest link's 30 s, not the first's 600 s, but no sooner than
+    // the hold for client 2's return.
+    static_assert(30e3 < Core::holdMs && Core::holdMs < 600e3);
+    shard.expireLingers(3000 + Core::holdMs - 1, revokes);
+    assert(revokes.empty());
+    shard.expireLingers(3000 + Core::holdMs, revokes);
+    assert(revokes.size() == 1 && revokes[0].first == out[0].drv && revokes[0].second == w0);
+}
+
+// A client without a lease (an interactive `nix build`: linger 0) asks for a
+// build kept for a chain and is interrupted: the build stays kept until the
+// chain's lease is over, counted from its own link's departure.
+void testLeaselessFollowerKeepsTheLease()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(1, leaseWant("x.drv", 600e3, "chain"), 0);
+    shard.dispatch(out);
+    assert(gone(shard, 1, 1000).kept.size() == 1);
+    auto const res = shard.want(5, lingerWant("x.drv", 0), 5000);
+    assert(res.assigned && res.idleMs && *res.idleMs == 4000);
+    auto const left = gone(shard, 5, 8000);
+    assert(left.revokes.empty() && left.kept.size() == 1);
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    shard.expireLingers(1000 + 600e3 - 1, revokes);
+    assert(revokes.empty());
+    shard.expireLingers(1000 + 600e3, revokes);
+    assert(revokes.size() == 1 && revokes[0].second == w0);
+}
+
+// The release reaches the scheduler before the stopped link has left it
+// (its nix-daemon tears the link's hook down after the CLI exits): the
+// build is let go as that link leaves, not kept for 600 s. A Want with the released lease, from a link on its way out, keeps
+// nothing either.
+void testReleaseBeforeTheLinkLeaves()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 2);
+    shard.want(1, leaseWant("x.drv", 600e3, "chain"), 0);
+    shard.dispatch(out);
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    assert(shard.release("chain", 1000, 1000 + 600e3, revokes) == 1);
+    assert(revokes.empty()); // link 1 still follows it
+    auto const left = gone(shard, 1, 1100);
+    assert(left.kept.empty() && left.revokes.size() == 1 && left.revokes[0].second == w0);
+    shard.want(2, leaseWant("y.drv", 600e3, "chain"), 2000);
+    shard.dispatch(out);
+    auto const late = gone(shard, 2, 2100);
+    assert(late.kept.empty() && late.revokes.size() == 1);
+    // Once the lease could no longer be in any Want's linger, it is free.
+    shard.expireLingers(1000 + 600e3, revokes);
+    shard.want(3, leaseWant("z.drv", 600e3, "chain"), 1000 + 600e3);
+    assert(gone(shard, 3, 1001 + 600e3).kept.size() == 1);
+}
+
+// A Release that reaches the scheduler before any Want of its lease (the
+// chain stopped while its link's build hook was still on its way) is
+// remembered all the same: that link's late Want keeps nothing once it
+// leaves.
+void testReleaseBeforeAnyWant()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    assert(shard.release("late", 0, 600e3, revokes) == 0 && revokes.empty());
+    shard.want(1, leaseWant("x.drv", 600e3, "late"), 1000);
+    shard.dispatch(out);
+    assert(out.size() == 1 && out[0].worker == w0);
+    auto const left = gone(shard, 1, 2000);
+    assert(left.kept.empty() && left.revokes.size() == 1 && left.revokes[0].second == w0);
+}
+
+// A release is a message, not a client of the build: releasing a kept
+// queued build forgets it, and never places it.
+void testReleaseNeverPlaces()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(9, lingerWant("busy.drv", 0), 0);
+    shard.dispatch(out);
+    shard.want(1, leaseWant("q.drv", 600e3, "chain"), 1000);
+    shard.dispatch(out);
+    assert(out.size() == 1);
+    assert(gone(shard, 1, 2000).kept.size() == 1);
+    shard.done(lease(shard, w0, "busy.drv"), {});
+    shard.dispatch(out);
+    assert(out.size() == 1); // kept, not placed
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    assert(shard.release("chain", 3000, 3000 + 600e3, revokes) == 1);
+    shard.dispatch(out);
+    assert(revokes.empty() && out.size() == 1 && !shard.findDrv("q.drv"));
+}
+
+// A Cancel ends the canceller's own lease on the drv, not another chain's;
+// its sole follower's Cancel revokes it at once, whatever it declared.
+void testCancelEndsOnlyItsLease()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(1, leaseWant("x.drv", 600e3, "chain1"), 0);
+    shard.want(2, leaseWant("x.drv", 600e3, "chain2"), 0);
+    shard.dispatch(out);
+    assert(!shard.cancel(1, "x.drv", 1000));
+    assert(gone(shard, 2, 2000).kept.size() == 1);
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    assert(shard.release("chain1", 3000, 3000 + 600e3, revokes) == 0); // the Cancel ended it
+    assert(shard.release("chain2", 3000, 3000 + 600e3, revokes) == 1 && revokes.size() == 1);
+    shard.done(lease(shard, w0, "x.drv"), {});
+    shard.want(3, leaseWant("y.drv", 600e3, "chain3"), 4000);
+    shard.dispatch(out);
+    assert(shard.cancel(3, "y.drv", 5000) == w0);
+    revokes.clear();
+    shard.expireLingers(1e12, revokes);
+    assert(revokes.empty()); // nothing kept
+}
+
+// A kept running build holds its worker's slot: the stats count it as
+// running, and as lingering. A kept queued build is lingering, not
+// queued: nobody wants it placed until its client is back.
+void testLingerStats()
+{
+    Core shard;
+    std::vector<Assign> out;
+    hello(shard, "w0", 1);
+    shard.want(1, lingerWant("a.drv", 600e3), 0);
+    shard.dispatch(out);
+    shard.want(1, lingerWant("b.drv", 600e3), 0);
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    std::vector<DrvId> kept;
+    shard.clientGone(1, 1000, revokes, kept);
+    assert(kept.size() == 2);
+    auto sts = shard.stats();
+    auto const & sst = sts[{.system = "x", .features = ""}];
+    assert(sst.slots == 1 && sst.free == 0 && sst.running == 1 && sst.lingering == 2 && sst.queued == 0);
+}
+
+// A client whose stream breaks reconnects and Wants its builds again. Until
+// its hold (Core::holdMs) is over, an assigned build its last client left that way
+// stays assigned without a lease, and the client back follows the same
+// placement; one nobody comes back for is revoked then. A queued one is
+// forgotten at once, and a Cancel revokes at once.
+// A client's return to a build kept for its lease ends the hold for it, not
+// the hold for a worker that is down: the drv is queued again when that ends.
+void testAReturningClientKeepsTheWorkersHold()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(1, leaseWant("a.drv", 600e3, "chain"), 0);
+    shard.dispatch(out);
+    assert(out.size() == 1);
+    shard.workerGone(w0, 1000);
+    auto left = gone(shard, 1, 2000);
+    assert(left.revokes.empty() && left.kept.size() == 1);
+    shard.want(2, lingerWant("a.drv", 0), 3000);
+    Revokes revokes;
+    assert(shard.expire(2000 + Core::holdMs, revokes) && revokes.empty());
+    assert(shard.queued() == 1);
+}
+
+void testHoldKeepsAnAssignedBuild()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 2);
+    shard.want(1, lingerWant("a.drv", 0), 0);
+    shard.want(1, lingerWant("b.drv", 0), 0);
+    shard.dispatch(out);
+    assert(out.size() == 2);
+    shard.want(1, lingerWant("q.drv", 0), 0);
+    auto left = gone(shard, 1, 1000);
+    // Held, not kept: only a lease keeps a build.
+    assert(left.revokes.empty() && left.kept.empty() && !shard.findDrv("q.drv"));
+    Revokes revokes;
+    shard.expire(1000 + Core::holdMs - 1, revokes);
+    assert(revokes.empty());
+    auto const res = shard.want(2, lingerWant("a.drv", 0), 5000);
+    assert(res.assigned && res.assigned->first == w0 && res.assigned->second == out[0].assignId);
+    shard.expire(1000 + Core::holdMs, revokes);
+    assert(revokes.size() == 1 && revokes[0].first == w0 && revokes[0].second == "b.drv");
+    assert(shard.cancel(2, "a.drv", 1000 + Core::holdMs + 1) == w0);
+}
+
+// A Release while a link still follows its build: once that link's stream
+// ends, nobody of the chain comes back, so the build gets no reconnect
+// grace. Another client's broken stream still gets one.
+void testReleasedClientGetsNoGrace()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 2);
+    shard.want(1, leaseWant("x.drv", 600e3, "chain"), 0);
+    shard.want(2, lingerWant("y.drv", 0), 0);
+    shard.dispatch(out);
+    assert(out.size() == 2);
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    assert(shard.release("chain", 1000, 1000 + 600e3, revokes) == 1);
+    assert(revokes.empty()); // link 1 still follows it
+    auto const left = gone(shard, 1, 1100);
+    assert(left.kept.empty() && left.revokes.size() == 1 && left.revokes[0].second == w0);
+    auto const other = gone(shard, 2, 1100);
+    assert(other.revokes.empty() && other.kept.empty()); // held
+}
+
+// A Release ends the reconnect grace of a client of its own lease only. A
+// build whose last follower had no lease keeps that client's grace when
+// another client's lease on it is released.
+void testReleaseKeepsAnotherClientsGrace()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 2);
+    shard.want(1, leaseWant("x.drv", 600e3, "chain"), 0);
+    shard.want(2, lingerWant("x.drv", 0), 0);
+    shard.dispatch(out);
+    assert(out.size() == 1);
+    assert(gone(shard, 1, 1000).kept.empty()); // client 2 still follows
+    assert(gone(shard, 2, 1100).kept.size() == 1);
+    std::vector<std::pair<DrvId, WorkerId>> revokes;
+    assert(shard.release("chain", 1200, 1200 + 600e3, revokes) == 1);
+    assert(revokes.empty()); // client 2's hold still runs
+    Revokes held;
+    shard.expire(1100 + Core::holdMs - 1, held);
+    assert(held.empty());
+    shard.expire(1100 + Core::holdMs, held);
+    assert(held.size() == 1 && held[0].first == w0);
+}
+
 } // namespace
 // NOLINTEND(*-magic-numbers, *-avoid-unchecked-container-access, bugprone-unchecked-optional-access, readability-identifier-length)
 
@@ -873,6 +1404,24 @@ try {
     testCancelAndClientGone();
     testRunningFollowsTheWorker();
     testHelloHoldsUnfollowed();
+    testLingerKeepsAChainsBuild();
+    testLingerLongestAndDone();
+    testLingerKeepsAQueuedPlace();
+    testLingerOutlivesNoShowAndWorkerLoss();
+    testKeptBuildPlacedOnlyForAClient();
+    testStaleDoneLeavesAKeptPlacement();
+    testLingerStats();
+    testReleaseEndsOnlyItsLease();
+    testLeaseLatestLingerCounts();
+    testLeaselessFollowerKeepsTheLease();
+    testReleaseBeforeTheLinkLeaves();
+    testReleaseBeforeAnyWant();
+    testReleaseNeverPlaces();
+    testCancelEndsOnlyItsLease();
+    testHoldKeepsAnAssignedBuild();
+    testAReturningClientKeepsTheWorkersHold();
+    testReleasedClientGetsNoGrace();
+    testReleaseKeepsAnotherClientsGrace();
     testDraining();
     testFeatures();
     testStuckFeatureSet();
