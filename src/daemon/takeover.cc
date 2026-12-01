@@ -301,8 +301,8 @@ Predecessor::Predecessor(pid_t pid, const Detached * reload)
         throw nix::SysError("takeover: connecting to process %d", pid);
     }
     // The name is no proof: anyone can listen on it while that process does not.
-    if (auto const cred = peerCred(sock.get()); cred.pid != pid) {
-        throw nix::Error("takeover: process %d answered for process %d", cred.pid, pid);
+    if (auto const cred = peerCred(sock.get()); cred.pid != pid || cred.uid != ::geteuid()) {
+        throw nix::Error("takeover: process %d (uid %d) answered for process %d", cred.pid, cred.uid, pid);
     }
     // Until the sockets come, or systemd gives up on the reload. Not until a
     // signal: the read below would wait on without a look at the reload.
