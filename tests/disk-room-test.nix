@@ -15,10 +15,18 @@ let
   # 1 MiB, more than the room the test leaves.
   pad = pkgs.lib.concatStrings (pkgs.lib.replicate 65536 "0123456789abcdef");
   expr = pkgs.writeText "drvs.nix" ''
+    { src ? null }:
     let
       system = builtins.currentSystem;
     in
     rec {
+      # A drv whose one reference is `src`.
+      usesSrc = derivation {
+        name = "uses-src";
+        inherit system;
+        builder = "/bin/sh";
+        args = [ "-c" "test -s ''${builtins.storePath src} && echo used > $out" ];
+      };
       big = derivation {
         name = "big-drv";
         inherit system;
@@ -114,6 +122,12 @@ pkgs.testers.runNixOSTest {
     only_in_niks3(out)
     machine.succeed(f"nix copy --store '${client}' --to '${store}' {user}")
 
+    # A source only in niks3, and a drv that refers to it, only in the client.
+    src = machine.succeed("echo room > /tmp/src && nix store add-file --store '${client}' /tmp/src").strip()
+    machine.succeed(f"nix copy --store '${client}' --to '${store}' {src}")
+    only_in_niks3(src)
+    uses_src = machine.succeed(f"nix-instantiate --store '${client}' ${expr} -A usesSrc --argstr src {src}").strip()
+
     # The store's filesystem shrunk to what it holds and 256 KiB: inodes to
     # spare, bytes fewer than either NAR.
     used = int(machine.succeed("df --output=used -B1 /nix/.rw-store | tail -n1"))
@@ -134,5 +148,17 @@ pkgs.testers.runNixOSTest {
     with subtest("an input the builder has no room to fetch sends the drv elsewhere"):
         said = bounced(user)
         assert f"{os.path.basename(user)}: roomless: out of space: " in said, said
+
+    # Now not a byte left; inodes still to spare.
+    used = int(machine.succeed("df --output=used -B1 /nix/.rw-store | tail -n1"))
+    machine.succeed(f"mount -o remount,size={used} /nix/.rw-store")
+    left = int(machine.succeed("df --output=avail -B1 /nix/store | tail -n1"))
+    assert left == 0, left
+
+    with subtest("an upload the full builder cannot complete is answered out of space"):
+        # The builder completes the drv's reference from niks3, and nix's
+        # error of that fetch does not say why.
+        said = machine.fail(f"nix copy --store '${client}' --to '${store}&restart-grace=1' {uses_src} 2>&1", timeout=300)
+        assert "out of space: " in said and ", retrying" in said, said
   '';
 }
