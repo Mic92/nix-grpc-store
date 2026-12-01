@@ -737,6 +737,67 @@ fn queue_gauges_show_a_burst_while_every_build_blocks() {
     assert!(waits >= slots + 2, "{waits}");
 }
 
+/// A builder the balancer cannot connect to still holds its session with
+/// the scheduler and is given builds. The client hands each one back, and
+/// that first bounce off the builder costs none of `reschedule-retries`.
+#[test]
+fn a_builder_the_balancer_cannot_reach_hands_its_builds_to_another() {
+    farm_ready();
+    let sys = system();
+    let ldr = leader();
+    let cut = standby();
+    fn reject(node: Node, op: &str) {
+        succeed(
+            node,
+            &["iptables", op, "INPUT", "-p", "tcp", "-s", "lb", "--dport", "50051", "-j", "REJECT", "--reject-with", "tcp-reset"],
+        );
+    }
+    struct Accept(Node);
+    impl Drop for Accept {
+        fn drop(&mut self) {
+            reject(self.0, "-D");
+        }
+    }
+    reject(cut, "-I");
+    let accept = Accept(cut);
+    retry(30, "the balancer lost the builder", || unhealthy(&sys).contains(&cut));
+    // Slow builds only the leader offers (its feature) take all its slots,
+    // one more waits: the build below can only be placed on `cut` first.
+    // No `$` or `%`: systemd-run expands both in the command line.
+    let feature = if ldr == WORKER1 { "vip" } else { "w2" };
+    let fill = format!(
+        r#"map (i: derivation {{ name = "unreach-fill-" + toString i; system = builtins.currentSystem; requiredSystemFeatures = [ "{feature}" ]; builder = "/bin/sh"; args = [ "-c" ("/bin/sh -c 'read -t 90 x < /dev/zero'; echo " + toString i + " > " + builtins.placeholder "out") ]; }}) (builtins.genList (i: i) {n})"#,
+        n = gauge_sum(ldr, r#"kind="slots""#) + 1
+    );
+    let farm = |unit: &str, store: &str, e: &str| {
+        succeed(
+            CLIENT,
+            &["systemd-run", "--unit", unit, "nix", "build", "--no-link", "--store", store, "--eval-store", "auto", "--impure", "--expr", e],
+        );
+    };
+    farm("unreach-fill", &envoy(), &fill);
+    retry(60, "the leader's slots are taken", || gauge_sum(ldr, r#"kind="queued""#) >= 1);
+    let refused = events(ldr, "refused");
+    farm(
+        "unreach",
+        &format!("{}&reschedule-retries=0", envoy()),
+        &format!(r#"import {} {{ tag = "unreach"; }}"#, expr("JOB")),
+    );
+    // Nothing frees the leader before the client has handed the build back,
+    // or given up.
+    retry(60, "the build bounced off the builder", || {
+        events(ldr, "refused") > refused || run_t(CLIENT, &["systemctl", "is-active", "-q", "unreach"], 60).code != 0
+    });
+    release_until_done("unreach", 300);
+    release_until_done("unreach-fill", 300);
+    drop(accept);
+    assert_unit_success("unreach");
+    assert!(events(ldr, "refused") > refused);
+    assert_unit_success("unreach-fill");
+    wait_members(&sys, &WORKERS);
+    retry(60, "scheduler settled", settled);
+}
+
 fn has_vip_build_info(line: &str) -> bool {
     line.starts_with("nix_grpc_build_info{")
         && line.ends_with("} 1")
