@@ -203,7 +203,7 @@ struct GrpcStore::Run {
   nixgrpc::exec::Executor exe;
   std::deque<Job *> byId; // deque: build threads keep references while jobs are added
   std::map<std::string, JobId, std::less<>> byName;
-  std::map<std::pair<JobId, StorePath>, unsigned> misses; // per (job, missing input)
+  std::set<std::pair<JobId, StorePath>> recovered; // (job, missing input) pairs already recovered
   bool closed = false;           // WritesDone sent
   grpc::ClientReaderWriter<remote::ClientMsgs, remote::SchedMsgs> * stream = nullptr;
 
@@ -348,10 +348,13 @@ struct GrpcStore::Run {
     }
   }
 
-  // The input derivation of `job` that outputs `path`, if any, read from the
-  // job's derivation: a job the planner did not make (a build hook's,
-  // buildOne) has no farmInputs.
+  // The input derivation of `job` that outputs `path`, if any: from the
+  // planner (farmInputs), or, for a job it did not plan (a build hook's,
+  // buildOne), from the job's derivation.
   [[nodiscard]] auto producerOf(const Job & job, const StorePath & path) const -> std::optional<StorePath> {
+    if (auto const found = job.farmInputs.find(path); found != job.farmInputs.end()) {
+      return found->second;
+    }
     std::optional<StorePath> producer;
     nixcompat::forInputDrvs(evalStore.readDerivation(job.drvPath), [&](const StorePath & input) -> void {
       auto const outputs = evalStore.queryStaticPartialDerivationOutputMap(input);
@@ -364,26 +367,20 @@ struct GrpcStore::Run {
   }
 
   // A drv output becomes a job in this run, a source or .drv is uploaded again.
-  // Where the plan names no producer and the upload did not help, the job's
-  // derivation may name one. A miss after that is final.
   auto recover(const Work & work, const StorePath & path) -> Attempt {
     auto const pathS = store.printStorePath(path);
-    unsigned miss = 0;
     {
       std::scoped_lock const lock(mutex);
-      miss = ++misses[{work.jid, path}];
-    }
-    std::optional<StorePath> producer;
-    if (auto const planned = work.job->farmInputs.find(path); planned != work.job->farmInputs.end()) {
-      if (miss == 1) {
-        producer = planned->second;
+      if (!recovered.emplace(work.jid, path).second) {
+        // Missed again although recovered once: the farm may still be
+        // getting it. Placed again like after any bounce, within
+        // reschedule-retries.
+        printError("%s: input '%s' is still missing on the farm, asking the scheduler again",
+                   work.job->drvPath.to_string(), pathS);
+        return Bounced{};
       }
-    } else if (miss == 2) {
-      producer = producerOf(*work.job, path);
     }
-    if (miss > 1 && !producer) {
-      throw Error("input '%s' is missing on the farm", pathS);
-    }
+    auto const producer = producerOf(*work.job, path);
     if (!producer) {
       warn("%s: worker lacks '%s', uploading it again", work.job->drvPath.to_string(), pathS);
       store.uploadDrvClosure(evalStore, {work.job->drvPath}, store.routingFor(work.job->drv, work.where.addr, work.where.system));
