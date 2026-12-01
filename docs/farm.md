@@ -53,7 +53,9 @@ What happens on a build:
 4. A second client that wants a derivation that is already building
    attaches to the running build.
 
-A builder that cannot get an input names it, and the client builds that
+A builder that cannot get an input tries once more without the narinfos
+its nix-daemon cached, one of which may name a NAR the cache lost. If it
+still cannot, it names the input, and the client builds that
 input too, without the scheduler's cache lookup, before it asks for the
 build again. The builder that makes it publishes it with niks3 checking
 the bucket, not its database (`--verify-s3-integrity`). Any client that
@@ -65,6 +67,15 @@ answers 404. Any other failure to get an input, such as a cache that did
 not answer or an input niks3 does not list, sends the client to the
 scheduler again, up to its `reschedule-retries`, without a build of the
 input.
+
+Known limitation: nix keeps a narinfo it looked up for
+`narinfo-cache-positive-ttl` (30 days by default), even once the NAR it
+names answers 404. Builders get past that as above. Any other machine
+that substitutes from the cache, and looked an input up before it was
+built again with other bytes, fails to fetch it until that narinfo
+expires: a client of the farm that reads the cache directly (`nix copy
+--from` the cache), for example. The fix belongs in nix: drop a cached
+narinfo whose NAR answers 404, and look the path up again.
 
 The balancer (envoy) routes these requests. Scheduler traffic goes to
 the active scheduler. Each build goes to the builder the scheduler
