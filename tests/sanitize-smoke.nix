@@ -68,6 +68,20 @@ package.stdenv.mkDerivation {
       cmp "$TMPDIR/src/$p" "$TMPDIR/dst/$p"
     done
 
+    # Paths the daemon lacks cost no query of their own, in the sort or
+    # after it: `nix path-info` sorts twenty of them, then looks up each.
+    mkdir absent
+    for i in $(seq 20); do
+      echo "$i" > absent/a$i
+    done
+    absent=$(cd absent && nix-store --store "local?root=$TMPDIR/src" --add a*)
+    asked() { grep -c 'event=rpc_start method=QueryPathInfos ' daemon.log || true; }
+    before=$(asked)
+    client path-info --json --store "$store" $absent > absent.json
+    made=$(( $(asked) - before ))
+    echo "path-info of 20 absent paths: $made QueryPathInfos"
+    [ "$made" = 1 ]
+
     # A path whose info the client holds is sorted by it even when the
     # daemon that answers the sort has no info for it: the copy still starts
     # with the path it refers to. The destination's program holds the copy,
@@ -128,6 +142,26 @@ package.stdenv.mkDerivation {
       --eval-store "local?root=$TMPDIR/eval" -f built.nix
     refs=$(nix-store --store "local?root=$TMPDIR/other" --query --references "$first")
     [ -z "$refs" ]
+
+    # A derivation the copy lists as absent, which another client uploads
+    # before this one would: the copy builds it and reads it from the daemon.
+    # The evaluation store's program holds the copy, once it has listed what
+    # it will build, until the other upload is done.
+    drv2=$(nix-instantiate --store "local?root=$TMPDIR/eval" --expr 'derivation {
+      name = "uploaded-elsewhere"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo > $out" ]; }')
+    printf '#!%s\necho > %s\nread -r _ < %s\nexec nix daemon --stdio --store "local?root=%s"\n' \
+      "$SHELL" "$PWD/walked" "$PWD/go" "$TMPDIR/eval" > evalgate
+    chmod +x evalgate
+    client copy --no-check-sigs --no-recursive --from "$store" --to "local?root=$TMPDIR/dst3" \
+      --eval-store "ssh-ng://localhost?remote-program=$PWD/evalgate" "$drv2^*" 2> elsewhere.log &
+    build_pid=$!
+    read -r -t 120 _ <&3
+    client copy --no-check-sigs --from "local?root=$TMPDIR/eval" --to "$store" "$drv2"
+    echo >&4
+    wait "$build_pid" && built=0 || built=$?
+    cat elsewhere.log
+    echo "copy of a derivation uploaded elsewhere: exit $built"
+    [ "$built" = 0 ]
 
     kill "$daemon_pid"
     wait "$daemon_pid" || [ $? = 143 ] # SIGTERM is the expected exit

@@ -59,6 +59,13 @@ auto GrpcStore::queryValidPathsRouted(const StorePathSet & paths, SubstituteFlag
   for (const auto &path : reply.paths()) {
     res.insert(StorePath(path));
   }
+  // A path this process found absent (a sort's answer) and another client
+  // has since uploaded: forget the absence.
+  for (const auto & path : res) {
+    if (auto const cached = queryPathInfoFromClientCache(path); cached && *cached == nullptr) {
+      invalidatePathInfoCacheFor(path);
+    }
+  }
   return res;
 }
 
@@ -169,40 +176,31 @@ auto GrpcStore::topoSortPaths(const StorePathSet &paths) -> StorePaths {
   // here, right before querying their info one by one; prefetch them in
   // a single RPC.
   std::map<StorePath, uint64_t> sizes;
+  StorePathSet absent = paths;
   if (!paths.empty()) {
     auto infos = queryPathInfosNative(paths);
     for (const auto & [infoPath, info] : infos) {
       sizes.emplace(infoPath, info->narSize);
+      absent.erase(infoPath);
     }
     std::scoped_lock const lock(prefetchMutex);
     prefetchedInfos.merge(infos);
   }
-  // The reply leaves out a path the daemon has no info for (printMissing()
-  // sorts derivations before they are uploaded). Unless this client
-  // already holds its info, such a path has no references to sort by and
-  // asking for it again would only cost a round trip: sort the others and
-  // put it after them, in the order Nix's sort gives paths without
-  // references.
-  auto const known = [&](const StorePath & path) -> bool {
-    if (sizes.contains(path) || queryPathInfoFromClientCache(path).value_or(nullptr) != nullptr) {
-      return true;
-    }
-    std::scoped_lock const lock(prefetchMutex);
-    return prefetchedInfos.contains(path);
-  };
-  StorePathSet held;
-  StorePaths leftOut;
-  for (const auto & path : paths | std::views::reverse) {
-    if (known(path)) {
-      held.insert(path);
-    } else {
-      leftOut.push_back(path);
-    }
+  // The reply answers for every path asked, so one it leaves out is absent
+  // (printMissing() sorts derivations before they are uploaded): unless this
+  // client holds its info, Nix's sort reads it as absent without a round
+  // trip, and Nix remembers that as it would the daemon's answer.
+  auto const outer = std::exchange(sortAbsent, {.store = this, .paths = &absent});
+  StorePaths sorted;
+  try {
+    sorted = Store::topoSortPaths(paths);
+  } catch (...) {
+    sortAbsent = outer;
+    throw;
   }
+  sortAbsent = outer;
   // copyPaths() consumes the sources in reverse topological order.
   // Record it so narFromPath() can pipeline its NAR requests.
-  auto sorted = Store::topoSortPaths(held);
-  sorted.insert(sorted.end(), leftOut.begin(), leftOut.end());
   narFetcher.recordOrder({sorted.rbegin(), sorted.rend()}, std::move(sizes));
   return sorted;
 }
@@ -256,6 +254,10 @@ void GrpcStore::queryPathInfoUncached(const StorePath & path, InfoCallback callb
             return;
           }
         }
+        if (sortAbsent.store == this && sortAbsent.paths->contains(path)) {
+          callback(nullptr);
+          return;
+        }
 
         {
           std::scoped_lock const lock(infoBatchMutex);
@@ -282,6 +284,10 @@ void GrpcStore::addMultipleToStoreRouted(
     retrying("AddMultipleToStore", [&] -> grpc::Status {
       return addMultipleToStoreOnce(paths, act, repair, checkSigs, headers);
     });
+    // A path this process found absent before (a sort's answer) is valid now.
+    for (const auto & [pathInfo, nar] : paths) {
+      invalidatePathInfoCacheFor(pathInfo.path);
+    }
 }
 
 auto GrpcStore::addMultipleToStoreOnce(

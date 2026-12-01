@@ -476,8 +476,7 @@ fn sorting_paths_the_daemon_lacks_takes_one_path_info_query() {
     let listed: Vec<&str> = out.lines().filter(|l| l.contains("-absent-")).collect();
     assert!(listed.len() == 8 && listed.is_sorted(), "{out}");
     assert_eq!(queries(), ["1"]);
-    // With one of them uploaded, Nix's sort gets that one alone and the seven
-    // the daemon lacks follow it, so the listing names them first.
+    // With one of them uploaded, the listing keeps Nix's order.
     succeed(&[
         "nix",
         "copy",
@@ -489,7 +488,7 @@ fn sorting_paths_the_daemon_lacks_takes_one_path_info_query() {
     ]);
     let out = run_t(&dry, 300).combined();
     let mixed: Vec<&str> = out.lines().filter(|l| l.contains("-absent-")).collect();
-    assert_eq!(mixed, [&listed[1..], &listed[..1]].concat(), "{out}");
+    assert_eq!(mixed, listed, "{out}");
     assert_eq!(queries(), ["2"]);
 }
 
