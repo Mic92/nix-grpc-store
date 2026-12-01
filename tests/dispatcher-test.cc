@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "builder.hh"
 #include "dispatcher.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
@@ -259,6 +260,46 @@ void aClientThatCannotReachItsWorkerIsSentElsewhere()
     farm.disp.workerGone(other.conn);
 }
 
+// The only worker that offers a build runs it when its client names the
+// assignment as one it could not use. The scheduler revokes the build there
+// and places it there again, under a new id. The builder, wired to the
+// dispatcher as coordinator.cc wires them, ends the revoked build with a
+// Done that must name the placement the scheduler holds now: a Done for the
+// first one ends nothing, and the slot stays taken once the client has left.
+void aBounceOffTheOnlyWorkerLeavesNoSlotTaken()
+{
+    Farm farm;
+    nixgrpc::Builder builder({.advertise = "w:1", .systems = {"x"}, .features = {}, .maxJobs = 1}, farm.metrics);
+    uint64_t assignId = 0;
+    auto const worker = farm.disp.loopbackWorker([&](const nix::remote::SchedCmd & cmd) -> void {
+        if (cmd.has_expect()) {
+            assignId = cmd.expect().assign_id();
+            builder.onExpect(cmd.expect());
+        } else if (cmd.has_revoke()) {
+            builder.onRevoke(cmd.revoke());
+        }
+    });
+    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
+        nix::remote::WorkerMsgs one;
+        *one.add_msgs() = msg;
+        farm.disp.workerMsgs(*worker, one);
+        return true;
+    });
+    assert(builder.greet());
+    farm.want("a.drv");
+    auto const first = assignId;
+    assert(builder.admit("a.drv").has_value()); // the client's build runs
+    farm.want("a.drv", first);
+    assert(assignId != first);
+    builder.finished("a.drv", nix::remote::Done::CANCELLED, {}, "");
+    nix::remote::ClientMsgs cancel;
+    cancel.add_msgs()->mutable_cancel()->set_drv_path("a.drv");
+    farm.disp.clientMsgs(farm.client, cancel);
+    farm.want("b.drv");
+    assert((farm.sentTo == std::vector<std::string>{"w:1", "w:1", "w:1"}));
+    farm.disp.workerGone(*worker);
+}
+
 // The balancer asks for the builders of a system nobody builds for.
 // Queries and uploads work on any builder, so it gets all of them, once each.
 void aSystemWithoutBuildersGetsEveryBuilder()
@@ -299,6 +340,7 @@ try {
     aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes();
     aSystemWithoutBuildersGetsEveryBuilder();
     aClientThatCannotReachItsWorkerIsSentElsewhere();
+    aBounceOffTheOnlyWorkerLeavesNoSlotTaken();
     aWorkerThatRestedGetsItsDerivationBack();
     aFailingWorkerIsRested();
     aBuildGivenBackForAFailureOfItsWorkerWaitsForTheOther();
