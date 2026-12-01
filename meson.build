@@ -426,6 +426,8 @@ if build_server
   )
   test('keepalive-client', python, args : keepalive_test + ['client', plugin_client, client_plugin], timeout : 360)
   test('listen', python, args : ['-B', files('tests/listen-test.py'), daemon_exe], timeout : 180)
+  # A test does not wait for good on a daemon that never logs its startup line.
+  test('testdaemon-bound', python, args : ['-B', files('tests/testdaemon-bound-test.py')], timeout : 120)
 endif
 
 # --- fuzzers ----------------------------------------------------------------

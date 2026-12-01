@@ -10,6 +10,9 @@ import time
 
 # How long a test waits for a daemon before it fails.
 PATIENCE = 60
+# Readings of a daemon asleep, every thread of it, with nothing new in its
+# log, after which it is taken never to log its startup line.
+IDLE_READINGS = 100
 
 
 def start(daemon, tmp, *args, wrap=(), **popen):
@@ -23,19 +26,48 @@ def start(daemon, tmp, *args, wrap=(), **popen):
         return subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, **popen), log
 
 
+def asleep(pid):
+    """Every thread of `pid` asleep, state S in /proc (none, once it is gone).
+    A task in a frozen cgroup reads S as well, so a daemon frozen without the
+    test counts as asleep. Without /proc (not Linux) this is never true, and
+    startup waits for the line or the daemon's exit only."""
+    try:
+        names = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return False
+    states = []
+    for name in names:
+        try:
+            with open(f"/proc/{pid}/task/{name}/stat") as f:
+                line = f.readline()
+        except OSError:
+            continue
+        states.append(line[line.rfind(")") + 2])
+    return bool(states) and all(s == "S" for s in states)
+
+
 def startup(proc, log):
-    """The fields of the daemon's startup line. None if it exits, or PATIENCE
-    passes, without one."""
-    deadline = time.monotonic() + PATIENCE
+    """The fields of the daemon's startup line. None if it exits without one,
+    or once every thread of it is found asleep with its log unchanged
+    IDLE_READINGS readings running: a daemon that will not log the line. A
+    daemon hung otherwise (running, in D or T, or logging other lines) is
+    still waited for."""
+    idle = 0
+    seen = -1
     while True:
-        gone = proc.poll() is not None or time.monotonic() > deadline
+        gone = proc.poll() is not None
         with open(log) as f:
-            for line in f:
-                if " event=startup " in line and line.endswith("\n"):
-                    return dict(re.findall(r'(\w+)=("[^"]*"|\S*)', line))
+            text = f.read()
+        for line in text.splitlines(keepends=True):
+            if " event=startup " in line and line.endswith("\n"):
+                return dict(re.findall(r'(\w+)=("[^"]*"|\S*)', line))
         if gone:
             return None
-        time.sleep(0.05)
+        idle = idle + 1 if len(text) == seen and asleep(proc.pid) else 0
+        if idle >= IDLE_READINGS:
+            return None
+        seen = len(text)
+        time.sleep(0.1)
 
 
 def connect(port):
