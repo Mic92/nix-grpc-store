@@ -67,6 +67,11 @@ try {
     // A group nobody has counts no users.
     nix::setEnv("NIX_CONFIG", "build-users-group = options-test-no-such-group");
     assert(maxJobsOfNix("100") == 100);
+    // A group without members (nogroup, as in the build sandbox): root's
+    // nix-daemon fails every build there, so the builder takes none.
+    nix::setEnv("NIX_CONFIG", "build-users-group = nogroup");
+    assert(maxJobsOfNix("100") == 0);
+    nix::setEnv("NIX_CONFIG", "build-users-group = options-test-no-such-group");
     // No more than nix-daemon has build users: its uid ranges before any
     // group, 128 by default.
     setNix("extra-experimental-features", "auto-allocate-uids");
@@ -81,8 +86,9 @@ try {
     std::ofstream{socket()}.close();
     assert(maxJobsOfNix("200") == (::geteuid() == 0 ? 2U : 200U));
     std::filesystem::remove(socket());
+    // No uid range for a build: none.
     setNix("id-count", "0");
-    assert(maxJobsOfNix("200") == 200);
+    assert(maxJobsOfNix("200") == 0);
     return 0;
 } catch (std::exception & err) {
     std::cerr << err.what() << "\n";

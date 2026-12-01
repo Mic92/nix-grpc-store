@@ -175,8 +175,9 @@ auto servable(unsigned jobs, const std::string & socket) -> unsigned
             users = static_cast<unsigned>(std::ranges::distance(grp.gr_mem, end));
         }
     }
-    // No users counted: nothing to go by.
-    if (!users || *users == 0 || *users >= jobs) {
+    // No group: nothing to go by. A group without members gives none:
+    // nix-daemon fails every build there.
+    if (!users || *users >= jobs) {
         return jobs;
     }
     logLine(
