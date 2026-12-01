@@ -163,6 +163,11 @@ auto run() -> int
         status = EXIT_FAILURE;
     }
 #endif
+    // NOLINTNEXTLINE(misc-include-cleaner): EDQUOT is POSIX, <cerrno> has it.
+    if (!LocalStore::outOfSpace(nix::SysError(EDQUOT, "writing to file '/nix/store/x'"))) {
+        std::println("FAIL a quota exceeded does not count as out of space");
+        status = EXIT_FAILURE;
+    }
     if (writeIsOutOfSpace((dir / "absent" / "file").string())) {
         std::println("FAIL a write into a missing directory counts as out of space");
         status = EXIT_FAILURE;
