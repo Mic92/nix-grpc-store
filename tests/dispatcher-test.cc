@@ -899,6 +899,77 @@ void aReleaseEndsItsLeaseAndIsAnswered()
     farm.disp.workerGone(worker.conn);
 }
 
+// The other revokes of a build its client asked to keep: when the keeping
+// ends (a linger past the hold), when a Release ends the lease that kept it,
+// and when its client leaves after a Release of its lease. Once the scheduler
+// has told its clients to go to its successor, each ends the build only once
+// no call waits for it, as the hold's revoke does.
+void aSchedulerThatHandedOverRevokesAKeptBuildOnceUncalled()
+{
+    for (bool const handedOver : {false, true}) {
+        auto const release = [](Farm & farm, const std::string & lease) -> void {
+            auto const releaser = farm.disp.connectClient([](const nix::remote::SchedMsg &) -> bool { return true; }, {});
+            nix::remote::ClientMsgs msgs;
+            msgs.add_msgs()->mutable_release()->set_lease_id(lease);
+            farm.disp.clientMsgs(releaser, msgs);
+            farm.disp.clientGone(releaser);
+        };
+        {
+            Farm farm;
+            Session only;
+            farm.hello(only.conn, "w:1");
+            farm.wantKeptAndLeave("e.drv", 2 * askedS);
+            if (handedOver) {
+                farm.disp.restarting();
+            }
+            farm.nowMs = (2 * holdMs) - 1;
+            farm.disp.tick();
+            assert(only.revoked.empty());
+            farm.nowMs = 2 * holdMs;
+            farm.disp.tick();
+            assert(only.revoked == std::vector<std::string>{"e.drv"});
+            assert(only.onceUncalled == std::vector<bool>{handedOver});
+            farm.disp.workerGone(only.conn);
+        }
+        {
+            Farm farm;
+            Session only;
+            farm.hello(only.conn, "w:1");
+            farm.wantKeptAndLeave("r.drv", askedS, "lease-r");
+            if (handedOver) {
+                farm.disp.restarting();
+            }
+            release(farm, "lease-r");
+            assert(only.revoked == std::vector<std::string>{"r.drv"});
+            assert(only.onceUncalled == std::vector<bool>{handedOver});
+            farm.disp.workerGone(only.conn);
+        }
+        {
+            Farm farm;
+            Session only;
+            farm.hello(only.conn, "w:1");
+            auto const link = farm.disp.connectClient([](const nix::remote::SchedMsg &) -> bool { return true; }, {});
+            nix::remote::ClientMsgs msgs;
+            auto * wnt = msgs.add_msgs()->mutable_want();
+            wnt->set_drv_path("l.drv");
+            wnt->set_system("x");
+            wnt->set_linger_s(askedS);
+            wnt->set_lease_id("lease-l");
+            farm.disp.clientMsgs(link, msgs);
+            // Its client still follows it: the Release revokes nothing yet.
+            release(farm, "lease-l");
+            assert(only.revoked.empty());
+            if (handedOver) {
+                farm.disp.restarting();
+            }
+            farm.disp.clientGone(link);
+            assert(only.revoked == std::vector<std::string>{"l.drv"});
+            assert(only.onceUncalled == std::vector<bool>{handedOver});
+            farm.disp.workerGone(only.conn);
+        }
+    }
+}
+
 // A client asks to have its assigned build kept 300 s and leaves. The
 // scheduler's default --max-linger (600 s) grants that: the build is still
 // kept, not revoked, once the 60 s hold for the client is over, and is
@@ -974,6 +1045,7 @@ try {
     aClientBackForAKeptBuildIsToldUnplaceable();
     aClientAfterTheKeptTimeIsToldUnplaceable();
     aReleaseEndsItsLeaseAndIsAnswered();
+    aSchedulerThatHandedOverRevokesAKeptBuildOnceUncalled();
     aLingerOutlivesTheHoldUpToMaxLinger();
     aLingerIsCappedByMaxLinger();
     aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes();
