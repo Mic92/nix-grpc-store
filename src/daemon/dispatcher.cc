@@ -40,6 +40,21 @@ namespace {
 constexpr size_t maxSystemLen = 64;
 constexpr double statsEveryMs = 1000;
 constexpr double msPerSecond = 1000;
+
+auto machinesOf(const nix::remote::Machines & said) -> std::vector<sched::Machine>
+{
+    std::vector<sched::Machine> machines;
+    machines.reserve(static_cast<size_t>(said.machines_size()));
+    for (const auto & machine : said.machines()) {
+        sched::Machine mach{.systems = {}, .jobs = machine.jobs()};
+        for (const auto & [system, offered] : machine.systems()) {
+            mach.systems.emplace(system, std::vector<std::string>(offered.features().begin(), offered.features().end()));
+        }
+        machines.push_back(std::move(mach));
+    }
+    return machines;
+}
+
 // A client whose stream broke reconnects within its backoff and Wants its
 // assigned drvs again. Until then their builds keep running.
 } // namespace
@@ -769,6 +784,7 @@ void Dispatcher::onHello(Worker & worker, const nix::remote::Hello & hel)
          .systems = std::move(systems),
          .features = {hel.features().begin(), hel.features().end()},
          .maxJobs = hel.max_jobs(),
+         .machines = machinesOf(hel.machines()),
          .running = std::move(running)},
         superseded);
     workers[*worker.id] = &worker;
@@ -863,6 +879,12 @@ void Dispatcher::workerMsgLocked(Worker & worker, const nix::remote::WorkerMsg &
         onDone(*worker.id, msg.done());
     } else if (msg.has_load()) {
         core.setDraining(*worker.id, msg.load().draining());
+        if (msg.load().has_max_jobs()) {
+            core.setMaxJobs(*worker.id, msg.load().max_jobs());
+        }
+        if (msg.load().has_machines()) {
+            core.setMachines(*worker.id, machinesOf(msg.load().machines()));
+        }
         membershipChangedLocked();
         placeabilityChangedLocked();
     }
