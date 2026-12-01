@@ -253,6 +253,9 @@ spec:
             - --worker-name=$(NODE_NAME)/$(POD_NAME)
             - --log-level={{ $root.Values.logLevel }}
             - --niks3={{ $root.Values.niks3.serverURL }}
+            {{- with $root.Values.niks3.cacheURL }}
+            - --niks3-cache-url={{ . }}
+            {{- end }}
             - --niks3-token-file={{ if $spire.niks3Token }}/svid/niks3-token{{ else }}/secrets/niks3/token{{ end }}
             {{- with $root.Values.niks3.pushFlags }}
             - --niks3-push=niks3 push {{ join " " . }}
