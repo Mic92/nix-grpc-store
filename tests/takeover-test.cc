@@ -30,6 +30,7 @@
 #include <nix/util/environment-variables.hh>
 #include <nix/util/error.hh>
 #include <nix/util/file-descriptor.hh>
+#include <nix/util/file-system.hh>
 
 #include "takeover.hh"
 
@@ -116,6 +117,24 @@ auto exitStatus(pid_t pid) -> int
 {
     auto const status = endOf(pid);
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// Whether process `pid` sleeps (state S in /proc/<pid>/stat).
+auto sleeps(pid_t pid) -> bool
+{
+    auto const stat = nix::readFile("/proc/" + std::to_string(pid) + "/stat");
+    auto const end = stat.rfind(") ");
+    return end != std::string::npos && end + 2 < stat.size() && stat.at(end + 2) == 'S';
+}
+
+// Waits until process `pid` sleeps, so that a signal sent next interrupts
+// the call it sleeps in.
+void untilAsleep(pid_t pid)
+{
+    auto const deadline = std::chrono::steady_clock::now() + kLimit;
+    while (!sleeps(pid)) {
+        assert(std::chrono::steady_clock::now() < deadline);
+    }
 }
 
 void theSuccessorGetsTheSocketsAndSeesThePredecessorGo()
@@ -510,6 +529,43 @@ void aDaemonWhoseReloadWasKilledGivesUp()
     }
 }
 
+// The successor's wait for "ok" goes on across signals, as the daemon's own
+// SIGTERM or any other: only `patience` ends it. Here a signal comes while it
+// sleeps in that wait, and "ok" only once its handler has run.
+void theWaitForOkOutlastsSignals()
+{
+    Offer offer;
+    auto const self = ::getpid();
+    nix::Pipe listening;
+    listening.create();
+    nix::Pipe handled; // 't': the successor's handler ran
+    handled.create();
+    nix::Pipe held; // 'h': the successor has its links
+    held.create();
+    auto const child = spawn([&] -> bool {
+        ticked = handled.writeSide.get();
+        // NOLINTBEGIN(misc-include-cleaner): <signal.h> forwards these.
+        struct sigaction act{};
+        act.sa_handler = [](int) -> void { (void) ::write(ticked, "t", 1); };
+        assert(::sigaction(SIGALRM, &act, nullptr) == 0);
+        // NOLINTEND(misc-include-cleaner)
+        Predecessor pred(self);
+        auto const links = pred.ready();
+        return !links.empty() && ::write(held.writeSide.get(), "h", 1) == 1;
+    });
+    held.writeSide.close();
+    assert(offer.wait(kLimit) == Event::requested);
+    offer.send({listening.readSide.get()}, "");
+    assert(offer.wait(kLimit) == Event::ready);
+    // Its only call that sleeps after "ready" is the wait for "ok".
+    untilAsleep(child);
+    assert(::kill(child, SIGALRM) == 0);
+    assert(said(handled.readSide.get()) == "t");
+    offer.accept();
+    assert(said(held.readSide.get()) == "h");
+    assert(exitStatus(child) == 0);
+}
+
 // Nor does one still waiting for the sockets when systemd kills its reload:
 // the wait ends with the reload ('g'), not with the offer or with a signal
 // that came first ('t').
@@ -712,6 +768,7 @@ auto main() -> int
     aTakeoverThatFailsOtherwiseSignalsNobody();
     theReloadFailsIfTheDaemonReportsNothing();
     aDaemonWhoseReloadWasKilledGivesUp();
+    theWaitForOkOutlastsSignals();
     theWaitForTheSocketsEndsWithTheReload();
     theDaemonIsTheManagersChild();
     theOldProcessKeepsTheUnitUnlessSystemdTakesALiveSuccessor();

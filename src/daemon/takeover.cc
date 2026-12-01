@@ -329,8 +329,17 @@ auto Predecessor::ready(std::chrono::milliseconds patience) -> std::vector<Link>
     nix::Pipe token;
     token.create();
     sendFds(sock.get(), readyMsg, {token.readSide.get()});
-    if (!readable(sock.get(), patience)) {
-        throw nix::Error("takeover: process %d did not let go", pid_);
+    // A signal ends a wait early: wait on until `patience` is over.
+    auto const deadline = std::chrono::steady_clock::now() + patience;
+    for (;;) {
+        auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (readable(sock.get(), std::max(left, std::chrono::milliseconds(0)))) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw nix::Error("takeover: process %d did not let go", pid_);
+        }
     }
     auto [msg, passed] = receive(sock.get());
     if (msg != okMsg) {
