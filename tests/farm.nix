@@ -188,16 +188,19 @@ let
       args = [ "-c" "echo BOOM-''${tag} >&2; exit 1" ];
     }
   '';
+  # A builder's inner sh that runs until a test pkills it, which lets the
+  # build succeed: a read of a pipe it also holds open for writing, which
+  # never ends nor spins.
+  holdUntilKilled = "/bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' slow-holding";
   slowExpr = pkgs.writeText "slow.nix" ''
     { tag, unique ? false }:
     derivation {
       name = "slow-''${tag}";
       system = builtins.currentSystem;
       builder = "/bin/sh";
-      # Inner sh so a test can pkill it to let the build succeed early.
       args = [
         "-c"
-        "/bin/sh -c 'read -t 90 x < /dev/zero'; ''${
+        "${holdUntilKilled}; ''${
           if unique then "read tag < /proc/sys/kernel/random/uuid" else "tag=''${tag}"
         }; echo $tag > $out"
       ];

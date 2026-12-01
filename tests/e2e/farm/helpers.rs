@@ -10,7 +10,12 @@ pub const WORKERS: [Node; 2] = [WORKER1, WORKER2];
 
 pub const UNIT: &str = "nix-grpc-daemon";
 
-pub const BUILDER: &[&str] = &["pgrep", "-f", "read -t [9]0 x"];
+/// The slow builds (farm.nix), which run until released: the inner sh, its
+/// last argument, not the build's outer sh, which has more after it; [g]
+/// keeps the pattern from matching the probe's own shell.
+pub const SLOW_BUILD: &str = "slow-holdin[g]$";
+
+pub const BUILDER: &[&str] = &["pgrep", "-f", SLOW_BUILD];
 
 pub fn system() -> String {
     env("NGS_SYSTEM")
@@ -236,6 +241,8 @@ pub fn farm_ready() {
             60,
         );
     }
+    // Nor one that failed while it held a slow build.
+    release_slow();
     retry(60, "one scheduler with both workers", settled);
 }
 
@@ -248,7 +255,7 @@ pub fn building() -> Vec<Node> {
 
 pub fn release_slow() {
     for w in WORKERS {
-        run_t(w, &["pkill", "-f", "read -t [9]0 x"], 60);
+        run_t(w, &["pkill", "-f", SLOW_BUILD], 60);
     }
 }
 
