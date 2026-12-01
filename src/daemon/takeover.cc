@@ -278,6 +278,8 @@ void Offer::accept(const std::vector<int> & older)
     // A successor that predates links reads the message with recv(), which
     // drops (closes) what is attached: it watches this process alone.
     sendFds(conn.get(), okMsg, older);
+    // Nothing connects to this generation any more.
+    listener.close();
 }
 
 void Offer::reject()
