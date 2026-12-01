@@ -7,6 +7,8 @@
 #include <string_view>
 #include <vector>
 
+#include <unistd.h>
+
 #include <nix/util/error.hh>
 #include <nix/util/file-system.hh>
 
@@ -75,6 +77,15 @@ void testFile()
     std::filesystem::last_write_time(path, stamp);
     read = file.changed();
     assert(read && read->machines.at(0).jobs == 3);
+    // One it cannot even reach is unreadable, not absent, and said so.
+    // Skipped where the directory's mode does not keep us out (root).
+    auto const dir = std::filesystem::path(path).parent_path();
+    std::filesystem::permissions(dir, std::filesystem::perms::none);
+    if (::access(path.c_str(), R_OK) != 0) {
+        read = file.changed();
+        assert(read && read->machines.empty() && read->error.contains("Permission denied") && "a file it cannot reach was not said to be unreadable");
+    }
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
 }
 
 } // namespace
