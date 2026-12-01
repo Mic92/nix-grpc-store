@@ -128,6 +128,10 @@ public:
         if (!std::holds_alternative<state::Running>(job.state)) {
             return;
         }
+        // Re-placed while waiting, it could hold the only slot that can build
+        // the input. With the input done already it is cancelled as after a
+        // bounce.
+        unfollow(jid);
         if (const auto * done = std::get_if<state::Done>(&jobs.at(input).state)) {
             if (!done->succeeded) {
                 job.failedInput = input;
@@ -137,9 +141,6 @@ public:
             return;
         }
         jobs.at(input).dependants.push_back(jid);
-        // Re-placed while waiting, it could hold the only slot that can build
-        // the input.
-        unfollow(jid);
         to(jid, state::Blocked{.waiting = 1});
     }
 
@@ -229,9 +230,33 @@ public:
         }
     }
 
+    // Not for a job followed again since.
     auto takeCancels() -> std::vector<JobId>
     {
+        std::erase_if(cancels, [&](JobId jid) -> bool { return jobs.at(jid).followed; });
         return std::exchange(cancels, {});
+    }
+
+    struct Batch
+    {
+        std::vector<JobId> wants;
+        std::vector<JobId> cancels;
+    };
+
+    // What to send next: Cancels first and alone, the Wants at the next
+    // call. A scheduler that does not keep one client's messages in order
+    // applies a message without a Want before it reads the next one, but two
+    // messages with Wants in either order. Wants are taken first all the
+    // same: a bounced job wanted again at once is not cancelled, so the
+    // scheduler keeps its entry and its placement.
+    auto takeBatch() -> Batch
+    {
+        auto more = takeWants();
+        taken.insert(taken.end(), more.begin(), more.end());
+        if (auto gone = takeCancels(); !gone.empty()) {
+            return {.wants = {}, .cancels = std::move(gone)};
+        }
+        return {.wants = std::exchange(taken, {}), .cancels = {}};
     }
 
     void onAssigned(JobId jid, Placement placement)
@@ -354,6 +379,12 @@ public:
             ready.push_back(jid);
             return;
         }
+        // We take no placement until we want the job again (onAssigned): one
+        // made meanwhile would hold a slot until it expires unclaimed. Not
+        // after a refusal: the scheduler hears that only from a follower.
+        if (!refused) {
+            unfollow(jid);
+        }
         if (++job.bounced > cfg.rescheduleRetries) {
             settle(
                 jid,
@@ -407,6 +438,7 @@ private:
     std::vector<JobId> wantable;
     std::vector<JobId> rewant;
     std::vector<JobId> cancels;
+    std::vector<JobId> taken; // Wants that takeBatch holds for its next call
     std::deque<JobId> ready;
     size_t remaining = 0;
     size_t active = 0; // Wanted, Assigned or Running
