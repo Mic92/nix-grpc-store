@@ -6,6 +6,7 @@
 #include <grpcpp/support/status.h>
 
 #include "build-answer.hh"
+#include "executor.hh"
 #include "retry.hh"
 
 namespace nixgrpc {
@@ -21,6 +22,10 @@ namespace nixgrpc {
 // and its "publish failed: ..." quotes its own upload's broken stream.
 inline auto buildGoesOn(const grpc::Status & status, bool answered) -> bool
 {
+    // Never one the worker did not take: its next Want names it refused.
+    if (notTaken(status)) {
+        return false;
+    }
     switch (status.error_code()) {
     case grpc::StatusCode::ABORTED:
         return true;
@@ -35,22 +40,17 @@ inline auto buildGoesOn(const grpc::Status & status, bool answered) -> bool
     }
 }
 
-// A build call to the assigned worker that ended without a result.
-struct Bounce
-{
-    bool refused = false; // the worker cannot serve builds now, or was not reachable
-    bool cut = false;     // the build may go on there for us (buildGoesOn)
-    bool took = false;    // and the worker had sent the build's log: it held the build for this call
-};
-
 // How the call with context `ctx` that ended with `status` bounces;
 // `logged`: the worker sent the build's log on it.
-inline auto bounceOf(const grpc::Status & status, const grpc::ClientContext & ctx, bool logged) -> Bounce
+inline auto bounceOf(const grpc::Status & status, const grpc::ClientContext & ctx, bool logged) -> exec::Bounce
 {
+    auto why = bounceOf(status);
     if (buildGoesOn(status, answered(ctx))) {
-        return {.cut = true, .took = logged};
+        why.refused = false;
+        why.cut = true;
+        why.took = logged;
     }
-    return {.refused = status.error_code() == grpc::StatusCode::UNAVAILABLE};
+    return why;
 }
 
 } // namespace nixgrpc

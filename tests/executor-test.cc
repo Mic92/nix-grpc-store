@@ -142,7 +142,7 @@ void refusedPlacementIsNamedOnce()
     exe.takeWants();
     exe.onAssigned(job, place("a"));
     exe.next();
-    exe.bounced(job, Clock::now(), true);
+    exe.bounced(job, Clock::now(), {.refused = true, .left = false});
     assert(exe.refused(job) == place("a").assignId);
     exe.takeWants();
     exe.onAssigned(job, place("b"));
@@ -278,7 +278,7 @@ void brokenStreamKeepsTheBuild()
     auto const urgent = exe.add(9, {});
     exe.onAssigned(job, place("a"));
     exe.next();
-    exe.bounced(job, Clock::now(), false, true);
+    exe.bounced(job, Clock::now(), {.cut = true});
     auto const batch = exe.takeBatch();
     assert((batch.wants == std::vector<JobId>{urgent}));
     assert(batch.cancels.empty());
@@ -296,7 +296,7 @@ void givenBackNotWantedAgainCancelsUnlessRefused(bool refused)
     auto const urgent = exe.add(9, {});
     exe.onAssigned(job, place("a"));
     exe.next();
-    exe.bounced(job, Clock::now(), refused);
+    exe.bounced(job, Clock::now(), {.refused = refused});
     auto batch = exe.takeBatch();
     assert(batch.cancels == (refused ? std::vector<JobId>{} : std::vector<JobId>{job}));
     if (!refused) {
@@ -317,11 +317,11 @@ void refundsAGiveBackSentBackToItsPlacement()
         exe.takeWants();
         exe.onAssigned(job, place("a"));
         exe.next();
-        exe.bounced(job, Clock::now(), refused);
+        exe.bounced(job, Clock::now(), {.refused = refused});
         assert((exe.takeWants() == std::vector<JobId>{job}));
         exe.onAssigned(job, place("a"));
         exe.next();
-        exe.bounced(job, Clock::now(), refused);
+        exe.bounced(job, Clock::now(), {.refused = refused});
         assert(std::holds_alternative<st::Done>(exe.at(job)) == refused);
     }
 }
@@ -342,14 +342,14 @@ void aCutBeforeTheBuildsLogCounts()
     auto const grace = std::chrono::minutes(2);
     auto now = Clock::now();
     for (unsigned round = 0; round < retries; round++) {
-        exe.bounced(job, now, false, true, false);
+        exe.bounced(job, now, {.cut = true, .took = false});
         now = exe.reap(now, grace);
         exe.reap(now, grace);
         assert((exe.takeWants() == std::vector<JobId>{job}));
         exe.onAssigned(job, place("a"));
         exe.next();
     }
-    exe.bounced(job, now, false, true, false);
+    exe.bounced(job, now, {.cut = true, .took = false});
     assert(std::holds_alternative<st::Done>(exe.at(job)) && outcome(exe, job) == Outcome::gaveUp);
 }
 
@@ -369,7 +369,7 @@ void refundsABrokenStream()
     // Each cut after the first rests as any other bounce (laterBouncesWait),
     // then asks again.
     auto const cut = [&] -> bool {
-        exe.bounced(job, now, false, true, true);
+        exe.bounced(job, now, {.cut = true, .took = true});
         bool const rests = std::holds_alternative<st::Resting>(exe.at(job));
         now = exe.reap(now, grace);
         exe.reap(now, grace);
@@ -384,7 +384,7 @@ void refundsABrokenStream()
     cut();
     exe.onAssigned(job, place("b"));
     exe.next();
-    exe.bounced(job, now, false, true, true);
+    exe.bounced(job, now, {.cut = true, .took = true});
     assert(std::holds_alternative<st::Done>(exe.at(job)) && outcome(exe, job) == Outcome::gaveUp);
 }
 
@@ -480,6 +480,55 @@ void bounceWantedAgainKeepsTheEntry()
     assert((rest.cancels == std::vector<JobId>{job}));
 }
 
+// A worker that went away, or did not take the job, costs no retry the
+// first time, and the job is wanted again at once.
+void freeBounces()
+{
+    Executor exe({.threads = 1, .rescheduleRetries = 0, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    exe.connected();
+    exe.takeWants();
+    exe.onAssigned(job, {.addr = "a", .assignId = 2, .system = {}});
+    exe.next();
+    exe.bounced(job, Clock::now(), {.refused = true, .left = true});
+    assert(exe.refused(job) == 2);
+    assert((exe.takeWants() == std::vector<JobId>{job}));
+    exe.onAssigned(job, {.addr = "b", .assignId = 3, .system = {}});
+    exe.next();
+    exe.bounced(job, Clock::now(), {.refused = false, .left = true});
+    assert(exe.refused(job) == 0);
+    assert((exe.takeWants() == std::vector<JobId>{job}));
+    // Back on b: its second bounce counts, and there are no retries.
+    exe.onAssigned(job, {.addr = "b", .assignId = 4, .system = {}});
+    exe.next();
+    exe.bounced(job, Clock::now(), {.refused = false, .left = true});
+    assert(outcome(exe, job) == Outcome::gaveUp);
+}
+
+// A free bounce is not waited for, also after counted ones made the job rest.
+void freeBounceDoesNotRest()
+{
+    Executor exe({.threads = 1, .rescheduleRetries = Executor::defaultRescheduleRetries, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    exe.connected();
+    exe.takeWants();
+    auto const now = Clock::now();
+    exe.onAssigned(job, {.addr = "a", .assignId = 2, .system = {}});
+    exe.next();
+    exe.bounced(job, now, {});
+    assert((exe.takeWants() == std::vector<JobId>{job}));
+    exe.onAssigned(job, {.addr = "a", .assignId = 3, .system = {}});
+    exe.next();
+    exe.bounced(job, now, {});
+    assert(exe.takeWants().empty()); // the second counted bounce rests
+    exe.reap(now + std::chrono::hours(1), std::chrono::hours(2));
+    assert((exe.takeWants() == std::vector<JobId>{job}));
+    exe.onAssigned(job, {.addr = "b", .assignId = 4, .system = {}});
+    exe.next();
+    exe.bounced(job, now, {.refused = false, .left = true});
+    assert((exe.takeWants() == std::vector<JobId>{job}));
+}
+
 } // namespace
 
 auto main() -> int
@@ -508,6 +557,8 @@ auto main() -> int
         restingBounceCancels();
         doneInputNotWantedAgainCancels();
         bounceWantedAgainKeepsTheEntry();
+        freeBounces();
+        freeBounceDoesNotRest();
     } catch (const std::exception & err) {
         std::cerr << err.what() << "\n";
         return 1;

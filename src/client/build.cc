@@ -105,7 +105,7 @@ void GrpcStore::uploadDrvClosure(Store & evalStore, std::vector<StorePath> drvPa
 }
 
 auto GrpcStore::tryBuildDerivation(const remote::BuildDerivationRequest & request, const Metadata & headers,
-                        std::optional<BuildResult> & res, std::string & missingInput, nixgrpc::Bounce & bounce) -> grpc::Status {
+                        std::optional<BuildResult> & res, std::string & missingInput, nixgrpc::exec::Bounce & bounce) -> grpc::Status {
   // ^C cancels the stream so the worker stops the build at once.
   nixgrpc::Call call;
   addHeaders(call.ctx(), headers);
@@ -349,7 +349,7 @@ struct GrpcStore::Run {
         work->job->result = std::move(*result);
         exe.finished(work->jid, succeeded);
       } else if (const auto * bounce = std::get_if<Bounced>(&res)) {
-        exe.bounced(work->jid, std::chrono::steady_clock::now(), bounce->refused, bounce->cut, bounce->took);
+        exe.bounced(work->jid, std::chrono::steady_clock::now(), *bounce);
       }
             flushLocked();
     }

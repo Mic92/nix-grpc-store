@@ -486,7 +486,7 @@ public:
 
     // Log lines stream, the result carries the output path infos.
         auto tryBuildDerivation(const remote::BuildDerivationRequest & request, const Metadata & headers,
-                            std::optional<BuildResult> & res, std::string & missingInput, nixgrpc::Bounce & bounce) -> grpc::Status;
+                            std::optional<BuildResult> & res, std::string & missingInput, nixgrpc::exec::Bounce & bounce) -> grpc::Status;
 
     struct Job {
       StorePath drvPath;
@@ -503,7 +503,7 @@ public:
     };
     struct Run;
 
-        using Bounced = nixgrpc::Bounce;
+        using Bounced = nixgrpc::exec::Bounce;
         struct MissingInput {
       StorePath path;
     };
