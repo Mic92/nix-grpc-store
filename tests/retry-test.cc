@@ -4,6 +4,7 @@
 
 #include <grpcpp/support/status.h>
 
+#include "bounce.hh"
 #include "retry.hh"
 
 namespace {
@@ -46,11 +47,45 @@ void classifiesFarmErrors()
     assert(!nixgrpc::streamBroken(unavailable("Getting metadata from plugin failed with error: token file '/run/Stream removed/token' is empty or multi-line")));
 }
 
+// Which ends of a build call leave the build going on at the worker
+// (bounce.hh), unmarked as gRPC ends a call it cut off, and marked as the
+// worker marks its own answers (build-answer.hh).
+void tellsACutFromAnAnswer()
+{
+    // A stream that broke mid-build, in each code gRPC gives it.
+    assert(nixgrpc::buildGoesOn({grpc::StatusCode::UNKNOWN, "Stream removed (RST_STREAM (Received RST_STREAM with error code 2))"}, false));
+    assert(nixgrpc::buildGoesOn({grpc::StatusCode::INTERNAL, "Received RST_STREAM with error code 2"}, false));
+    // The client's keepalive pings went unanswered, or the kernel dropped
+    // the connection whose packets were lost.
+    assert(nixgrpc::buildGoesOn(unavailable("Stream removed (ping timeout)"), false));
+    assert(nixgrpc::buildGoesOn(unavailable("Stream removed (recvmsg:Connection timed out (110))"), false));
+    // The worker shut down under the call; another call builds the drv.
+    assert(nixgrpc::buildGoesOn({grpc::StatusCode::CANCELLED, "Cancelling all calls"}, false));
+    assert(nixgrpc::buildGoesOn({grpc::StatusCode::ABORTED, "superseded"}, true));
+    // Not reached, or not built there.
+    assert(!nixgrpc::buildGoesOn(unavailable("failed to connect to all addresses; last error: UNKNOWN: "
+                                             "ipv4:127.0.0.1:50051: connection failure"), false));
+    assert(!nixgrpc::buildGoesOn({grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here"}, true));
+    // A worker that predates the mark, whose own upload's stream broke
+    // (main.cc's "publish failed: ..."): its answer, not a cut.
+    assert(!nixgrpc::buildGoesOn(unavailable("node: publish failed: niks3 push: Stream removed"), false));
+    // The worker's own answers in the codes a cut also ends with, whatever
+    // they quote: the build ended there.
+    for (auto const & answer :
+         {unavailable("node: worker shutting down: cannot fetch: Stream removed"),
+          grpc::Status{grpc::StatusCode::INTERNAL, "node: corrupt shared result"},
+          grpc::Status{grpc::StatusCode::UNKNOWN, "node: Stream removed"},
+          grpc::Status{grpc::StatusCode::CANCELLED, "Cancelling all calls"}}) {
+        assert(!nixgrpc::buildGoesOn(answer, true));
+    }
+}
+
 } // namespace
 
 auto main() -> int
 try {
     classifiesFarmErrors();
+    tellsACutFromAnAnswer();
     return 0;
 } catch (...) {
     return 1;
