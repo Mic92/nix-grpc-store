@@ -61,14 +61,15 @@ fn a_dynamic_derivation_is_built_on_the_farm() {
 }
 
 /// A builder offers its `system-features` and those its experimental
-/// features add: farm.nix's enable ca-derivations and dynamic-derivations.
+/// features add: farm.nix's enable ca-derivations, dynamic-derivations and
+/// recursive-nix.
 #[test]
 fn build_info_shows_the_features_a_builder_offers() {
     farm_ready();
     for w in WORKERS {
         let set = succeed(w, &["nix", "config", "show", "system-features"]);
         let mut set = set.split_whitespace().collect::<Vec<_>>();
-        set.extend(["builder-rpc-v0", "ca-derivations"]);
+        set.extend(["builder-rpc-v0", "ca-derivations", "recursive-nix"]);
         set.sort_unstable();
         set.dedup();
         let label = format!(r#"features="{}""#, set.join(","));
@@ -96,4 +97,18 @@ fn the_hook_refuses_an_impure_derivation() {
         out.contains("the farm does not build impure derivations"),
         "{out}"
     );
+}
+
+/// A build that requires recursive-nix, which these builders offer for
+/// their recursive-nix experimental feature, is placed on one and built.
+/// Placement only: the job does not call nix.
+#[test]
+fn a_build_that_requires_recursive_nix_is_placed() {
+    farm_ready();
+    let top = build(
+        &envoy(),
+        "recursive",
+        &["--arg", "features", r#"["recursive-nix"]"#],
+    );
+    assert!(!holders(&top).is_empty(), "{top}");
 }

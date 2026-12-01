@@ -81,6 +81,7 @@ let
       nix.settings.experimental-features = [
         "ca-derivations"
         "dynamic-derivations"
+        "recursive-nix"
       ];
       # Without cache.nixos.org, which the VM cannot reach.
       nix.settings.substituters = lib.mkForce [ config.services.nix-grpc-daemon.niks3.cacheUrl ];
