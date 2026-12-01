@@ -3,16 +3,27 @@
 // event on stderr, so journald/Loki can parse it and journalctl stays readable.
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <deque>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <initializer_list>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
+
+#include <poll.h>
+#include <signal.h> // NOLINT(modernize-deprecated-headers): sigaction is POSIX, not in <csignal>.
+#include <unistd.h>
 
 #include <grpc/grpc_security_constants.h>
 #include <grpcpp/grpcpp.h>
@@ -75,17 +86,163 @@ inline void appendLogLine(std::string & line, LogLevel level, std::span<const Lo
     line += '\n';
 }
 
+// The log lines for stderr and, once start() has run, the thread that writes
+// them: a stderr whose reader holds it up then holds up that thread, and no
+// thread that logs. Lines leave in the order they were queued. The queue has
+// no bound: while stderr is held up it grows by every line logged.
+class StderrLines
+{
+public:
+    // Never destroyed: a static destructor may still log.
+    static auto get() -> StderrLines &
+    {
+        static auto * const lines = new StderrLines; // NOLINT(cppcoreguidelines-owning-memory): never freed
+        return *lines;
+    }
+
+    // `text` is whole lines, each with its newline.
+    void add(std::string text)
+    {
+        std::unique_lock lock(mutex);
+        if (!running) {
+            // No writer, not yet or no more: written by its caller, one
+            // write at a time, after every line queued before.
+            static_cast<void>(std::fputs(text.c_str(), stderr));
+            return;
+        }
+        lines.push_back(std::move(text));
+        ++pushed;
+        lock.unlock();
+        queued.notify_one();
+    }
+
+    // Returns once every line queued before it is written, however long
+    // stderr's reader holds it up.
+    void flush()
+    {
+        std::unique_lock lock(mutex);
+        drained.wait(lock, [target = pushed.load()] -> bool { return written >= target; });
+    }
+
+    // Once. A normal exit then writes what is queued before it goes on.
+    // The thread first: if it cannot be made, lines stay with their callers.
+    void start(std::chrono::milliseconds crashGrace)
+    {
+        std::scoped_lock const lock(mutex);
+        writer = std::thread([this] -> void { write(); });
+        running = true;
+        crashTicks = crashGrace.count();
+        static_cast<void>(std::atexit([] -> void { get().close(); }));
+    }
+
+    // From a fatal signal's handler: waits for the writer to write what was
+    // queued, as long as stderr has room for it. A crash must end the
+    // process, so it gives up the moment stderr is full, also when its
+    // reader is only behind (it can hold the writer up for good), and,
+    // whatever stderr does, after one look for each millisecond of
+    // `crashGrace` (the thread that crashed may hold a lock the writer
+    // needs). The looks are at least a millisecond apart: that is
+    // `crashGrace` or somewhat longer. What is queued then is lost. Only
+    // atomics and poll, which a signal handler may use.
+    static void flushOnCrash() noexcept
+    {
+        auto const target = pushed.load();
+        // NOLINTNEXTLINE(misc-include-cleaner): <poll.h> has them.
+        pollfd room{.fd = STDERR_FILENO, .events = POLLOUT, .revents = 0};
+        for (auto left = crashTicks.load(); written.load() < target && left > 0 && ::poll(&room, 1, 0) != 0; --left) {
+            static_cast<void>(::poll(nullptr, 0, 1));
+        }
+    }
+
+private:
+    StderrLines() = default;
+
+    static inline std::atomic<uint64_t> pushed = 0;
+    static inline std::atomic<uint64_t> written = 0;
+    static inline std::atomic<int64_t> crashTicks = 0;
+
+    std::mutex mutex;
+    std::condition_variable queued;
+    std::condition_variable drained;
+    std::deque<std::string> lines;
+    bool running = false;
+    bool closed = false;
+    std::thread writer;
+
+    void write()
+    {
+        std::unique_lock lock(mutex);
+        for (;;) {
+            queued.wait(lock, [this] -> bool { return !lines.empty() || closed; });
+            if (lines.empty()) {
+                running = false;
+                return;
+            }
+            std::string const text = std::move(lines.front());
+            lines.pop_front();
+            lock.unlock();
+            static_cast<void>(std::fputs(text.c_str(), stderr));
+            lock.lock();
+            ++written;
+            drained.notify_all();
+        }
+    }
+
+    void close()
+    {
+        {
+            std::scoped_lock const lock(mutex);
+            closed = true;
+        }
+        queued.notify_all();
+        writer.join();
+    }
+};
+
+// Hands `text`, whole lines each with its newline, to the log writer.
+inline void logText(std::string text)
+{
+    StderrLines::get().add(std::move(text));
+}
+
+// Emit one logfmt line on stderr. Formatted now, so its time is the event's.
 inline void logLine(LogLevel level, std::span<const LogField> fields)
 {
     std::string line;
     appendLogLine(line, level, fields);
-    // Single write keeps lines from interleaving across handler threads.
-    static_cast<void>(std::fputs(line.c_str(), stderr));
+    logText(std::move(line));
 }
 
 inline void logLine(LogLevel level, std::initializer_list<LogField> fields)
 {
     logLine(level, std::span<const LogField>(fields.begin(), fields.size()));
+}
+
+// Returns once every line logged before it is on stderr.
+inline void flushLog()
+{
+    StderrLines::get().flush();
+}
+
+// Starts the thread that writes the lines logged from now on; until then
+// each is written by its caller. From now on a normal exit writes the lines
+// logged before it goes on, and so does one of five fatal signals, for
+// `crashGrace` or somewhat longer and not into a full stderr; it then takes
+// its previous action, raised again. Call it once, where a thread may
+// start: the sandbox refuses to apply once a second thread runs.
+inline void startLogWriter(std::chrono::milliseconds crashGrace)
+{
+    StderrLines::get().start(crashGrace);
+    static std::array<struct sigaction, NSIG> previous{}; // NOLINT(misc-include-cleaner): <signal.h>
+    for (int const sig : {SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL}) {
+        struct sigaction act{};
+        act.sa_handler = [](int signo) -> void {
+            StderrLines::flushOnCrash();
+            sigaction(signo, &previous.at(static_cast<size_t>(signo)), nullptr);
+            static_cast<void>(::raise(signo));
+        };
+        sigaction(sig, &act, &previous.at(static_cast<size_t>(sig)));
+    }
 }
 
 // TLS client identity (x509 CN), or nullopt when the client did not present
