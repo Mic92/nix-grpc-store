@@ -22,6 +22,7 @@
 #include <functional>
 #include <ios>
 #include <iterator>
+#include <map>
 #include <print>
 #include <sstream>
 #include <string>
@@ -668,6 +669,149 @@ void aStalledWriterHoldsNoLock()
     assert(stalled.contains("event=held") && stalled.contains("logfmt-test: direct"));
 }
 
+// Each of a few threads logs its lines numbered in order; on our stderr, a
+// file, each thread's lines must come in that order. How the threads' lines
+// interleave is not asked: the order they were queued in, which no caller
+// chose.
+void aThreadsLinesKeepTheirOrder()
+{
+    constexpr int threadsLogging = 4;
+    constexpr int linesPerThread = 1000;
+    std::string unique = (std::filesystem::temp_directory_path() / "logfmt-test-XXXXXX").string();
+    assert(mkdtemp(unique.data()) != nullptr);
+    auto const file = std::filesystem::path(unique) / "stderr";
+    nixgrpc::flushLog();
+    int const ourStderr = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    int const out = open(file.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    assert(ourStderr >= 0 && out >= 0 && dup2(out, STDERR_FILENO) >= 0);
+    {
+        std::vector<std::jthread> threads;
+        threads.reserve(threadsLogging);
+        for (int thread = 0; thread < threadsLogging; thread++) {
+            threads.emplace_back([thread] -> void {
+                for (int seq = 0; seq < linesPerThread; seq++) {
+                    logLine(LogLevel::info, {{"event", "ordered"}, {"thread", std::to_string(thread)}, {"n", std::to_string(seq)}});
+                }
+            });
+        }
+    }
+    nixgrpc::flushLog();
+    dup2(ourStderr, STDERR_FILENO);
+    close(out);
+    close(ourStderr);
+    std::ifstream lines(file);
+    std::map<std::string, int> next;
+    int count = 0;
+    bool inOrder = true;
+    for (std::string line; std::getline(lines, line);) {
+        std::string_view const threadKey = " thread=";
+        std::string_view const seqKey = " n=";
+        auto const thread = line.substr(line.find(threadKey) + threadKey.size(), 1);
+        auto const seq = std::stoi(line.substr(line.find(seqKey) + seqKey.size()));
+        inOrder = inOrder && seq == next[thread];
+        next[thread] = seq + 1;
+        count++;
+    }
+    std::filesystem::remove_all(unique);
+    assert(inOrder && "a thread's lines came out of the order it logged them in");
+    assert(count == threadsLogging * linesPerThread && "a line logged is missing");
+}
+
+// A line logged while the process leaves, once the writer's exit handler
+// has told the writer the queue is all there is but before the writer has
+// written it, goes out after what was queued. A child starts its writer,
+// makes its stderr a full pipe that nobody reads, logs, and leaves by exit,
+// whose exit handler then waits to join the writer, held up by the pipe. A
+// thread of the child finds it so, asleep on a futex, says so, and logs a
+// line; once that thread is gone or asleep, the pipe is read. The line must
+// come after every line queued before.
+void aLineLoggedWhileTheQueueDrainsGoesAfterIt()
+{
+    constexpr int linesQueued = 1000;
+    constexpr size_t chunkBytes = 4096;
+    std::array<int, 2> err{};
+    std::array<int, 2> said{};
+    assert(pipe2(err.data(), O_CLOEXEC) == 0 && pipe2(said.data(), O_CLOEXEC) == 0);
+    auto const [errRead, errWrite] = err;
+    auto const [saidRead, saidWrite] = said;
+    std::string const room(static_cast<size_t>(fcntl(errWrite, F_GETPIPE_SZ)), '\0'); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    // NOLINTNEXTLINE(misc-include-cleaner): ssize_t comes from <sys/types.h>.
+    assert(write(errWrite, room.data(), room.size()) == static_cast<ssize_t>(room.size()));
+    static_cast<void>(std::fflush(stdout)); // a child that exits would write it again
+    pid_t const child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        dup2(errWrite, STDERR_FILENO);
+        // Registered before the writer's own exit handler, so run after it.
+        static std::thread late;
+        static_cast<void>(std::atexit([] -> void {
+            if (late.joinable()) {
+                late.join();
+            }
+        }));
+        nixgrpc::startLogWriter(longGrace);
+        for (int seq = 0; seq < linesQueued; seq++) {
+            logLine(LogLevel::info, {{"event", "queued"}, {"n", std::to_string(seq)}});
+        }
+        static std::atomic<bool> leaving = false;
+        late = std::thread([main = "/proc/self/task/" + std::to_string(gettid()), saidWrite] -> void {
+            bool found = false;
+            for (int i = 0; i < steps && !found; i++) {
+                found = leaving && waitsOnAFutex(main);
+                std::this_thread::yield();
+            }
+            pid_t const tid = found ? gettid() : 0;
+            static_cast<void>(write(saidWrite, &tid, sizeof tid));
+            logLine(LogLevel::info, {{"event", "drainlate"}});
+        });
+        leaving = true;
+        std::exit(0); // NOLINT(concurrency-mt-unsafe): what is tested, a normal exit.
+    }
+    close(errWrite);
+    close(saidWrite);
+    fcntl(saidRead, F_SETFL, O_NONBLOCK); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    pid_t tid = 0;
+    bool told = false;
+    // Each reading waits a millisecond at most for the word.
+    pollfd word{.fd = saidRead, .events = POLLIN, .revents = 0}; // NOLINT(misc-include-cleaner): <poll.h> has it.
+    for (int i = 0; i < steps && !told; i++) {
+        static_cast<void>(poll(&word, 1, 1));
+        told = read(saidRead, &tid, sizeof tid) == sizeof tid;
+    }
+    close(saidRead);
+    bool const found = told && tid > 0;
+    if (!told) {
+        kill(child, SIGKILL);
+    }
+    // Gone once its line is queued, or asleep writing it.
+    auto const late = "/proc/" + std::to_string(child) + "/task/" + std::to_string(tid);
+    bool settled = false;
+    for (int i = 0; found && i < steps && !settled; i++) {
+        auto const now = state(late);
+        settled = now == 'S' || now == '?' || now == 'Z';
+        std::this_thread::yield();
+    }
+    std::string text;
+    std::array<char, chunkBytes> chunk{};
+    for (ssize_t got = 0; (got = read(errRead, chunk.data(), chunk.size())) > 0;) {
+        text.append(chunk.data(), static_cast<size_t>(got));
+    }
+    close(errRead);
+    int status = 0;
+    waitpid(child, &status, 0);
+    auto const last = text.find("event=queued n=" + std::to_string(linesQueued - 1));
+    auto const drainLate = text.find("event=drainlate");
+    std::println(
+        "logfmt-test: logged while the queue drains: found={} settled={} status={:#x} last={} late={}", found, settled,
+        status, last != std::string::npos, drainLate != std::string::npos);
+    static_cast<void>(std::fflush(stdout)); // before an assertion ends us
+    assert(found && settled && "the child was not found leaving, its writer held up");
+    // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has them.
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(last != std::string::npos && drainLate != std::string::npos && "a line is missing");
+    assert(last < drainLate && "a line logged while the queue drained went out before it");
+}
+
 } // namespace
 
 auto main() -> int
@@ -703,8 +847,10 @@ try {
         " n=3\nleft\n");
     aLineWithNoThreadForItsWriterIsWritten();
     aKernelFaultTakesItsCourse();
+    aLineLoggedWhileTheQueueDrainsGoesAfterIt();
     // Last: it starts our own writer.
     nixgrpc::startLogWriter(longGrace);
+    aThreadsLinesKeepTheirOrder();
     theWriterIsNamed();
     aStalledWriterHoldsNoLock();
     aForkedChildLogsOnlyItsOwn();

@@ -70,6 +70,7 @@ stdenv.mkDerivation {
         ../../tests/sandbox-test.cc
         ../../tests/log-spill-test.cc
         ../../tests/logfmt-test.cc
+        ../../tests/logfmt-malloc-test.cc
         ../../tests/stalled-stderr-test.py
         ../../tests/push-test.cc
         ../../tests/daemon-probe-test.cc
