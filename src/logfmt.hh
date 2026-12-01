@@ -175,6 +175,9 @@ private:
 
     void write()
     {
+#ifdef __linux__ // macOS names only the calling thread, with one argument
+        static_cast<void>(::pthread_setname_np(::pthread_self(), "log-writer"));
+#endif
         std::unique_lock lock(mutex);
         for (;;) {
             queued.wait(lock, [this] -> bool { return !lines.empty() || closed; });

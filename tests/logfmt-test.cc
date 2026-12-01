@@ -472,6 +472,19 @@ void aForkedChildLogsOnlyItsOwn()
     std::filesystem::remove_all(dir);
 }
 
+// The writer is a thread of ours named log-writer, so that /proc tells it
+// from the threads that log.
+void theWriterIsNamed()
+{
+    bool named = false;
+    for (int i = 0; i < steps && !named; i++) {
+        named = std::ranges::any_of(
+            tasks(getpid()), [](const std::string & task) -> bool { return firstLine(task + "/comm") == "log-writer"; });
+        std::this_thread::yield();
+    }
+    assert(named && "no thread of ours is named log-writer");
+}
+
 } // namespace
 
 auto main() -> int
@@ -509,6 +522,7 @@ try {
         " n=3\nleft\n");
     // Last: it starts our own writer.
     nixgrpc::startLogWriter(longGrace);
+    theWriterIsNamed();
     aForkedChildLogsOnlyItsOwn();
     return 0;
 } catch (std::exception &) {
