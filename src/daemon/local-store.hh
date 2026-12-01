@@ -74,10 +74,14 @@ public:
     }
 
     // The error means this node's disk is full. The nix-daemon sends its
-    // errors as text, so the words of ENOSPC are all there is to go by.
+    // errors as text, so the words of ENOSPC or EDQUOT are all there is to go by.
     static auto outOfSpace(const std::exception & err) -> bool
     {
-        return std::string_view(err.what()).contains(std::system_category().message(ENOSPC));
+        std::string_view const what = err.what();
+        // NOLINTBEGIN(misc-include-cleaner): EDQUOT is POSIX, <cerrno> has it.
+        return what.contains(std::system_category().message(ENOSPC))
+               || what.contains(std::system_category().message(EDQUOT));
+        // NOLINTEND(misc-include-cleaner)
     }
 
     // The filesystem takes no new file. One that counts no files (btrfs, a
