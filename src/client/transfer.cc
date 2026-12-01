@@ -177,9 +177,32 @@ auto GrpcStore::topoSortPaths(const StorePathSet &paths) -> StorePaths {
     std::scoped_lock const lock(prefetchMutex);
     prefetchedInfos.merge(infos);
   }
+  // The reply leaves out a path the daemon has no info for (printMissing()
+  // sorts derivations before they are uploaded). Unless this client
+  // already holds its info, such a path has no references to sort by and
+  // asking for it again would only cost a round trip: sort the others and
+  // put it after them, in the order Nix's sort gives paths without
+  // references.
+  auto const known = [&](const StorePath & path) -> bool {
+    if (sizes.contains(path) || queryPathInfoFromClientCache(path).value_or(nullptr) != nullptr) {
+      return true;
+    }
+    std::scoped_lock const lock(prefetchMutex);
+    return prefetchedInfos.contains(path);
+  };
+  StorePathSet held;
+  StorePaths leftOut;
+  for (const auto & path : paths | std::views::reverse) {
+    if (known(path)) {
+      held.insert(path);
+    } else {
+      leftOut.push_back(path);
+    }
+  }
   // copyPaths() consumes the sources in reverse topological order.
   // Record it so narFromPath() can pipeline its NAR requests.
-  auto sorted = Store::topoSortPaths(paths);
+  auto sorted = Store::topoSortPaths(held);
+  sorted.insert(sorted.end(), leftOut.begin(), leftOut.end());
   narFetcher.recordOrder({sorted.rbegin(), sorted.rend()}, std::move(sizes));
   return sorted;
 }

@@ -435,6 +435,65 @@ fn prometheus_metrics_are_labelled_by_certificate_cn() {
 }
 
 #[test]
+fn sorting_paths_the_daemon_lacks_takes_one_path_info_query() {
+    wait_for_mtls();
+    wait_for_unit("mock-oidc.service");
+    wait_for_open_port(8081);
+    let dir = workdir("sort-absent");
+    // A subject of its own, so that the count is this one command's.
+    let store = token_store(&dir, "sorter", &["sub=repo:myorg/sort"]);
+    let expr = format!("{dir}/absent.nix");
+    write_file(
+        &expr,
+        r#"builtins.genList (i: derivation { name = "absent-${toString i}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo > $out" ]; }) 8"#,
+    );
+    // Only the evaluation store has the eight derivations Nix sorts to list them.
+    let eval = format!("local?root={dir}/eval");
+    let dry = [
+        "nix",
+        "build",
+        "--dry-run",
+        "--store",
+        &store,
+        "--eval-store",
+        &eval,
+        "--impure",
+        "-f",
+        &expr,
+    ];
+    let queries = || -> Vec<String> {
+        metrics(MACHINE, 9464)
+            .iter()
+            .filter(|l| {
+                l.starts_with("nix_grpc_rpcs_total{")
+                    && l.contains(r#"cn="oidc:mock:repo:myorg/sort""#)
+                    && l.contains(r#"method="QueryPathInfos""#)
+            })
+            .filter_map(|l| l.rsplit(' ').next().map(str::to_string))
+            .collect()
+    };
+    let out = run_t(&dry, 300).combined();
+    let listed: Vec<&str> = out.lines().filter(|l| l.contains("-absent-")).collect();
+    assert!(listed.len() == 8 && listed.is_sorted(), "{out}");
+    assert_eq!(queries(), ["1"]);
+    // With one of them uploaded, Nix's sort gets that one alone and the seven
+    // the daemon lacks follow it, so the listing names them first.
+    succeed(&[
+        "nix",
+        "copy",
+        "--from",
+        &eval,
+        "--to",
+        &cert_store("client"),
+        listed[0].trim(),
+    ]);
+    let out = run_t(&dry, 300).combined();
+    let mixed: Vec<&str> = out.lines().filter(|l| l.contains("-absent-")).collect();
+    assert_eq!(mixed, [&listed[1..], &listed[..1]].concat(), "{out}");
+    assert_eq!(queries(), ["2"]);
+}
+
+#[test]
 fn evaluation_with_ca_derivations_needs_no_tunnel() {
     wait_for_mtls();
     wait_for_unit("mock-oidc.service");
