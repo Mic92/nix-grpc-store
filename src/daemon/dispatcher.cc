@@ -113,6 +113,8 @@ void Dispatcher::tickLocked()
         placeabilityChangedLocked();
     }
     for (const auto & [wid, drvPath] : revokes) {
+        // Its client's hold is over, as a lease's linger (linger_expired).
+        logLine(LogLevel::info, {{"event", "hold_expired"}, {"drv", drvPath}});
         revokeOn(wid, drvPath);
     }
     if (core.wake(nowMs())) {
