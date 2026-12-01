@@ -53,7 +53,7 @@ public:
 
     enum class Event : uint8_t {
         none,      // nothing happened within the timeout
-        requested, // a process of this user asks: send() or reject()
+        requested, // a process of this user and unit asks: send() or reject()
         ready,     // it serves now: makeMain(), then accept() or reject()
         gone,      // it left or did not get ready in time: reject()
     };

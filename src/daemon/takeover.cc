@@ -32,7 +32,9 @@
 #  include <unistd.h>
 
 #  include <nix/util/file-descriptor.hh>
+#  include <nix/util/file-system.hh>
 
+#  include "logfmt.hh"
 #  include "socket-activation.hh"
 #endif
 
@@ -121,6 +123,18 @@ auto peerCred(int sock) -> ucred
     return cred;
 }
 
+// Same unit: same cgroup. Our own uid could be another service's too.
+// NOLINTNEXTLINE(misc-include-cleaner): pid_t comes from <sys/types.h>.
+auto sameCgroup(pid_t pid) -> bool
+{
+    try {
+        return nix::readFile(std::string("/proc/self/cgroup"))
+               == nix::readFile("/proc/" + std::to_string(pid) + "/cgroup");
+    } catch (nix::Error &) {
+        return false;
+    }
+}
+
 // Whether `sock` gets readable within `timeout` (negative: no limit); a
 // signal ends the wait early. Throws if `reload`, unless -1, hangs up first.
 auto readable(int sock, std::chrono::milliseconds timeout, int reload = -1) -> bool
@@ -207,8 +221,11 @@ auto Offer::wait(std::chrono::milliseconds timeout) -> Event
     }
     nix::AutoCloseFD fresh(::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
     auto const cred = peerCred(fresh.get());
-    // Every local user can connect to the name.
-    if (cred.uid != ::geteuid()) {
+    // Every local user can connect to the name, and every unit of our user.
+    if (cred.uid != ::geteuid() || !sameCgroup(cred.pid)) {
+        logLine(
+            LogLevel::info,
+            {{"event", "takeover_refused"}, {"pid", std::to_string(cred.pid)}, {"uid", std::to_string(cred.uid)}});
         return Event::none;
     }
     conn = std::move(fresh);
