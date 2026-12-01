@@ -54,7 +54,11 @@ What happens on a build:
    attaches to the running build.
 
 A builder that cannot get an input names it, and the client builds that
-input too before it asks for the build again. A builder with niks3 and
+input too, without the scheduler's cache lookup, before it asks for the
+build again. The builder that makes it publishes it with niks3 checking
+the bucket, not its database (`--verify-s3-integrity`). Any client that
+may build can ask for that check (header `x-nix-cache-lost`); it costs
+an S3 lookup per object of the outputs' closure. A builder with niks3 and
 `--niks3-cache-url` names an input only if the cache lost it: niks3 says
 it holds the input, but the bucket has no narinfo for it or its NAR
 answers 404. Any other failure to get an input, such as a cache that did
