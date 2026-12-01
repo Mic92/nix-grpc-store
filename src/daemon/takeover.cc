@@ -90,7 +90,6 @@ constexpr size_t maxFds = 253;
 constexpr size_t maxMsg = 8;
 // The sd_notify environment fits.
 constexpr size_t maxEnv = 4096;
-constexpr std::chrono::milliseconds noLimit{-1};
 
 // In the abstract namespace: it goes away with the process, and the name
 // says which main process listens. The peer checks decide who may use it.
@@ -252,7 +251,7 @@ void Offer::reject()
     sent = false;
 }
 
-Predecessor::Predecessor(pid_t pid, const Detached * reload)
+Predecessor::Predecessor(pid_t pid, const Detached * reload, std::chrono::milliseconds patience)
     : pid_(pid)
     , sock(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0))
 {
@@ -269,9 +268,20 @@ Predecessor::Predecessor(pid_t pid, const Detached * reload)
     if (auto const cred = peerCred(sock.get()); cred.pid != pid) {
         throw nix::Error("takeover: process %d answered for process %d", cred.pid, pid);
     }
-    // Until the sockets come, or systemd gives up on the reload. Not until a
-    // signal: the read below would wait on without a look at the reload.
-    while (!readable(sock.get(), noLimit, reload != nullptr ? reload->reloadFd() : -1)) {
+    // Until the sockets come, systemd gives up on the reload, or `patience`
+    // is over. Not until a signal: the read below would wait on without a
+    // look at the reload.
+    auto const deadline = std::chrono::steady_clock::now() + patience;
+    for (;;) {
+        auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        auto const reloadFd = reload != nullptr ? reload->reloadFd() : -1;
+        if (readable(sock.get(), std::max(left, std::chrono::milliseconds(0)), reloadFd)) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw nix::Error("takeover: process %d sent no sockets", pid);
+        }
     }
     std::array<char, maxEnv> buf{};
     iovec iov{.iov_base = buf.data(), .iov_len = buf.size()};
@@ -375,7 +385,7 @@ void Offer::accept() {}
 
 void Offer::reject() {}
 
-Predecessor::Predecessor(pid_t pid, const Detached * /*reload*/)
+Predecessor::Predecessor(pid_t pid, const Detached * /*reload*/, std::chrono::milliseconds /*patience*/)
     : pid_(pid)
 {
     throw nix::Error("--take-over needs Linux");

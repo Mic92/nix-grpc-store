@@ -320,6 +320,7 @@ fn a_reload_that_systemd_times_out_leaves_the_old_generation_serving() {
     quick_build("warm-timeout");
     let old = main_pid();
     let gave_up = journal_count(MACHINE, UNIT, "systemd gave up on the reload");
+    let unanswered = journal_count(MACHINE, UNIT, "sent no sockets");
     // The old process answers nothing, so the new one waits for the sockets.
     succeed(&["kill", "-STOP", &old]);
     let out = switch_to("specialisation/quick-timeout");
@@ -345,6 +346,13 @@ fn a_reload_that_systemd_times_out_leaves_the_old_generation_serving() {
         "the successor outlived the reload: {left:?} of {others:?}"
     );
     wait_journal_above(UNIT, "systemd gave up on the reload", gave_up, STEP_SECS);
+    // Not after its own wait for the sockets (30 s), which systemd's 5 s
+    // came well before.
+    assert_eq!(
+        journal_count(MACHINE, UNIT, "sent no sockets"),
+        unanswered,
+        "the successor left on its own wait, not with the reload"
+    );
     assert_eq!(main_pid(), old);
     quick_build("timeout-after");
 }
