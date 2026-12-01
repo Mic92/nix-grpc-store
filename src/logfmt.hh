@@ -16,15 +16,18 @@
 #include <cstdlib>
 #include <ctime>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h> // NOLINT(modernize-deprecated-headers): sigaction is POSIX, not in <csignal>.
 #include <unistd.h>
 
+#include <absl/base/thread_annotations.h>
 #include <grpc/grpc_security_constants.h>
 #include <grpcpp/grpcpp.h>
 
@@ -135,6 +138,10 @@ public:
         running = true;
         crashTicks = crashGrace.count();
         static_cast<void>(std::atexit([] -> void { get().close(); }));
+        // A child of fork has neither the writer nor the lines queued: they
+        // are its parent's. It writes its own lines itself.
+        static_cast<void>(::pthread_atfork(
+            [] -> void { get().lockForFork(); }, [] -> void { get().unlockAfterFork(); }, [] -> void { get().forked(); }));
     }
 
     // From a fatal signal's handler: waits for the writer to write what was
@@ -197,7 +204,39 @@ private:
             closed = true;
         }
         queued.notify_all();
-        writer.join();
+        if (writer.joinable()) {
+            writer.join();
+        }
+    }
+
+    // The fork handlers hold the lock across fork: taken before it, let go
+    // after it in the parent and in forked(). Clang's analysis follows a lock
+    // only within a function, and std::mutex is no capability under libstdc++
+    // that an acquire or release annotation could name.
+    void lockForFork() ABSL_NO_THREAD_SAFETY_ANALYSIS
+    {
+        mutex.lock();
+    }
+
+    void unlockAfterFork() ABSL_NO_THREAD_SAFETY_ANALYSIS
+    {
+        mutex.unlock();
+    }
+
+    // In the child of fork, whose one thread forked holding the lock.
+    void forked() ABSL_NO_THREAD_SAFETY_ANALYSIS
+    {
+        lines.clear();
+        written = pushed.load();
+        running = false;
+        // The parent's thread: dropped, neither joined nor destroyed.
+        std::construct_at(&writer);
+        // A condition variable may count the parent's waiters, or hold its
+        // internal lock as a thread of the parent left it in a notify: anew,
+        // for the exit's notify.
+        std::construct_at(&queued);
+        std::construct_at(&drained);
+        mutex.unlock();
     }
 };
 
