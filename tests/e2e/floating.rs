@@ -369,3 +369,27 @@ fn a_rebuild_a_stale_build_trace_refuses_is_given_back() {
         "",
     )));
 }
+
+/// A floating build that fails is a failure, whatever its log prints, here
+/// what nix-daemon says of another derivation's stale build trace: the
+/// builder does not give it back.
+#[test]
+fn a_failed_build_that_prints_what_a_stale_build_trace_says_is_not_given_back() {
+    wait_for_unit(UNIT);
+    write_expr();
+    let before = given_back();
+    let argv = build_argv(
+        "/root/floating-client-liar",
+        "liar",
+        "liar",
+        "&reschedule-retries=0",
+    );
+    let o = run_t(&strs(&argv), 300);
+    assert_ne!(o.code, 0, "{}", o.combined());
+    assert!(
+        !o.combined().contains("names an output it no longer has"),
+        "{}",
+        o.combined()
+    );
+    assert_eq!(given_back(), before);
+}
