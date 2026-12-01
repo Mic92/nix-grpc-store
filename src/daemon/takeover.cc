@@ -20,6 +20,7 @@
 
 #include <nix/util/environment-variables.hh>
 #include <nix/util/error.hh>
+#include <nix/util/file-descriptor.hh>
 
 // For the handshake, which is built on Linux only.
 #ifdef __linux__
@@ -31,7 +32,6 @@
 #  include <sys/wait.h>
 #  include <unistd.h>
 
-#  include <nix/util/file-descriptor.hh>
 #  include <nix/util/file-system.hh>
 
 #  include "logfmt.hh"
@@ -184,12 +184,31 @@ void sendFds(int sock, std::string_view msg, const std::vector<int> & fds)
     }
 }
 
-// One message; empty if the peer has gone.
-auto receive(int sock) -> std::string
+// One message, empty if the peer has gone, and the fds attached to it.
+auto receive(int sock) -> std::pair<std::string, std::vector<nix::AutoCloseFD>>
 {
     std::array<char, maxMsg> buf{};
-    auto const len = ::recv(sock, buf.data(), buf.size(), MSG_DONTWAIT);
-    return {buf.data(), static_cast<size_t>(std::max<ssize_t>(len, 0))};
+    iovec iov{.iov_base = buf.data(), .iov_len = buf.size()};
+    std::vector<char> control(CMSG_SPACE(sizeof(int) * maxFds));
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.data();
+    msg.msg_controllen = control.size();
+    auto const len = ::recvmsg(sock, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    std::vector<nix::AutoCloseFD> fds;
+    if (len > 0) {
+        for (cmsghdr * cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+                std::vector<int> raw((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+                std::memcpy(raw.data(), CMSG_DATA(cmsg), raw.size() * sizeof(int));
+                for (int const passed : raw) {
+                    fds.emplace_back(passed);
+                }
+            }
+        }
+    }
+    return {std::string(buf.data(), static_cast<size_t>(std::max<ssize_t>(len, 0))), std::move(fds)};
 }
 
 } // namespace
@@ -214,7 +233,12 @@ auto Offer::wait(std::chrono::milliseconds timeout) -> Event
         if (!readable(conn.get(), timeout)) {
             return Event::none;
         }
-        return receive(conn.get()) == readyMsg ? Event::ready : Event::gone;
+        auto const [msg, attached] = receive(conn.get());
+        if (msg != readyMsg) {
+            return Event::gone;
+        }
+        watchesOlder = !attached.empty();
+        return Event::ready;
     }
     if (!readable(listener.get(), timeout)) {
         return Event::none;
@@ -247,15 +271,18 @@ auto Offer::makeMain(std::chrono::milliseconds timeout) -> bool
     return sdNotifyBarrier(timeout) && !gone(conn.get());
 }
 
-void Offer::accept()
+void Offer::accept(const std::vector<int> & older)
 {
-    sendFds(conn.get(), okMsg, {});
+    // A successor that predates links reads the message with recv(), which
+    // drops (closes) what is attached: it watches this process alone.
+    sendFds(conn.get(), okMsg, older);
 }
 
 void Offer::reject()
 {
     conn.close();
     sent = false;
+    watchesOlder = false;
 }
 
 Predecessor::Predecessor(pid_t pid, const Detached * reload)
@@ -300,15 +327,37 @@ Predecessor::Predecessor(pid_t pid, const Detached * reload)
     env_ = std::string_view(buf.data(), static_cast<size_t>(got)).substr(1);
 }
 
-void Predecessor::ready(std::chrono::milliseconds patience)
+auto Predecessor::ready(std::chrono::milliseconds patience) -> std::vector<Link>
 {
-    sendFds(sock.get(), readyMsg, {});
-    if (!readable(sock.get(), patience) || receive(sock.get()) != okMsg) {
+    // In the same record, so that it comes with "ready" or not at all: an fd,
+    // which says that we watch the links passed to us. A predecessor that
+    // predates links reads the record with recv(), which drops (closes) it.
+    nix::Pipe token;
+    token.create();
+    sendFds(sock.get(), readyMsg, {token.readSide.get()});
+    if (!readable(sock.get(), patience)) {
         throw nix::Error("takeover: process %d did not let go", pid_);
     }
+    auto [msg, passed] = receive(sock.get());
+    if (msg != okMsg) {
+        throw nix::Error("takeover: process %d did not let go", pid_);
+    }
+    std::vector<Link> links;
+    links.emplace_back(std::move(sock));
+    for (auto & older : passed) {
+        links.emplace_back(std::move(older));
+    }
+    return links;
 }
 
-auto Predecessor::alive() -> bool
+Link::Link(nix::AutoCloseFD sock_)
+    : sock(std::move(sock_))
+    // Whoever listened: the generation the link was made to.
+    , pid_(peerCred(sock.get()).pid)
+{
+}
+
+auto Link::alive() -> bool
 {
     return !gone(sock.get());
 }
@@ -379,7 +428,7 @@ auto Offer::makeMain(std::chrono::milliseconds /*timeout*/) -> bool
     return false;
 }
 
-void Offer::accept() {}
+void Offer::accept(const std::vector<int> & /*older*/) {}
 
 void Offer::reject() {}
 
@@ -389,9 +438,17 @@ Predecessor::Predecessor(pid_t pid, const Detached * /*reload*/)
     throw nix::Error("--take-over needs Linux");
 }
 
-void Predecessor::ready(std::chrono::milliseconds /*patience*/) {}
+auto Predecessor::ready(std::chrono::milliseconds /*patience*/) -> std::vector<Link>
+{
+    return {};
+}
 
-auto Predecessor::alive() -> bool
+Link::Link(nix::AutoCloseFD sock_)
+    : sock(std::move(sock_))
+{
+}
+
+auto Link::alive() -> bool
 {
     return false;
 }
