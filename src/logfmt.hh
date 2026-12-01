@@ -19,6 +19,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -127,7 +128,13 @@ public:
     void start(std::chrono::milliseconds crashGrace)
     {
         std::scoped_lock const lock(mutex);
-        writer = std::thread([this] -> void { write(); });
+        try {
+            writer = std::thread([this] -> void { write(); });
+        } catch (std::system_error &) {
+            // No thread for a writer (EAGAIN, at a limit of threads): each
+            // line is written by its caller, as before the writer starts.
+            return;
+        }
         running = true;
         crashTicks = crashGrace.count();
         static_cast<void>(std::atexit([] -> void { get().close(); }));

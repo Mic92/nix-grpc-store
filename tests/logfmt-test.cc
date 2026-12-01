@@ -37,6 +37,7 @@
 #include <stdio.h> // NOLINT(modernize-deprecated-headers): flockfile is POSIX, not in <cstdio>.
 #include <stdlib.h> // NOLINT(modernize-deprecated-headers): mkdtemp is POSIX, not in <cstdlib>.
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -472,6 +473,57 @@ void aForkedChildLogsOnlyItsOwn()
     std::filesystem::remove_all(dir);
 }
 
+// With no thread for the writer (EAGAIN, at a limit of threads), lines are
+// written by their callers: starting the writer does not throw. A child at
+// a limit of no processes of its user starts the writer, logs to a file of
+// its own, flushes and exits 0; the line must be in the file. Skipped where
+// a thread starts anyway (CAP_SYS_RESOURCE, CAP_SYS_ADMIN or root).
+void aLineWithNoThreadForItsWriterIsWritten()
+{
+    constexpr int skipped = 77;
+    std::string dir = (std::filesystem::temp_directory_path() / "logfmt-test-XXXXXX").string();
+    assert(mkdtemp(dir.data()) != nullptr);
+    auto const file = std::filesystem::path(dir) / "stderr";
+    static_cast<void>(std::fflush(stdout)); // a child that exits would write it again
+    pid_t const child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        int const out = open(file.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600); // NOLINT(cppcoreguidelines-pro-type-vararg)
+        if (out < 0 || dup2(out, STDERR_FILENO) < 0) {
+            std::_Exit(2);
+        }
+        rlimit const none{.rlim_cur = 0, .rlim_max = 0};
+        static_cast<void>(setrlimit(RLIMIT_NPROC, &none));
+        bool started = true;
+        try {
+            std::thread([] -> void {}).join();
+        } catch (std::system_error &) {
+            started = false;
+        }
+        if (started) {
+            std::_Exit(skipped);
+        }
+        nixgrpc::startLogWriter(longGrace);
+        logLine(LogLevel::info, {{"event", "nothread"}});
+        nixgrpc::flushLog();
+        std::_Exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    std::ifstream stream(file);
+    std::string const text{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+    std::filesystem::remove_all(dir);
+    std::println("logfmt-test: no thread for the writer: status={:#x} logged={}", status, text.contains("event=nothread"));
+    static_cast<void>(std::fflush(stdout)); // before an assertion ends us
+    // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has them.
+    if (WIFEXITED(status) && WEXITSTATUS(status) == skipped) {
+        return;
+    }
+    // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has them.
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0 && "starting the writer with no thread for it did not return");
+    assert(text.contains("event=nothread") && "a line logged with no thread for its writer is missing");
+}
+
 // The writer is a thread of ours named log-writer, so that /proc tells it
 // from the threads that log.
 void theWriterIsNamed()
@@ -520,6 +572,7 @@ try {
         },
         0,
         " n=3\nleft\n");
+    aLineWithNoThreadForItsWriterIsWritten();
     // Last: it starts our own writer.
     nixgrpc::startLogWriter(longGrace);
     theWriterIsNamed();
