@@ -72,6 +72,11 @@ fn starts(tag: &str) -> usize {
 // A build through gRPC in unit `tag` that runs until `release`d; returns
 // once it runs.
 fn start_build(tag: &str) {
+    start_build_with(tag, &[]);
+}
+
+// `start_build` with `extra` arguments to `nix build`.
+fn start_build_with(tag: &str, extra: &[&str]) {
     let slow = env("NGS_SLOW_EXPR");
     let store = store();
     let out = format!(r#""$@" > /root/{tag}.out"#);
@@ -87,6 +92,7 @@ fn start_build(tag: &str) {
         "sh",
     ];
     argv.extend(build_argv(&store, &slow, tag, true));
+    argv.extend(extra);
     succeed(&argv);
     retry(STEP_SECS, "the build started", || starts(tag) > 0);
 }
@@ -158,6 +164,17 @@ fn hand_over_to(config: &str) -> (String, String) {
     (old, new)
 }
 
+// A configuration whose daemon is not the running configuration's.
+fn other() -> &'static str {
+    let next = format!("{}/specialisation/next", env("NGS_BASE_SYSTEM"));
+    let resolve = |path: &str| query(MACHINE, &["readlink", "-f", path]).trim().to_string();
+    if resolve("/run/current-system") == resolve(&next) {
+        "."
+    } else {
+        "specialisation/next"
+    }
+}
+
 // When systemd last heard from the unit's main process, on its monotonic
 // clock; 0 while the unit's watchdog is stopped.
 fn watchdog_ping() -> u64 {
@@ -182,8 +199,8 @@ fn a_reload_hands_the_node_over_while_a_build_runs() {
     start_build("long");
     let reasked = "event=assigned drv=.*-slow-long.drv";
     let asked = journal_count(MACHINE, UNIT, reasked);
-    let (old, new) = hand_over_to("specialisation/next");
-    assert!(exe(&new).contains("nix-grpc-daemon-next"), "{}", exe(&new));
+    let (old, new) = hand_over_to(other());
+    assert_ne!(exe(&new), exe(&old));
 
     // The new main process got systemd's notify socket from the old one:
     // its pings reach the unit's watchdog, which would end the unit without
@@ -232,13 +249,12 @@ fn a_reload_hands_the_node_over_while_a_build_runs() {
 
 // The new generation is told to stop while the old one still builds: it
 // drains and waits for the old one, whose build systemd would end with the
-// unit's main process. The tests run one at a time, by name: those before
-// left the node on another configuration.
+// unit's main process.
 #[test]
 fn a_stop_after_a_handover_waits_for_the_old_generation() {
     quick_build("warm-stop");
     start_build("stop-long");
-    let (old, new) = hand_over_to(".");
+    let (old, new) = hand_over_to(other());
     succeed(&["kill", "-TERM", &new]);
     retry(
         STEP_SECS,
@@ -357,13 +373,7 @@ fn a_reload_that_systemd_times_out_leaves_the_old_generation_serving() {
 fn the_hold_of_a_build_nobody_follows_after_a_takeover_ends_in_a_revoke() {
     quick_build("warm-orphan");
     start_build("orphan");
-    // Whichever configuration the tests before left: one with another daemon.
-    let to = if exe(&main_pid()).contains("nix-grpc-daemon-next") {
-        "."
-    } else {
-        "specialisation/next"
-    };
-    let (old, _) = hand_over_to(to);
+    let (old, _) = hand_over_to(other());
     succeed(&["systemctl", "kill", "--signal=KILL", "orphan"]);
     retry(STEP_SECS, "the orphan's build revoked once uncalled", || {
         journal_count(MACHINE, UNIT, "event=revoked_uncalled drv=.*-slow-orphan.drv") > 0
@@ -371,6 +381,56 @@ fn the_hold_of_a_build_nobody_follows_after_a_takeover_ends_in_a_revoke() {
     retry(STEP_SECS, "the old generation exited", || !alive(&old));
     quick_build("after-orphan");
 }
+
+// The client of a build that runs across a takeover is sent to the new
+// generation and follows its build on: its call stays on the old one. The
+// old one's linger for that client runs out (longer than the hold,
+// Core::holdMs, so the linger binds) while the build runs; the build must
+// still finish once.
+#[test]
+fn a_build_followed_across_a_takeover_outlives_the_old_generations_linger() {
+    quick_build("warm-follow");
+    let expired = journal_count(
+        MACHINE,
+        UNIT,
+        "event=linger_expired drv=.*-slow-follow.drv state=assigned",
+    );
+    start_build_with("follow", &["--option", "grpc-linger", "70"]);
+    hand_over_to(other());
+    wait_journal_above(
+        UNIT,
+        "event=linger_expired drv=.*-slow-follow.drv state=assigned",
+        expired,
+        STEP_SECS,
+    );
+    // Revoked there once no call waits for it: its client's does. The mark
+    // comes with the linger's end; a revoke outright never marks it, and
+    // its client builds again.
+    retry(
+        60,
+        "the followed build marked to be revoked once uncalled",
+        || journal_count(MACHINE, UNIT, "event=revoke_once_uncalled drv=.*-slow-follow.drv") > 0,
+    );
+    // Marked, it runs on while its client's call waits: held for
+    // `FOLLOW_HOLD_STEPS` steps after the mark, through as many of the
+    // builder's cancel polls (every 200 ms), it is neither ended nor started
+    // again.
+    for _ in 0..FOLLOW_HOLD_STEPS {
+        assert_eq!(
+            journal_count(MACHINE, UNIT, "event=revoked_uncalled drv=.*-slow-follow.drv"),
+            0,
+            "the followed build was revoked while its client waited"
+        );
+        assert_eq!(starts("follow"), 1, "build follow was started again");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    release("follow");
+    finished_once("follow");
+}
+
+// Steps of 500 ms a followed build is held after its mark: 20 s at the
+// least, 100 of the builder's cancel polls.
+const FOLLOW_HOLD_STEPS: u32 = 40;
 
 // Connects to the main process's takeover offer from a process that is not
 // its successor: it is refused and the main process serves on.
