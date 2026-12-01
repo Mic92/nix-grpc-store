@@ -1372,6 +1372,8 @@ void offerTakeover(Generation & gen, nixgrpc::Coordinator & coord, const nixgrpc
 void becomeMain(takeover::Detached & detached, takeover::Predecessor & pred, std::vector<takeover::Link> & older)
 {
     try {
+        // systemd supervises as its main process only a child of its own.
+        detached.adopted();
         // From here on we may become the main process, and outlive the
         // reload. Not if systemd gave up on it.
         detached.ensureReloadWaits();

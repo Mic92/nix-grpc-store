@@ -26,6 +26,7 @@
 
 #  include <sys/poll.h>
 #  include <sys/socket.h>
+#  include <sys/syscall.h>
 #  include <sys/un.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
@@ -367,14 +368,12 @@ Detached::Detached()
         throw nix::SysError("takeover: fork");
     }
     if (child > 0) {
-        // systemd's control process. Once it has reaped the child between
-        // them, the kernel has given the daemon to the manager: it says so.
-        // A signal does not end its waits: only the daemon's verdict, or
-        // systemd's SIGKILL, ends the reload.
+        // systemd's control process. A signal does not end its waits: only
+        // the daemon's verdict, or systemd's SIGKILL, ends the reload.
         verdictPipe.writeSide.close();
+        reloadPipe.readSide.close();
         while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
         }
-        static_cast<void>(::write(reloadPipe.writeSide.get(), &byte, 1));
         for (;;) {
             auto const len = ::read(verdictPipe.readSide.get(), &byte, 1);
             if (len < 0 && errno == EINTR) {
@@ -383,16 +382,48 @@ Detached::Detached()
             ::_exit(len == 1 ? EXIT_SUCCESS : EXIT_FAILURE);
         }
     }
-    // Only the control process may hold the write side of `reload`.
+    // The child between them: forks the daemon and leaves, so the kernel
+    // gives the daemon to the manager. Only the control process may hold the
+    // write side of `reload`.
     reloadPipe.writeSide.close();
-    // The child between them forks the daemon and leaves.
-    if (::fork() != 0) {
-        ::_exit(EXIT_SUCCESS);
+    // Readable once this process has exited, which is when the kernel has
+    // handed the daemon to the manager. Opened here, before the daemon
+    // exists, so that it cannot name another process.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall(2) is vararg.
+    auto const pidfd = static_cast<int>(::syscall(SYS_pidfd_open, ::getpid(), 0));
+    auto const err = errno;
+    middle = nix::AutoCloseFD(pidfd);
+    if (!middle) {
+        // Says why the reload failed, as on a kernel before 5.3, which has
+        // no pidfd_open.
+        logLine(
+            LogLevel::info,
+            {{"event", "takeover_failed"}, {"error", nix::SysError(err, "takeover: pidfd_open").msg()}});
+        ::_exit(EXIT_FAILURE);
+    }
+    if (auto const daemon = ::fork(); daemon != 0) {
+        ::_exit(daemon > 0 ? EXIT_SUCCESS : EXIT_FAILURE);
     }
     verdict = std::move(verdictPipe.writeSide);
     reload = std::move(reloadPipe.readSide);
-    // Until the control process has said so, or is gone.
-    static_cast<void>(::read(reload.get(), &byte, 1));
+}
+
+void Detached::adopted() const
+{
+    constexpr std::chrono::seconds patience{30};
+    auto const deadline = std::chrono::steady_clock::now() + patience;
+    // Until the child between the control process and the daemon has exited,
+    // or the reload ends; a signal ends a wait early.
+    for (;;) {
+        auto const left =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (left.count() < 0) {
+            throw nix::Error("takeover: the process between the reload and the daemon never left");
+        }
+        if (readable(middle.get(), left, reload.get())) {
+            return;
+        }
+    }
 }
 
 void Detached::ensureReloadWaits() const
@@ -459,6 +490,8 @@ Detached::Detached()
 {
     throw nix::Error("--take-over needs Linux");
 }
+
+void Detached::adopted() const {}
 
 void Detached::ensureReloadWaits() const {}
 
