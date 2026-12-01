@@ -666,12 +666,43 @@ void aRevokedBuildHoldsItsSlotUntilItsDone()
     }
 }
 
+// A Release of a lease whose client still follows its build revokes
+// nothing: the build runs on for that client. Once that client's stream
+// ends, no lease keeps the build and no hold does (its chain said nobody
+// comes back): it is revoked.
+void aReleaseWhileItsClientFollowsRevokesAtItsLeaving()
+{
+    constexpr uint32_t lingerS = 600;
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1");
+    auto const link = farm.disp.connectClient([](const nix::remote::SchedMsg &) -> bool { return true; }, {});
+    nix::remote::ClientMsgs want;
+    auto * wnt = want.add_msgs()->mutable_want();
+    wnt->set_drv_path("a.drv");
+    wnt->set_system("x");
+    wnt->set_linger_s(lingerS);
+    wnt->set_lease_id("chain-1");
+    farm.disp.clientMsgs(link, want);
+    assert(worker.expected == std::vector<std::string>{"a.drv"});
+    auto const releaser = farm.disp.connectClient([](const nix::remote::SchedMsg &) -> bool { return true; }, {});
+    nix::remote::ClientMsgs release;
+    release.add_msgs()->mutable_release()->set_lease_id("chain-1");
+    farm.disp.clientMsgs(releaser, release);
+    assert(worker.revoked.empty());
+    farm.disp.clientGone(link);
+    assert(worker.revoked == std::vector<std::string>{"a.drv"});
+    farm.disp.clientGone(releaser);
+    farm.disp.workerGone(worker.conn);
+}
+
 } // namespace
 
 auto main() -> int
 try {
     anExpiryRevokeReachesAWorkerThatWritesAfterTheUnlock();
     aRevokedBuildHoldsItsSlotUntilItsDone();
+    aReleaseWhileItsClientFollowsRevokesAtItsLeaving();
     aKeptAssignedBuildIsCountedAndRevokedOnce();
     aKeptWaitingBuildsEndIsExported();
     aClientBackForAKeptBuildIsToldUnplaceable();
