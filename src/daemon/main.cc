@@ -502,6 +502,13 @@ public:
     {
         return guarded([&] -> grpc::Status {
             auto const rpc = begin(*context, "AddMultipleToStore", nixgrpc::Role::write);
+            // The inputs of a drv this builder expects (x-nix-drv): a call for
+            // it, which keeps its Expect however long the upload takes.
+            std::optional<nixgrpc::Builder::Call> forDrv;
+            if (auto const drv = context->client_metadata().find("x-nix-drv");
+                coord.builder && drv != context->client_metadata().end()) {
+                forDrv.emplace(*coord.builder, std::string(drv->second.data(), drv->second.size()));
+            }
             auto localStore = local.scoped();
 
             nix::remote::AddMultipleChunk first;
@@ -951,8 +958,9 @@ public:
         auto const drvName = std::string(drvPath.to_string());
         // The client is here: the lease holds through its upload. NOT_FOUND
         // makes it upload the closure and retry, so admit comes after.
+        nixgrpc::Builder::Call const call(builder, drvName, assignId);
         // A client that names no assignment may be ahead of its Expect.
-        if (!builder.claim(drvName, assignId) && assignId != 0) {
+        if (!call.expected() && assignId != 0) {
             metrics.event("unexpected_build");
             return {grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here: " + drvName};
         }
