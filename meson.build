@@ -361,6 +361,13 @@ if build_server
       dependencies : [grpc_dep, threads_dep],
       cpp_args : ['-UNDEBUG'],
     ))
+    # glibc malloc's own crash: no jemalloc here.
+    test('logfmt-malloc', executable('logfmt-malloc-test',
+      sources : ['tests/logfmt-malloc-test.cc'],
+      include_directories : [src_inc],
+      dependencies : [grpc_dep, threads_dep],
+      cpp_args : ['-UNDEBUG'],
+    ))
   endif
 
   test('push', executable('push-test',
