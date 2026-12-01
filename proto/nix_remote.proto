@@ -278,8 +278,8 @@ message Load {
   bool draining = 1;
   // Its last publish to the binary cache failed. The scheduler sends it
   // builds only if no other worker has a free slot, and the balancer sends
-  // it nothing else, until a publish succeeds again. Unset: as it was.
-  optional bool publish_failing = 3;
+  // it nothing else, until a publish succeeds again. Every Load says it.
+  bool publish_failing = 2;
 }
 
 message WorkerMsg {

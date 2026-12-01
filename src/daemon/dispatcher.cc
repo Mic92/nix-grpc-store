@@ -866,7 +866,7 @@ void Dispatcher::workerMsgLocked(Worker & worker, const nix::remote::WorkerMsg &
         onDone(*worker.id, msg.done());
     } else if (msg.has_load()) {
         core.setDraining(*worker.id, msg.load().draining());
-        if (msg.load().has_publish_failing() && core.setFaulty(*worker.id, msg.load().publish_failing())) {
+        if (core.setFaulty(*worker.id, msg.load().publish_failing())) {
             log(
                 LogLevel::info,
                 {{"event", msg.load().publish_failing() ? "publish_failing" : "publishing"},
