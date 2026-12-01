@@ -36,6 +36,7 @@
 #include <signal.h> // NOLINT(modernize-deprecated-headers): sigaction is POSIX, not in <csignal>.
 #include <stdio.h> // NOLINT(modernize-deprecated-headers): flockfile is POSIX, not in <cstdio>.
 #include <stdlib.h> // NOLINT(modernize-deprecated-headers): mkdtemp is POSIX, not in <cstdlib>.
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -524,6 +525,73 @@ void aLineWithNoThreadForItsWriterIsWritten()
     assert(text.contains("event=nothread") && "a line logged with no thread for its writer is missing");
 }
 
+// How a child of crashesBy ended: its exit status.
+constexpr int kernelSent = 11; // the previous action ran with the kernel's siginfo
+constexpr int raisedAnew = 12; // the previous action ran with a raise's
+constexpr int wentOn = 13; // the signal had no effect
+
+// A child: the previous action of SIGSEGV and SIGBUS is the default, or one
+// that tells which siginfo it ran with; the writer starts, and `crash`
+// crashes it.
+auto crashesBy(void (*crash)(), bool byDefault) -> int
+{
+    static_cast<void>(std::fflush(stdout)); // a child that exits would write it again
+    pid_t const child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        struct sigaction own{};
+        own.sa_flags = SA_SIGINFO;
+        // NOLINTNEXTLINE(misc-include-cleaner): <signal.h> has siginfo_t.
+        own.sa_sigaction = [](int, siginfo_t * info, void *) -> void { _exit(info->si_code > 0 ? kernelSent : raisedAnew); };
+        struct sigaction byDefaultAction{};
+        byDefaultAction.sa_handler = SIG_DFL;
+        for (int const sig : {SIGSEGV, SIGBUS}) {
+            sigaction(sig, byDefault ? &byDefaultAction : &own, nullptr);
+        }
+        // No core dump: writing one, the process lingers after its crash.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): prctl(2) is variadic.
+        static_cast<void>(prctl(PR_SET_DUMPABLE, 0, 0, 0, 0));
+        nixgrpc::startLogWriter(longGrace);
+        crash();
+        _exit(wentOn);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    return status;
+}
+
+// A fault the kernel raised recurs once the crash handler returns, with its
+// own siginfo for the previous action (and a core): it is not raised anew.
+// A memory error that needs no action (SIGBUS, BUS_MCEERR_AO) does not recur,
+// so it is raised anew, and the process dies of it as with no handler.
+void aKernelFaultTakesItsCourse()
+{
+    auto const fault = crashesBy(
+        [] -> void {
+            auto const page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+            void * const where = mmap(nullptr, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (where != MAP_FAILED) {
+                *static_cast<volatile char *>(where) = 1;
+            }
+        },
+        false);
+    auto const memoryError = crashesBy(
+        [] -> void {
+            siginfo_t info{}; // NOLINT(misc-include-cleaner): <signal.h> has it.
+            info.si_signo = SIGBUS;
+            info.si_code = BUS_MCEERR_AO;
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall(2) is variadic.
+            static_cast<void>(syscall(SYS_rt_tgsigqueueinfo, getpid(), gettid(), SIGBUS, &info));
+        },
+        true);
+    std::println("logfmt-test: kernel fault: status={:#x}; memory error: status={:#x}", fault, memoryError);
+    static_cast<void>(std::fflush(stdout)); // before an assertion ends us
+    // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has them.
+    assert(WIFEXITED(fault) && WEXITSTATUS(fault) == kernelSent && "a fault the kernel raised was raised anew");
+    // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has them.
+    assert(WIFSIGNALED(memoryError) && WTERMSIG(memoryError) == SIGBUS && "a memory error that needs no action left the process going");
+}
+
 // The writer is a thread of ours named log-writer, so that /proc tells it
 // from the threads that log.
 void theWriterIsNamed()
@@ -573,6 +641,7 @@ try {
         0,
         " n=3\nleft\n");
     aLineWithNoThreadForItsWriterIsWritten();
+    aKernelFaultTakesItsCourse();
     // Last: it starts our own writer.
     nixgrpc::startLogWriter(longGrace);
     theWriterIsNamed();

@@ -261,19 +261,32 @@ inline void flushLog()
 // each is written by its caller. From now on a normal exit writes the lines
 // logged before it goes on, and so does one of five fatal signals, while
 // they are written: until `crashGrace` or somewhat longer passes with no
-// line written; it then takes its previous action, raised again. Call it once, where a thread may
-// start: the sandbox refuses to apply once a second thread runs.
+// line written. The signal then takes its previous action: raised anew,
+// unless the fault itself recurs, with its own siginfo, once the handler
+// returns, as one the kernel raised (si_code > 0) does but for a memory
+// error that needs no action (BUS_MCEERR_AO). Call it once, where a thread
+// may start: the sandbox refuses to apply once a second thread runs.
 inline void startLogWriter(std::chrono::milliseconds crashGrace)
 {
     StderrLines::get().start(crashGrace);
     static std::array<struct sigaction, NSIG> previous{}; // NOLINT(misc-include-cleaner): <signal.h>
     for (int const sig : {SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL}) {
         struct sigaction act{};
-        act.sa_handler = [](int signo) -> void {
+        act.sa_flags = SA_SIGINFO;
+        act.sa_sigaction = [](int signo, siginfo_t * info, void *) -> void {
             StderrLines::flushOnCrash();
             sigaction(signo, &previous.at(static_cast<size_t>(signo)), nullptr);
-            static_cast<void>(::raise(signo));
+            bool const recurs = info != nullptr && info->si_code > 0;
+#ifdef __linux__ // macOS has no memory error that needs no action
+            bool const needsNoAction = signo == SIGBUS && info != nullptr && info->si_code == BUS_MCEERR_AO;
+#else
+            bool const needsNoAction = false;
+#endif
+            if (!recurs || needsNoAction) {
+                static_cast<void>(::raise(signo));
+            }
         };
+        sigemptyset(&act.sa_mask);
         sigaction(sig, &act, &previous.at(static_cast<size_t>(sig)));
     }
 }
