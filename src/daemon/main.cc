@@ -1346,16 +1346,8 @@ auto inherit(Generation & gen, const nixgrpc::Options & options) -> std::optiona
         return std::nullopt;
     }
     std::optional<takeover::Detached> detached;
-    gen.predecessor = takeover::takeOverOrDrain(*options.takeOverFrom, detached.emplace());
-    if (!gen.predecessor) {
-        // A main process from before takeovers: the reload drains it, as it
-        // did then, and systemd starts this generation from the socket.
-        auto const said = "nix-grpc-daemon: process " + std::to_string(*options.takeOverFrom)
-                          + " offers no takeover, sent it SIGTERM to drain instead\n";
-        static_cast<void>(std::fputs(said.c_str(), stderr));
-        std::_Exit(0);
-    }
-    auto const & pred = *gen.predecessor;
+    auto const & reload = detached.emplace();
+    auto const & pred = gen.predecessor.emplace(*options.takeOverFrom, &reload);
     takeover::applyNotifyEnv(pred.env());
     gen.listenFds = pred.fds();
     logLine(LogLevel::info, {{"event", "taking_over"}, {"pid", std::to_string(pred.pid())}});

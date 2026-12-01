@@ -8,7 +8,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,7 +20,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <signal.h> // NOLINT(modernize-deprecated-headers): kill is POSIX, not in <csignal>.
 #include <stdlib.h> // NOLINT(modernize-deprecated-headers): setenv is POSIX, not in <cstdlib>.
 
 #include <nix/util/environment-variables.hh>
@@ -62,21 +60,6 @@ void applyNotifyEnv(std::string_view env)
         }
         // NOLINTNEXTLINE(concurrency-mt-unsafe): before any thread starts.
         ::setenv(std::string(line.substr(0, sep)).c_str(), std::string(line.substr(sep + 1)).c_str(), 1);
-    }
-}
-
-// NOLINTNEXTLINE(misc-include-cleaner): pid_t comes from <sys/types.h>.
-auto takeOverOrDrain(pid_t pid, Detached & reload) -> std::optional<Predecessor>
-{
-    try {
-        return std::optional<Predecessor>(std::in_place, pid, &reload);
-    } catch (NoOffer &) {
-        // NOLINTNEXTLINE(misc-include-cleaner): <signal.h> forwards kill and SIGTERM.
-        if (::kill(pid, SIGTERM) != 0) {
-            throw nix::SysError("takeover: SIGTERM to process %d", pid);
-        }
-        reload.report();
-        return std::nullopt;
     }
 }
 
@@ -287,11 +270,10 @@ Predecessor::Predecessor(pid_t pid, const Detached * reload)
     auto const [addr, len] = address(pid);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr API.
     if (::connect(sock.get(), reinterpret_cast<const sockaddr *>(&addr), len) != 0) {
-        // Nobody listens on the name.
-        if (errno == ECONNREFUSED) {
-            throw NoOffer("process %d offers no takeover", pid);
-        }
-        throw nix::SysError("takeover: connecting to process %d", pid);
+        throw nix::SysError(
+            "process %d offers no takeover (not the main process of a socket-activated node that is its own "
+            "scheduler's only builder, or an older nix-grpc-daemon)",
+            pid);
     }
     // The name is no proof: anyone can listen on it while that process does not.
     if (auto const cred = peerCred(sock.get()); cred.pid != pid) {

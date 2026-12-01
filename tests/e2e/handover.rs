@@ -289,10 +289,10 @@ fn a_stop_after_a_handover_waits_for_the_old_generation() {
 }
 
 // A main process from before takeovers offers none: the reload's command
-// tells it to drain, as a reload did then, and succeeds. Any process that
-// does not listen for a successor stands for it.
+// fails and the process serves on, untouched. Any process that does not
+// listen for a successor stands for it.
 #[test]
-fn a_main_process_without_an_offer_is_told_to_drain() {
+fn a_main_process_without_an_offer_serves_on() {
     let unit = "no-offer";
     succeed(&["systemd-run", "--unit", unit, "sleep", "infinity"]);
     let pid = query(MACHINE, &["systemctl", "show", "-P", "MainPID", unit])
@@ -303,10 +303,10 @@ fn a_main_process_without_an_offer_is_told_to_drain() {
     quick_build("no-offer-warm");
     let daemon = exe(&main_pid());
     let out = run_t(&[&daemon, "--take-over", &pid], STEP_SECS);
-    assert_eq!(
+    assert_ne!(
         out.code,
         0,
-        "--take-over of a process without an offer failed:\n{}",
+        "--take-over of a process without an offer succeeded:\n{}",
         out.combined()
     );
     assert!(
@@ -315,12 +315,9 @@ fn a_main_process_without_an_offer_is_told_to_drain() {
         "{}",
         out.combined()
     );
-    retry(
-        STEP_SECS,
-        "the process without an offer was told to drain",
-        || !alive(&pid),
-    );
+    assert!(alive(&pid), "the process without an offer was signalled");
     assert_eq!(unit_state(UNIT), "active");
+    succeed(&["systemctl", "stop", unit]);
 }
 
 // The new generation cannot start: the reload fails and the old one takes
