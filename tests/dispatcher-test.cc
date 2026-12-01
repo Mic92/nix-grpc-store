@@ -161,6 +161,86 @@ void aReplacedSessionIsNoLongerHeard()
     farm.disp.workerGone(fresh.conn);
 }
 
+// Once the worker's current session has ended as well, what an earlier
+// session still says changes nothing, and its end takes away nothing more.
+// The worker's next Hello brings it back as it says, and a drv still wanted
+// goes to it.
+void testReplacedSessionAfterTheWorkerLeft()
+{
+    Farm farm;
+    Session old;
+    farm.hello(old.conn, "w:1");
+    Session fresh;
+    farm.hello(fresh.conn, "w:1");
+    farm.want("a.drv");
+    assert(fresh.expected == std::vector<std::string>{"a.drv"});
+    farm.disp.workerGone(fresh.conn);
+    assert(!farm.disp.membership()->contains("x"));
+
+    nix::remote::WorkerMsgs late;
+    late.add_msgs()->mutable_load()->set_draining(true);
+    auto * done = late.add_msgs()->mutable_done();
+    done->set_drv_path("a.drv");
+    done->set_assign_id(fresh.lastAssignId);
+    done->set_outcome(nix::remote::Done::BUILT);
+    bool refused = false;
+    try {
+        farm.disp.workerMsgs(old.conn, late);
+    } catch (std::exception &) {
+        refused = true;
+    }
+    farm.disp.workerGone(old.conn);
+    assert(!farm.disp.membership()->contains("x"));
+
+    Session next;
+    farm.hello(next.conn, "w:1");
+    assert(farm.disp.membership()->at("x").size() == 1);
+    assert(!farm.disp.membership()->at("x").front().draining);
+    assert(next.expected == std::vector<std::string>{"a.drv"});
+    assert((farm.sentTo == std::vector<std::string>{"w:1", "w:1"}));
+    assert(refused);
+    farm.disp.workerGone(next.conn);
+}
+
+// A builder's first session can say Hello after its second one: behind a
+// balancer, the first connection's bytes can be held up until the builder
+// gave up on it and reconnected. The late Hello takes the worker and ends
+// the live session (its abort), so the builder reconnects; that Hello, the
+// newest, takes the worker back with the build it reports, and the dead
+// sessions' ends take nothing away.
+void testLateFirstHelloEndsInAReconnect()
+{
+    Farm farm;
+    Session live;
+    farm.hello(live.conn, "w:1");
+    farm.want("a.drv");
+    assert(live.expected == std::vector<std::string>{"a.drv"});
+
+    // The first session's Hello, sent before, arrives now.
+    Session dead;
+    farm.hello(dead.conn, "w:1");
+    assert(live.ended);
+
+    // The builder reconnects, still expecting a.drv.
+    nix::remote::WorkerMsgs reconnect;
+    auto * hel = reconnect.add_msgs()->mutable_hello();
+    hel->set_addr("w:1");
+    hel->add_systems("x");
+    hel->set_max_jobs(2);
+    auto * running = hel->add_running();
+    running->set_drv_path("a.drv");
+    running->set_assign_id(live.lastAssignId);
+    Session next;
+    farm.disp.workerMsgs(next.conn, reconnect);
+    assert(dead.ended);
+    farm.disp.workerGone(live.conn);
+    farm.disp.workerGone(dead.conn);
+    assert(farm.disp.membership()->at("x").size() == 1);
+    farm.want("b.drv");
+    assert(next.expected == std::vector<std::string>{"b.drv"});
+    farm.disp.workerGone(next.conn);
+}
+
 // A worker in the scheduler's own process answers from inside the delivery
 // of a command, here by giving an Expect back as a draining builder does.
 void loopbackWorkerMayAnswerACommand()
@@ -349,6 +429,8 @@ try {
     endOfADroppedSessionKeepsTheNewOne();
     endOfAReplacedSessionKeepsTheNewOne();
     aReplacedSessionIsNoLongerHeard();
+    testReplacedSessionAfterTheWorkerLeft();
+    testLateFirstHelloEndsInAReconnect();
     dropPlacesItsWorkElsewhere();
     return 0;
 } catch (std::exception &) {
