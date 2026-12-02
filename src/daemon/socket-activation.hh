@@ -34,6 +34,7 @@
 #include <nix/util/environment-variables.hh>
 #include <nix/util/file-descriptor.hh>
 
+#include "idle.hh"
 #include "parse-int.hh"
 
 namespace nixgrpc {
@@ -128,16 +129,17 @@ inline auto sdWatchdogInterval() -> std::chrono::microseconds
 
 // Accepts on the listen fds and hands the connections to gRPC, one thread per
 // fd. The fds stay open: they belong to systemd, and after a takeover the
-// successor accepts on them too. After Server::Shutdown() the acceptor drops
-// new connections itself.
+// successor accepts on them too. After stop() a new connection waits in the
+// listen queue for whoever accepts next.
 class Acceptor
 {
 public:
     using Grpc = grpc::experimental::ExternalConnectionAcceptor;
 
-    Acceptor(std::vector<int> listenFds, std::shared_ptr<Grpc> acceptor)
+    Acceptor(std::vector<int> listenFds, std::shared_ptr<Grpc> acceptor, IdleTracker & idle)
         : listenFds(std::move(listenFds))
         , acceptor(std::move(acceptor))
+        , idle(&idle)
     {
     }
 
@@ -147,8 +149,9 @@ public:
         run->wake.create();
         run->running = listenFds.size();
         for (int const listenFd : listenFds) {
-            std::thread([listenFd, acceptor = acceptor, run = run] -> void { loop(listenFd, *acceptor, *run); })
-                .detach();
+            std::thread([listenFd, acceptor = acceptor, idle = idle, run = run] -> void {
+                loop(listenFd, *acceptor, *idle, *run);
+            }).detach();
         }
     }
 
@@ -181,9 +184,10 @@ private:
 
     std::vector<int> listenFds;
     std::shared_ptr<Grpc> acceptor;
+    IdleTracker * idle;
     std::shared_ptr<Run> run;
 
-    static void loop(int listenFd, Grpc & acceptor, Run & run)
+    static void loop(int listenFd, Grpc & acceptor, IdleTracker & idle, Run & run)
     {
         while (!run.stopping) {
             // poll() first, so stop() can wake us: the listen fds are shared,
@@ -209,6 +213,8 @@ private:
                 }
                 break;
             }
+            // Before gRPC has it, so a stop() that follows sees it.
+            idle.accepted();
             // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): C API.
             ::fcntl(conn, F_SETFD, FD_CLOEXEC);
             ::fcntl(conn, F_SETFL, static_cast<unsigned>(std::max(0, ::fcntl(conn, F_GETFL))) | unsigned{O_NONBLOCK});
