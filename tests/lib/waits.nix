@@ -32,14 +32,15 @@
 
       def __init__(self, bound):
           super().__init__(bound, lambda: None)
+          self.ran = 0.0  # the running time counted so far
 
       def run(self):
-          ran, last = 0.0, time.monotonic()
-          while ran < self.interval:
+          last = time.monotonic()
+          while self.ran < self.interval:
               if self.finished.wait(self.tick):
                   return
               now = time.monotonic()
-              ran, last = ran + min(now - last, self.most), now
+              self.ran, last = self.ran + min(now - last, self.most), now
           # The finally ends the test however the report goes;
           # log_test_error keeps the report itself free of log.error's
           # sys.exit.
@@ -77,15 +78,15 @@
       # yet, though `systemctl is-active` says it is not active.
       return m.execute(f"systemctl show -P ActiveState {unit}", timeout=None)[1].strip() in ("inactive", "failed")
 
-  def wait_until(what, cond, clients=()):
+  def wait_until(what, cond, clients=(), last=None):
       # For states with no event to wait on: cond() polled. clients are
       # (machine, unit) pairs that bring the state about; once one is gone,
-      # cond() has the last look.
+      # last() (cond() unless given) has the last look.
       with log.nested(f"waiting for {what}"):
           while not cond():
               for m, unit in clients:
                   if ended(m, unit):
-                      if cond():
+                      if (last or cond)():
                           return
                       journal = m.execute(f"journalctl -a --no-pager -u {unit}", timeout=None)[1]
                       raise RequestedAssertionFailed(f"{unit} on {m.name} ended while waiting for {what}:\n{journal}")
@@ -131,11 +132,12 @@
 
   streams = iter(range(1 << 62))
 
-  def wait_stream(m, cmd, *patterns, more_than=0):
+  def wait_stream(m, cmd, *patterns, more_than=0, clients=(), now=None):
       # The (more_than + 1)th line of cmd's output that matches every pattern
       # (awk EREs; colour escapes dropped), read as cmd hands it over: an
-      # event. cmd follows a log from its start, as kubectl logs -f, in the
-      # background; its end first fails the wait.
+      # event. cmd follows a log from its start, as journalctl -f --no-tail,
+      # in the background; its end first fails the wait. So does a client
+      # (see wait_until) gone with the line not in `now`, the log so far.
       awk = (
           "BEGIN { m = ARGC - 1; for (i = 1; i <= m; i++) p[i] = ARGV[i]; ARGC = 1 }"
           ' { gsub(/\\033\\[[0-9;]*m/, ""); for (i = 1; i <= m; i++) if ($0 !~ p[i]) next; if (++c >= k) exit }'
@@ -155,5 +157,12 @@
               raise RequestedAssertionFailed(f"{cmd} on {m.name} ended before line {more_than + 1} with {patterns}")
           return status == 0
 
-      wait_until(f"line {more_than + 1} with {patterns} from {cmd} on {m.name}", seen)
+      def seen_now():
+          return seen() or m.execute(f"{match} < <({now})", timeout=None)[0] == 0
+
+      wait_until(f"line {more_than + 1} with {patterns} from {cmd} on {m.name}", seen, clients, seen_now if now else None)
+
+  def wait_journal(m, unit, *patterns, more_than=0, clients=()):
+      journal = f"journalctl -a -o cat -u {unit}"
+      wait_stream(m, f"{journal} -f --no-tail", *patterns, more_than=more_than, clients=clients, now=journal)
 ''

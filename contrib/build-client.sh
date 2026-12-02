@@ -24,11 +24,7 @@
 # chain's lease, so it is on no command line, where every user's `ps` would show it.
 # The scheduler keeps a build while any lease on it is live, as it
 # is, queued or running, whatever waits, until LINGER_S after the lease's last client
-# left, capped by its --max-linger (600 by default), and the next link follows it again
-# (a running build only where the builder keeps a build whose client's call ended:
-# nix-grpc-store pull request #451; without it the builder ends a running build when the
-# link's call ends; and with #451 as drafted, a link that `timeout` stops cancels its
-# builds, and a Cancel ends that link's lease on them, so they are not kept);
+# left, capped by its --max-linger (600 by default), and the next link follows it again;
 # the attach, and the hub's build in its queue or on a worker, never see the gap. Each
 # lease counts on its own: a client without one (an interactive `nix build`) neither
 # keeps a build nor ends another chain's lease. When the chain ends, however it ends,
