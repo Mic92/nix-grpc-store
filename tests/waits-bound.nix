@@ -60,6 +60,7 @@ pkgs.runCommand "waits-bound"
     );
   }
   ''
+    set -x # each check names itself, so a miss says what it missed
     grep -F "the test ran 20 s, its globalTimeout (a freeze counts at most 0.1 s), and did not finish" $hang/testBuildFailure.log
     grep -F 'wait_until("an event that never comes", lambda: False)' $hang/testBuildFailure.log
     grep -F "timeout reached; test terminating" $hang/testBuildFailure.log
