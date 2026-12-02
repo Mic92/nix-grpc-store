@@ -99,6 +99,67 @@ fn a_failed_connection_while_nix_daemon_is_down_does_not_poison_the_worker() {
     );
 }
 
+/// The node has no niks3, so no cache can tell whether an input it cannot
+/// get was lost: it names the input, and the client builds it. Here the
+/// input goes after the client planned the build that needs it, as a
+/// garbage collector would take it.
+#[test]
+fn an_input_deleted_after_the_plan_is_built_again() {
+    let input = succeed(&["nix-build", "--no-out-link", "/etc/gc.nix", "-A", "input"])
+        .trim()
+        .to_string();
+    let gate = ["pgrep", "-f", "read -t [9]0 x"];
+    let built = std::thread::scope(|s| {
+        let client = s.spawn(|| {
+            run_t(
+                &[
+                    "nix",
+                    "build",
+                    "-L",
+                    "--no-link",
+                    "--store",
+                    &format!("{STORE}&reschedule-retries=2"),
+                    "--eval-store",
+                    "local",
+                    "-f",
+                    "/etc/gc.nix",
+                    "consumer",
+                ],
+                240,
+            )
+        });
+        // The consumer waits for the gate: the client has planned, with the
+        // input present.
+        retry(60, "the gate builds", || {
+            client.is_finished() || run_t(&gate, 60).code == 0
+        });
+        // The session that planned holds the input on a nix-daemon
+        // connection of its own; that connection ends first, as at the
+        // session's expiry.
+        retry(30, "the input is deleted", || {
+            run_t(
+                &[
+                    "sh",
+                    "-c",
+                    r#"for f in $(grep -lF -e "$1" /nix/var/nix/temproots/* 2>/dev/null); do
+  p=${f##*/}; [ "$(cat "/proc/$p/comm" 2>/dev/null)" = nix-daemon ] && kill -9 "$p"; done; true"#,
+                    "sh",
+                    &input,
+                ],
+                60,
+            );
+            run_t(&["nix-store", "--delete", &input], 60).code == 0
+        });
+        run_t(&["pkill", "-f", "read -t [9]0 x"], 60);
+        client.join().expect("the client")
+    });
+    let log = built.stderr;
+    assert_eq!(built.code, 0, "{log}");
+    assert!(log.contains(&format!("farm lacks '{input}'")), "not built again:\n{log}");
+    assert_eq!(log.matches("GC-INPUT-BUILT").count(), 1, "{log}");
+    succeed(&["nix-store", "--verify-path", &input]);
+}
+
 #[test]
 fn renewed_server_certificate_is_served_without_restart() {
     wait_for_unit("nix-grpc-daemon-mtls.service");
