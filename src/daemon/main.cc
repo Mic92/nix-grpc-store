@@ -44,6 +44,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <grpc/grpc.h>
 #include <grpc/impl/channel_arg_names.h>
 #include <grpcpp/resource_quota.h>
 #include <grpcpp/grpcpp.h>
@@ -74,6 +75,7 @@
 #include <nix/util/users.hh>
 #include <nix/util/serialise.hh>
 #include <nix/util/strings.hh>
+#include <nix/util/terminal.hh>
 #include <nix/util/unix-domain-socket.hh>
 #include <nix/util/util.hh>
 
@@ -84,6 +86,7 @@
 #include "builder.hh"
 #include "cache.hh"
 #include "coordinator.hh"
+#include "drain-pass.hh"
 #include "options.hh"
 #include "push.hh"
 #include "tunnel.hh"
@@ -107,6 +110,7 @@
 #include "upload-claims.hh"
 #include "parse-int.hh"
 #include "sandbox.hh"
+#include "takeover.hh"
 #include "upload-spool.hh"
 
 using GrpcStream = grpc::ServerReaderWriter<nix::remote::Chunk, nix::remote::Chunk>;
@@ -120,6 +124,15 @@ volatile std::sig_atomic_t nixgrpc::stopSignal = 0;
 
 namespace {
 using nixgrpc::stopSignal;
+// A successor took the node over (takeover.hh): the handlers answer as after
+// a SIGTERM.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): read by the RPC handlers.
+std::atomic<bool> nodeHandedOver{false};
+
+auto stopping() -> bool
+{
+    return stopSignal != 0 || nodeHandedOver;
+}
 
 static_assert(static_cast<int>(nixgrpc::SpillKind::line) == static_cast<int>(nixgrpc::BuildEvent::Kind::line));
 static_assert(static_cast<int>(nixgrpc::SpillKind::phase) == static_cast<int>(nixgrpc::BuildEvent::Kind::phase));
@@ -136,7 +149,7 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
 
     nixgrpc::LocalStore local;
     nixgrpc::UploadClaims uploads;
-    nixgrpc::SessionRoots sessions{[this] -> nix::ref<nix::Store> { return local.scoped(); }};
+    nixgrpc::SessionRoots sessions;
 
     // Retryable on another worker or later: guarded() maps it to UNAVAILABLE.
     struct Unavailable : nix::Error
@@ -243,7 +256,7 @@ private:
         } catch (Unavailable & err) {
             return {grpc::StatusCode::UNAVAILABLE, err.what()};
         } catch (std::exception & err) {
-            if (stopSignal != 0) {
+            if (stopping()) {
                 return {grpc::StatusCode::UNAVAILABLE, std::string("worker shutting down: ") + err.what()};
             }
             if (dynamic_cast<const nixgrpc::ClientGone *>(&err) != nullptr
@@ -329,7 +342,8 @@ public:
         nixgrpc::IdleTracker & idle,
         nixgrpc::LogLevel logLevel,
         nixgrpc::Auth & auth,
-        nixgrpc::Coordinator & coord)
+        nixgrpc::Coordinator & coord,
+        std::chrono::seconds sessionTtl)
         : workerName(std::move(workerName))
         , metrics(metrics)
         , idle(idle)
@@ -338,6 +352,7 @@ public:
         , backends{.socketPath = std::move(socketPath)}
         , coord(coord)
         , local(std::move(storeUri))
+        , sessions([this] -> nix::ref<nix::Store> { return local.scoped(); }, sessionTtl)
     {
     }
 
@@ -1240,48 +1255,328 @@ auto drained(nixgrpc::Coordinator & coord, nixgrpc::Metrics & metrics) -> bool
            && metrics.inflightNow("BuildDerivation") + metrics.inflightNow("FetchNars") == 0;
 }
 
-// Returns on idle timeout or SIGTERM. A builder's first SIGTERM only stops
-// taking builds and this returns once those in flight have reported. The
-// supervisor's stop timeout or a second signal bounds that.
+using nixgrpc::logLine;
+using nixgrpc::LogLevel;
+namespace takeover = nixgrpc::takeover;
+
+// The main process of a socket-activated node that is its own scheduler's
+// only builder: a successor may take the node over, see takeover.hh.
+struct Succession
+{
+    Succession(nixgrpc::Acceptor & accepting, nixgrpc::Builder & building)
+        : acceptor(&accepting)
+        , builder(&building)
+    {
+    }
+
+    nixgrpc::Acceptor * acceptor;
+    nixgrpc::Builder * builder;
+    // Lives as long as this process: the successor waits for it to close.
+    takeover::Offer offer;
+    // A successor starts: no builds are assigned, nothing is accepted.
+    bool paused = false;
+};
+
+// This process's place in the succession of generations of such a node.
+struct Generation
+{
+    std::vector<int> listenFds;
+    std::optional<nixgrpc::Acceptor> acceptor;
+    std::optional<Succession> succession;
+    // We take over from it.
+    std::optional<takeover::Predecessor> predecessor;
+    // The older generations, which may still be draining: our predecessor
+    // and those it passed on.
+    std::vector<takeover::Link> older;
+    // Shutdown() since the takeover: GOAWAY, then it waits for the calls.
+    std::thread goaway;
+    // A successor took the node over: drain like after a SIGTERM.
+    bool handedOver = false;
+
+    // Whether an older generation lives.
+    auto olderAlive() -> bool
+    {
+        std::erase_if(older, [](takeover::Link & link) -> bool {
+            if (link.alive()) {
+                return false;
+            }
+            logLine(LogLevel::info, {{"event", "predecessor_exited"}, {"pid", std::to_string(link.pid())}});
+            return true;
+        });
+        return !older.empty();
+    }
+
+    // While an older generation lives the main process may not end: systemd
+    // would take that for the unit's end and kill that generation's builds
+    // (KillMode=mixed). Nor may one that handed over to a successor that
+    // does not watch them (one that predates links).
+    auto mustOutliveOlder() -> bool
+    {
+        // Handed over, it keeps the offer it accepted on.
+        auto const * handedTo = handedOver && succession ? &succession->offer : nullptr;
+        return takeover::mustOutliveOlder(handedTo) && olderAlive();
+    }
+
+    // The links a successor gets with the unit: those that still live.
+    auto olderFds() -> std::vector<int>
+    {
+        olderAlive();
+        std::vector<int> fds;
+        fds.reserve(older.size());
+        for (auto const & link : older) {
+            fds.push_back(link.fd());
+        }
+        return fds;
+    }
+
+    // A successor is starting.
+    [[nodiscard]] auto paused() const -> bool
+    {
+        return succession && succession->paused;
+    }
+};
+
+// The listening sockets, from systemd or from the predecessor we take over
+// from. In that case systemd's reload waits for the parent, and the child,
+// which returns, becomes the daemon.
+auto inherit(Generation & gen, const nixgrpc::Options & options) -> std::optional<takeover::Detached>
+{
+    if (!options.takeOverFrom) {
+        gen.listenFds = nixgrpc::systemdListenFds();
+        return std::nullopt;
+    }
+    std::optional<takeover::Detached> detached;
+    auto const & reload = detached.emplace();
+    auto const & pred = gen.predecessor.emplace(*options.takeOverFrom, &reload);
+    takeover::applyNotifyEnv(pred.env());
+    gen.listenFds = pred.fds();
+    logLine(LogLevel::info, {{"event", "taking_over"}, {"pid", std::to_string(pred.pid())}});
+    return detached;
+}
+
+// From now on a successor may take over, on a node that hands over.
+void offerTakeover(Generation & gen, nixgrpc::Coordinator & coord, const nixgrpc::Options & options)
+{
+    if (!gen.acceptor || !coord.builder || !options.handsOver()) {
+        return;
+    }
+    try {
+        gen.succession.emplace(*gen.acceptor, *coord.builder);
+    } catch (std::exception & err) {
+        logLine(LogLevel::info, {{"event", "takeover_unavailable"}, {"error", err.what()}});
+    }
+}
+
+// We serve: once the predecessor has made us the main process, let the reload
+// return.
+void becomeMain(takeover::Detached & detached, takeover::Predecessor & pred, std::vector<takeover::Link> & older)
+{
+    try {
+        // systemd supervises as its main process only a child of its own.
+        detached.adopted();
+        // From here on we may become the main process, and outlive the
+        // reload. Not if systemd gave up on it.
+        detached.ensureReloadWaits();
+        older = pred.ready();
+    } catch (std::exception & err) {
+        // The predecessor serves on. Leave at once, with the connections
+        // we took: Server's destructor would wait for their calls.
+        logLine(LogLevel::info, {{"event", "takeover_failed"}, {"error", err.what()}});
+        std::_Exit(1);
+    }
+    detached.report();
+    logLine(LogLevel::info, {{"event", "took_over"}, {"pid", std::to_string(pred.pid())}});
+}
+
+// Serving. A successor is not the main process yet, whose messages alone
+// systemd reads, and the unit runs already: it becomes the main one instead.
+void announceReady(std::optional<takeover::Detached> & detached, Generation & gen)
+{
+    if (!detached) {
+        nixgrpc::sdNotify("READY=1");
+    } else if (gen.predecessor) {
+        becomeMain(*detached, *gen.predecessor, gen.older);
+    }
+}
+
+// A successor asked to take over and did not: serve on.
+void resume(Succession & next, nixgrpc::Metrics & metrics)
+{
+    next.offer.reject();
+    try {
+        metrics.serve(true);
+    } catch (std::exception & err) {
+        logLine(LogLevel::info, {{"event", "metrics_unavailable"}, {"error", err.what()}});
+    }
+    next.acceptor->start();
+    next.paused = false;
+    // A stop that came meanwhile keeps the builder out for good.
+    if (stopSignal == 0) {
+        next.builder->setUnavailable(nixgrpc::Builder::Unavailable::stopping, false);
+    }
+}
+
+// One step of a successor taking the node over, waiting up to `tick` for it.
+void takeOverStep(
+    Generation & gen,
+    Succession & next,
+    grpc::Server & server,
+    nixgrpc::Coordinator & coord,
+    nixgrpc::Metrics & metrics,
+    std::chrono::milliseconds tick)
+{
+    // The successor waits 30 s for its answer.
+    static constexpr std::chrono::seconds barrierTimeout{10};
+    using Event = takeover::Offer::Event;
+    auto & offer = next.offer;
+    auto event = Event::none;
+    try {
+        event = offer.wait(tick);
+    } catch (std::exception & err) {
+        // Whoever knocked, this process serves on.
+        logLine(LogLevel::info, {{"event", "takeover_failed"}, {"error", err.what()}});
+        event = next.paused ? Event::gone : Event::none;
+        if (!next.paused) {
+            offer.reject();
+        }
+    }
+    auto const peer = std::to_string(offer.peer());
+    switch (event) {
+    case Event::none:
+        return;
+    case Event::requested:
+        try {
+            // No builds get assigned here any more, and new connections wait
+            // in the backlog for the successor, whose scheduler assigns them.
+            next.paused = true;
+            next.builder->setUnavailable(nixgrpc::Builder::Unavailable::stopping, true);
+            next.acceptor->stop();
+            // Frees the port for the successor.
+            metrics.serve(false);
+            offer.send(gen.listenFds, takeover::notifyEnv());
+            logLine(LogLevel::info, {{"event", "takeover_started"}, {"pid", peer}});
+        } catch (std::exception & err) {
+            logLine(LogLevel::info, {{"event", "takeover_failed"}, {"pid", peer}, {"error", err.what()}});
+            resume(next, metrics);
+        }
+        return;
+    case Event::ready:
+        // Until systemd has made the successor the main process this one is,
+        // and serves on if that fails. Before the successor lets the reload
+        // return.
+        if (!offer.makeMain(barrierTimeout)) {
+            logLine(LogLevel::info, {{"event", "takeover_failed"}, {"pid", peer}});
+            resume(next, metrics);
+            return;
+        }
+        // New calls on our connections go to new ones, which the successor
+        // accepts. Calls in flight here go on.
+        gen.goaway = std::thread([&server] -> void { server.Shutdown(); });
+        // Our scheduler's clients reconnect, to the successor's.
+        coord.restarting();
+        gen.handedOver = true;
+        nodeHandedOver = true;
+        logLine(LogLevel::info, {{"event", "handed_over"}, {"pid", peer}});
+        try {
+            offer.accept(gen.olderFds());
+        } catch (std::exception & err) {
+            logLine(LogLevel::info, {{"event", "takeover_unconfirmed"}, {"pid", peer}, {"error", err.what()}});
+        }
+        return;
+    case Event::gone:
+        logLine(LogLevel::info, {{"event", "takeover_failed"}, {"pid", peer}});
+        resume(next, metrics);
+        return;
+    }
+}
+
+// Waits up to `tick`, meanwhile taking the steps of a successor taking over.
+void waitTick(
+    Generation & gen,
+    grpc::Server & server,
+    nixgrpc::Coordinator & coord,
+    nixgrpc::Metrics & metrics,
+    std::chrono::milliseconds tick)
+{
+    if (gen.succession && !gen.handedOver && stopSignal != 0) {
+        // A stop wins over a successor still starting.
+        if (gen.succession->paused) {
+            logLine(
+                LogLevel::info, {{"event", "takeover_failed"}, {"pid", std::to_string(gen.succession->offer.peer())}});
+            resume(*gen.succession, metrics);
+        }
+        gen.succession.reset();
+    }
+    if (gen.succession && !gen.handedOver) {
+        takeOverStep(gen, *gen.succession, server, coord, metrics, tick);
+    } else {
+        std::this_thread::sleep_for(tick);
+    }
+}
+
+// No builds are taken from now on, and the health check says so.
+void startDraining(grpc::Server & server, nixgrpc::Coordinator & coord)
+{
+    nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "draining"}});
+    if (coord.builder) {
+        coord.builder->setUnavailable(nixgrpc::Builder::Unavailable::stopping, true);
+    }
+    server.GetHealthCheckService()->SetServingStatus("", false);
+}
+
+// Returns on idle timeout or SIGTERM, or after a takeover. A builder's first
+// SIGTERM, or a successor taking over, only stops it taking builds, and this
+// returns once those in flight have reported. The supervisor's stop timeout or
+// a second signal bounds that.
 void serve(
-    grpc::Server const & server,
+    grpc::Server & server,
     NixRemoteService & service,
     const nixgrpc::Options & options,
     nixgrpc::IdleTracker const & idle,
     nixgrpc::Coordinator & coord,
-    nixgrpc::Metrics & metrics)
+    nixgrpc::Metrics & metrics,
+    Generation & gen)
 {
     auto const watchdog = nixgrpc::sdWatchdogInterval();
-    std::chrono::nanoseconds const tick =
+    auto const tick = std::chrono::duration_cast<std::chrono::milliseconds>(
         watchdog.count() != 0 ? std::min<std::chrono::nanoseconds>(watchdog, std::chrono::seconds(1))
-                              : std::chrono::seconds(1);
+                              : std::chrono::seconds(1));
     bool draining = false;
     for (;;) {
-        if (stopSignal == 0) {
-            if (options.idleTimeout && idle.idleFor() >= *options.idleTimeout) {
+        bool const older = gen.mustOutliveOlder();
+        if (stopSignal == 0 && !gen.handedOver) {
+            if (options.idleTimeout && idle.idleFor() >= *options.idleTimeout && !older && !gen.paused()) {
                 return;
             }
-            coord.tick();
+            // While a successor starts, the unavailable builder's tick would
+            // give back what it may still serve if the takeover fails.
+            if (!gen.paused()) {
+                coord.tick();
+            }
             service.tick();
         } else {
             if (!draining) {
                 draining = true;
-                nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "draining"}});
-                if (coord.builder) {
-                    coord.builder->setUnavailable(nixgrpc::Builder::Unavailable::stopping, true);
-                }
-                server.GetHealthCheckService()->SetServingStatus("", false);
+                startDraining(server, coord);
             }
-            coord.tick(); // gives back unclaimed leases
-            if (stopSignal >= nixgrpc::kCancelBuilds || drained(coord, metrics)) {
+            nixgrpc::drainTick(coord, service);
+            if (stopSignal >= nixgrpc::kCancelBuilds || (drained(coord, metrics) && !older)) {
                 return;
             }
         }
         if (watchdog.count() != 0) {
             nixgrpc::sdNotify("WATCHDOG=1");
         }
-        std::this_thread::sleep_for(tick);
+        waitTick(gen, server, coord, metrics, tick);
     }
+}
+
+auto exitEvent(bool handedOver) -> const char *
+{
+    if (handedOver) {
+        return "handed_over_exit";
+    }
+    return stopSignal != 0 ? "signal_exit" : "idle_exit";
 }
 } // namespace
 
@@ -1400,7 +1695,9 @@ try {
 
     const std::span args(argv, static_cast<size_t>(argc));
     auto options = nixgrpc::parseOptions({args.begin(), args.end()});
-    auto const listenFds = nixgrpc::systemdListenFds();
+    Generation gen;
+    auto detached = inherit(gen, options);
+    auto const & listenFds = gen.listenFds;
     if (options.sandbox) {
         nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty()));
     }
@@ -1443,7 +1740,15 @@ try {
          {"niks3", options.niks3.url},
          {"max_jobs", std::to_string(options.maxJobs)}});
     NixRemoteService service(
-        options.socketPath, options.storeUri, options.workerName, metrics, idle, options.logLevel, auth, coord);
+        options.socketPath,
+        options.storeUri,
+        options.workerName,
+        metrics,
+        idle,
+        options.logLevel,
+        auth,
+        coord,
+        options.sessionTtl.value_or(nixgrpc::SessionRoots::defaultTtl));
 
     grpc::EnableDefaultHealthCheckService(true);
     grpc::ServerBuilder builder;
@@ -1488,8 +1793,9 @@ try {
         throw nix::Error("failed to start gRPC server on '%s'", options.listen);
     }
     if (acceptor) {
-        nixgrpc::acceptInto(listenFds, acceptor);
+        gen.acceptor.emplace(listenFds, acceptor).start();
     }
+    offerTakeover(gen, coord, options);
 
     nixgrpc::logLine(
         nixgrpc::LogLevel::info,
@@ -1498,10 +1804,10 @@ try {
     if (tunnelled && coord.builder) {
         startTunnels(tunnels, options, std::move(tunnelled), *coord.builder);
     }
-    nixgrpc::sdNotify("READY=1");
+    announceReady(detached, gen);
 
-    serve(*server, service, options, idle, coord, metrics);
-    nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", stopSignal != 0 ? "signal_exit" : "idle_exit"}});
+    serve(*server, service, options, idle, coord, metrics, gen);
+    nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", exitEvent(gen.handedOver)}});
     stopSignal = nixgrpc::kCancelBuilds;
     nixgrpc::sdNotify("STOPPING=1");
     server->GetHealthCheckService()->SetServingStatus(false);
@@ -1516,6 +1822,16 @@ try {
         nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "shutdown_forced"}});
         std::_Exit(0);
     }).detach();
+    if (gen.goaway.joinable()) {
+        // Shutdown() has been under way since the takeover; give what is left
+        // the same grace. _Exit: that thread may still use the server.
+        std::thread([&server] -> void {
+            std::this_thread::sleep_for(shutdownGrace);
+            grpc_server_cancel_all_calls(server->c_server());
+        }).detach();
+        gen.goaway.join();
+        std::_Exit(0);
+    }
     server->Shutdown(std::chrono::system_clock::now() + shutdownGrace);
     server->Wait();
     if (coord.builder) {
@@ -1528,7 +1844,12 @@ try {
     // Formatting or logging could itself throw and escape main; use plain
     // C stdio which cannot.
     static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
-    static_cast<void>(std::fputs(err.what(), stderr));
+    try {
+        // nix colours its messages; the journal wants plain text.
+        static_cast<void>(std::fputs(nix::filterANSIEscapes(err.what(), true).c_str(), stderr));
+    } catch (...) {
+        static_cast<void>(std::fputs(err.what(), stderr));
+    }
     static_cast<void>(std::fputc('\n', stderr));
     return 1;
 }
