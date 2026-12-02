@@ -207,10 +207,11 @@ if build_server
     'src/daemon/options.cc',
     'src/daemon/tunnel.cc',
     'src/daemon/tunnels.cc',
+    'src/daemon/takeover.cc',
     {'darwin': 'src/daemon/sandbox-darwin.cc', 'linux': 'src/daemon/sandbox-linux.cc'}.get(host_machine.system(), 'src/daemon/sandbox-unsupported.cc'),
   ] + (host_machine.system() == 'darwin' ? ['src/daemon/sbpl.cc'] : [])
 
-  executable('nix-grpc-daemon',
+  daemon_exe = executable('nix-grpc-daemon',
     sources : daemon_sources + [gen, eds_gen],
     include_directories : [gen_inc, src_inc],
     cpp_pch : do_pch ? ['pch/daemon_pch.hh'] : [],
@@ -260,6 +261,15 @@ if build_server
   )
   test('oidc', find_program('tests/oidc-test.sh'), args : [oidc_test], timeout : 60)
 
+  test('fatal-error', find_program('tests/fatal-error-test.sh'), args : [daemon_exe], timeout : 30)
+
+  test('logfmt-plain', executable('logfmt-plain-test',
+    sources : ['tests/logfmt-plain-test.cc'],
+    include_directories : [src_inc],
+    cpp_args : ['-UNDEBUG'],
+    dependencies : [nix_util_dep, grpc_dep],
+  ))
+
   test('http', executable('http-test',
     sources : ['tests/http-test.cc'],
     include_directories : [src_inc],
@@ -307,7 +317,28 @@ if build_server
       dependencies : [nix_util_dep],
       cpp_args : ['-UNDEBUG'],
     ))
+
+    test('takeover', executable('takeover-test',
+      sources : ['tests/takeover-test.cc', 'src/daemon/takeover.cc'],
+      include_directories : [src_inc, include_directories('src/daemon')],
+      dependencies : [nix_util_dep, grpc_dep],
+      cpp_args : ['-UNDEBUG'],
+    ))
   endif
+
+  test('take-over-option', executable('take-over-option-test',
+    sources : ['tests/take-over-option-test.cc', 'src/daemon/options.cc', 'src/daemon/tunnel.cc', 'src/daemon/tunnels.cc'],
+    include_directories : [src_inc, include_directories('src/daemon')],
+    dependencies : [nix_util_dep, nix_store_dep, grpc_dep, threads_dep, openssl_dep, ssl_dep, curl_dep, json_dep],
+    cpp_args : nix_compat_args + ['-UNDEBUG'],
+  ))
+
+  test('session-ttl-option', executable('session-ttl-option-test',
+    sources : ['tests/session-ttl-option-test.cc', 'src/daemon/options.cc', 'src/daemon/tunnel.cc', 'src/daemon/tunnels.cc'],
+    include_directories : [src_inc, include_directories('src/daemon')],
+    dependencies : [nix_util_dep, nix_store_dep, grpc_dep, threads_dep, openssl_dep, ssl_dep, curl_dep, json_dep],
+    cpp_args : nix_compat_args + ['-UNDEBUG'],
+  ))
 
   test('acl', executable('acl-test',
     sources : ['tests/acl-test.cc'],
@@ -361,6 +392,12 @@ if build_server
     sources : ['tests/daemon-probe-test.cc'],
     include_directories : [src_inc, include_directories('src/daemon')],
     dependencies : [nix_util_dep, threads_dep],
+    cpp_args : ['-UNDEBUG'],
+  ))
+
+  test('drain-pass', executable('drain-pass-test',
+    sources : ['tests/drain-pass-test.cc'],
+    include_directories : [include_directories('src/daemon')],
     cpp_args : ['-UNDEBUG'],
   ))
 
