@@ -38,6 +38,12 @@ public:
         }
     };
 
+    // A new connection is activity: its first call may still be on the way.
+    void accepted()
+    {
+        lastFinished = Clock::now().time_since_epoch().count();
+    }
+
     [[nodiscard]] auto idleFor() const -> Clock::duration
     {
         if (inflight != 0) {
