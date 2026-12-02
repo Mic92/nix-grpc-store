@@ -170,7 +170,7 @@ auto hello(Core & shard, std::string_view addr, uint32_t jobs, std::vector<std::
          .features = {},
          .maxJobs = jobs,
          .running = std::move(running)},
-        ignored);
+        ignored, 0);
 }
 
 struct Counts

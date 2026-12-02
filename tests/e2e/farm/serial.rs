@@ -644,8 +644,68 @@ fn interrupting_the_client_stops_the_build_on_the_worker() {
     farm_ready();
     spawn_build("intr", "intr");
     wait_building("intr");
+    // The scheduler's line for the build's end, and for its revoke.
+    let done = "slow-intr.*outcome=";
+    let cancelled = || journal_count(leader(), UNIT, "slow-intr.*outcome=CANCELLED");
+    let (done0, cancelled0) = (journal_count(leader(), UNIT, done), cancelled());
     succeed(CLIENT, &["systemctl", "kill", "-s", "INT", "intr"]);
-    retry(&[], "the build stopped", || building().is_empty());
+    // Not cancelled: the scheduler holds the build for a minute
+    // (Core::holdMs) as a client's that left, then revokes it, before the
+    // slow build would end by itself (90 s, tests/farm.nix). Either way
+    // the build ends, and the scheduler logs how.
+    sleep(10);
+    assert!(!building().is_empty(), "the interrupt ended the build: a Cancel reached the scheduler");
+    wait_journal_above(leader(), UNIT, done, done0, &[]);
+    assert!(cancelled() > cancelled0, "the build ended by itself, not by the scheduler's revoke");
+}
+
+#[test]
+fn a_client_interrupted_while_its_build_waits_for_a_worker_leaves() {
+    farm_ready();
+    succeed(
+        CLIENT,
+        &[
+            "systemd-run",
+            "--unit",
+            "idle",
+            "nix",
+            "build",
+            "--store",
+            &envoy(),
+            "--eval-store",
+            "auto",
+            "-f",
+            &expr("JOB"),
+            "--argstr",
+            "tag",
+            "idle",
+            "--arg",
+            "features",
+            r#"["gpu"]"#,
+        ],
+    );
+    // A client that does not leave must not stay for the next test.
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            run(CLIENT, &["systemctl", "stop", "idle"]);
+        }
+    }
+    let _stop = Stop;
+    // No worker offers the feature: the build waits at the scheduler and no
+    // call of the client runs.
+    let unplaceable = format!(
+        r#"nix_grpc_sched_system{{features="gpu",kind="unplaceable",system="{}"}}"#,
+        system()
+    );
+    retry(&[(CLIENT, "idle")], "one unplaceable build", || {
+        gauge(leader(), &unplaceable) == 1
+    });
+    succeed(CLIENT, &["systemctl", "kill", "-s", "INT", "idle"]);
+    wait_unit_done("idle");
+    retry(&[], "no unplaceable build", || {
+        gauge(leader(), &unplaceable) == 0
+    });
 }
 
 #[test]
@@ -943,6 +1003,102 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
     );
 }
 
+/// Moves the scheduler to `w`.
+fn lead(w: Node) {
+    if leader() == w {
+        return;
+    }
+    let was = leader();
+    let pattern = "event=scheduler_take_over";
+    let before = journal_count(w, UNIT, pattern);
+    succeed(was, &["systemctl", "stop", "nix-grpc-daemon.service"]);
+    wait_journal_above(w, UNIT, pattern, before, &[UNIT]);
+    succeed(was, &["systemctl", "start", "nix-grpc-daemon.service"]);
+    wait_members(&system(), &WORKERS);
+    retry(&[], "scheduler settled", settled);
+    assert_eq!(leader(), w);
+}
+
+#[test]
+fn a_build_whose_stream_is_cut_while_its_client_rests_goes_on() {
+    farm_ready();
+    // Then the balancer's connections to worker1 carry the build only.
+    lead(WORKER2);
+    succeed(
+        CLIENT,
+        &[
+            "systemd-run",
+            "--unit",
+            "flap",
+            "nix",
+            "build",
+            "--store",
+            // Cuts after which the client attaches again do not count.
+            &format!("{}&reschedule-retries=1", envoy()),
+            "--eval-store",
+            "auto",
+            "-f",
+            &expr("SLOW"),
+            "--argstr",
+            "tag",
+            "flap",
+            "--arg",
+            "features",
+            r#"["vip"]"#,
+        ],
+    );
+    // A failure here must not leave its build to the next test.
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            run(CLIENT, &["systemctl", "kill", "-s", "CONT", "flap"]);
+            run(CLIENT, &["systemctl", "stop", "flap"]);
+            release_slow();
+        }
+    }
+    let _stop = Stop;
+    wait_building("flap");
+    assert_eq!(building(), [WORKER1]);
+    let ip = env("NGS_WORKER1_IP");
+    // The scheduler's line for a build its builder ended.
+    let ended = || journal_count(WORKER2, UNIT, "slow-flap.*outcome=CANCELLED");
+    let ended0 = ended();
+    // The first cut finds the client frozen. After the others the client
+    // rests by itself before it asks again, and only its follow keeps the
+    // scheduler from ending the build meanwhile.
+    for cut in 1..=3 {
+        let attached = events(WORKER1, "attached");
+        if cut == 1 {
+            // Frozen, the client cannot ask for its build again.
+            succeed(CLIENT, &["systemctl", "kill", "-s", "STOP", "flap"]);
+        }
+        // Like a tunnel or proxy on the way resetting the stream.
+        succeed(LB, &["ss", "-tK", "dst", &ip, "dport", "=", ":50051"]);
+        if cut == 1 {
+            // Far longer than a builder takes to see that its call is gone.
+            sleep(3);
+            succeed(CLIENT, &["systemctl", "kill", "-s", "CONT", "flap"]);
+        }
+        let mut again = false;
+        retry(&[(CLIENT, "flap")], "the client attached again, or the build ended", || {
+            again = events(WORKER1, "attached") > attached;
+            again || ended() > ended0
+        });
+        assert_eq!(
+            ended(),
+            ended0,
+            "the builder ended the build while its client rested (cut {cut})"
+        );
+        assert!(
+            again,
+            "the client did not attach to its build after cut {cut}"
+        );
+    }
+    release_slow();
+    wait_unit_done("flap");
+    assert_unit_success("flap");
+}
+
 /// A client that asks the scheduler to keep its builds (`grpc-linger`) is
 /// killed while its build waits in the queue for a feature no builder has:
 /// the build counts as `lingering`, and is forgotten once that time is over.
@@ -983,10 +1139,10 @@ fn a_queued_build_is_kept_for_the_linger_its_client_asked() {
             r#"["linger"]"#,
         ],
     );
-    retry(60, "the build waits in the queue", || series("queued") > 0);
+    retry(&[(CLIENT, "linger")], "the build waits in the queue", || series("queued") > 0);
     succeed(CLIENT, &["systemctl", "kill", "-s", "KILL", "linger"]);
-    retry(10, "the queued build is kept", || series("lingering") > 0);
-    retry(40, "the kept build is forgotten", || {
+    retry(&[], "the queued build is kept", || series("lingering") > 0);
+    retry(&[], "the kept build is forgotten", || {
         series("lingering") == 0
     });
 }
@@ -1036,11 +1192,11 @@ fn a_release_ends_the_lease_that_keeps_a_queued_build() {
             r#"["lease"]"#,
         ],
     );
-    retry(60, "the build waits in the queue", || series("queued") > 0);
+    retry(&[(CLIENT, "lease")], "the build waits in the queue", || series("queued") > 0);
     succeed(CLIENT, &["systemctl", "kill", "-s", "KILL", "lease"]);
-    retry(10, "the queued build is kept", || series("lingering") > 0);
+    retry(&[], "the queued build is kept", || series("lingering") > 0);
     let release = format!("{}&release-lease=true", envoy());
-    let o = run_t(
+    let o = run(
         CLIENT,
         &[
             "nix",
@@ -1052,14 +1208,13 @@ fn a_release_ends_the_lease_that_keeps_a_queued_build() {
             "grpc-lease",
             lease,
         ],
-        60,
     );
     let out = o.combined();
     assert!(
         o.code == 0 && out.contains("released lease e2e-chai on ") && out.contains(": 1 builds"),
         "{out}"
     );
-    retry(10, "the released build is forgotten", || {
+    retry(&[], "the released build is forgotten", || {
         series("lingering") == 0
     });
 }
