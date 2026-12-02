@@ -145,7 +145,35 @@ public:
     }
 
     // Give back unclaimed Expects nobody came for. Called from the serve loop.
+    // With checkBuiltWith, it settles those from the node's store (see
+    // builder.cc).
     void tick();
+
+    // How long an Expect waits unclaimed for its client's call.
+    static constexpr auto unclaimedFor() -> std::chrono::seconds
+    {
+        return expectTimeout;
+    }
+
+    // The outputs of a drv, all valid in this node's store, with their NAR
+    // sizes; nullopt if any is not. It asks the node's nix-daemon, which may
+    // not answer: never on the serve loop, which pets the watchdog.
+    using Outputs = std::vector<std::pair<std::string, uint64_t>>;
+    using BuiltHere = std::function<std::optional<Outputs>(const std::string &)>;
+    // One connection's worth of asks, and what makes one blocked on it
+    // return (throw) at once.
+    struct Asker
+    {
+        BuiltHere ask;
+        std::function<void()> end;
+    };
+    using NewAsker = std::function<Asker()>;
+    // Runs a task off the caller's thread; it may outlive the builder.
+    using Spawn = std::function<void(std::function<void()>)>;
+    // Before the builder serves. Each batch of asks gets a new asker and
+    // runs through `spawn`.
+    void checkBuiltWith(NewAsker asker, Spawn spawn = detached);
+    static void detached(std::function<void()> task);
 
     // Swapped by the session thread on every (re)connect.
     void setSend(SendFn send);
@@ -174,6 +202,24 @@ private:
     // worker has not read yet.
     static constexpr std::chrono::seconds expectLag{5};
     std::condition_variable expectArrived;
+    NewAsker newAsker;
+    Spawn spawn;
+    // The store's answers, by assignment; shared with an ask that may
+    // outlive the builder.
+    struct Asks
+    {
+        std::mutex mutex;
+        bool inFlight = false;
+        bool ended = false; // the batch in flight was ended: ask no more
+        std::function<void()> end;
+        std::unordered_map<uint64_t, std::optional<Outputs>> answers;
+    };
+    std::shared_ptr<Asks> asks = std::make_shared<Asks>();
+    // Unclaimed for longer than the wait for a call: the store is asked.
+    static auto dueForStore(const Expected & ent, Clock::time_point now) -> bool;
+    void askBuiltHere(Clock::time_point now);
+    void settleBuiltHere(Clock::time_point now);
+    void endAsk();
 
     void sendDone(
         const std::string & drvPath,

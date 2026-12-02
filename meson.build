@@ -207,6 +207,7 @@ if build_server
     'src/daemon/options.cc',
     'src/daemon/tunnel.cc',
     'src/daemon/tunnels.cc',
+    'src/daemon/takeover.cc',
     {'darwin': 'src/daemon/sandbox-darwin.cc', 'linux': 'src/daemon/sandbox-linux.cc'}.get(host_machine.system(), 'src/daemon/sandbox-unsupported.cc'),
   ] + (host_machine.system() == 'darwin' ? ['src/daemon/sbpl.cc'] : [])
 
@@ -307,7 +308,21 @@ if build_server
       dependencies : [nix_util_dep],
       cpp_args : ['-UNDEBUG'],
     ))
+
+    test('takeover', executable('takeover-test',
+      sources : ['tests/takeover-test.cc', 'src/daemon/takeover.cc'],
+      include_directories : [src_inc, include_directories('src/daemon')],
+      dependencies : [nix_util_dep, grpc_dep],
+      cpp_args : ['-UNDEBUG'],
+    ))
   endif
+
+  test('take-over-option', executable('take-over-option-test',
+    sources : ['tests/take-over-option-test.cc', 'src/daemon/options.cc', 'src/daemon/tunnel.cc', 'src/daemon/tunnels.cc'],
+    include_directories : [src_inc, include_directories('src/daemon')],
+    dependencies : [nix_util_dep, nix_store_dep, grpc_dep, threads_dep, openssl_dep, ssl_dep, curl_dep, json_dep],
+    cpp_args : nix_compat_args + ['-UNDEBUG'],
+  ))
 
   test('acl', executable('acl-test',
     sources : ['tests/acl-test.cc'],
@@ -348,7 +363,7 @@ if build_server
     sources : ['tests/local-store-test.cc', gen],
     include_directories : [gen_inc, src_inc, include_directories('src/daemon')],
     dependencies : common_deps + [nix_store_dep, nix_util_dep],
-    cpp_args : ['-UNDEBUG'],
+    cpp_args : nix_compat_args + ['-UNDEBUG'],
   ))
 
   test('tunnel', executable('tunnel-test',
