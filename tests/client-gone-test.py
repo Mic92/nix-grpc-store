@@ -142,7 +142,9 @@ class Conn:
 
 def scrape(port):
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics") as resp:
+        # One step (testdaemon.TICK_S): an answer that does not come is asked
+        # for again, as one that failed.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=testdaemon.TICK_S) as resp:
             text = resp.read().decode()
     except OSError:
         return None
@@ -215,7 +217,9 @@ def main(daemon, tmp):
             return setup_fail(f"no startup line with the bound ports; daemon exit {proc.poll()}")
         port, mport = int(port), int(mport)
         # The metrics say when the in-process worker is there, and nothing
-        # tells of it: ask until they do.
+        # tells of it: ask until they do, for testdaemon.PATIENCE in steps of
+        # at most testdaemon.TICK_S.
+        steps = testdaemon.Steps(testdaemon.PATIENCE)
         while True:
             if proc.poll() is not None:
                 return setup_fail(f"daemon exited with {proc.returncode}")
@@ -223,8 +227,10 @@ def main(daemon, tmp):
             if vals and vals.get(("nix_grpc_sched", "workers"), 0) >= 1:
                 break
             time.sleep(0.2)
+            if steps.over():
+                return setup_fail(f"no worker within {testdaemon.PATIENCE} s: {show(vals)}")
         print(f"before: {show(vals)}")
-        sock = socket.create_connection(("127.0.0.1", port))
+        sock = socket.create_connection(("127.0.0.1", port), timeout=testdaemon.PATIENCE)
         conn = Conn(sock)
 
         sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(SETTINGS, 0, 0))
@@ -244,11 +250,17 @@ def main(daemon, tmp):
         sock.sendall(frame(DATA, 0, 1, b"\x00" + struct.pack(">I", len(msgs)) + msgs))  # stream stays open
 
         assigned = None
+        steps = testdaemon.Steps(testdaemon.PATIENCE)
         while assigned is None:
             try:
-                kind, flags, stream, payload = conn.next_frame(None)
+                got = conn.next_frame(testdaemon.TICK_S)
             except EOFError:
                 return setup_fail("connection closed before Assigned")
+            if got is None:
+                if steps.over():
+                    return setup_fail(f"no Assigned within {testdaemon.PATIENCE} s")
+                continue
+            kind, flags, stream, payload = got
             if kind == SETTINGS and not flags & ACK:
                 sock.sendall(frame(SETTINGS, ACK, 0))
             elif kind == PING and not flags & ACK:
@@ -275,18 +287,24 @@ def main(daemon, tmp):
         silent = None
         pings = 0
         goaways = []  # (error code, debug data)
-        # Until the daemon closes the connection.
+        # Until the daemon closes the connection: once the client is silent,
+        # its ping, the ping's timeout, and PATIENCE more.
+        close_s = testdaemon.KEEPALIVE_TIME_S + testdaemon.KEEPALIVE_TIMEOUT_S + testdaemon.PATIENCE
+        steps = None
         while True:
             alive_left = assigned + ALIVE_S - time.monotonic()
             if silent is None and alive_left <= 0:
                 silent = time.monotonic()
+                steps = testdaemon.Steps(close_s)
                 print("client goes silent")
             try:
-                got = conn.next_frame(alive_left if silent is None else None)
+                got = conn.next_frame(alive_left if silent is None else testdaemon.TICK_S)
             except EOFError:
                 closed = time.monotonic()
                 break
             if got is None:
+                if steps is not None and steps.over():
+                    return fail(f"the daemon did not close the silent client's connection within {close_s} s ({pings} unanswered pings)")
                 continue
             kind, flags, stream, payload = got
             if silent is not None:
@@ -314,6 +332,10 @@ def main(daemon, tmp):
             return fail(f"closed without the keepalive's GOAWAY ENHANCE_YOUR_CALM ping_timeout: {goaways}")
         # Nothing tells of clientGone and the builder's Dones but the metrics.
         # With no client and nothing held, nothing places the build again.
+        # The hold for the client's return, the builder's give-back of what
+        # nobody claimed, and PATIENCE more.
+        gone_s = testdaemon.HOLD_S + testdaemon.EXPECT_TIMEOUT_S + testdaemon.PATIENCE
+        steps = testdaemon.Steps(gone_s)
         while True:
             if proc.poll() is not None:
                 return fail(f"the daemon exited with {proc.returncode}")
@@ -321,6 +343,8 @@ def main(daemon, tmp):
             if vals and clients(vals) == 0 and holding(vals) == 0:
                 break
             time.sleep(0.2)
+            if steps.over():
+                return fail(f"the client and its build not gone within {gone_s} s of the close: {show(vals)}")
         print(f"after close: {show(vals)}")
         if dones(vals) != expects(vals):
             return fail(f"expected a Done for every Expect: {show(vals)}")

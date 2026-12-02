@@ -31,7 +31,7 @@ testdaemon.greeter(path)
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(path)
 s.sendall(bytes(8))  # a hello
-select.select([s], [], [])  # its answer is here
+select.select([s], [], [], testdaemon.PATIENCE)  # its answer is here; without it, the check below says so
 s.close()  # unread: the greeter's next recv gets ECONNRESET
 time.sleep(1)  # its traceback's write is blocked on the full stderr by now
 print("exiting", flush=True)

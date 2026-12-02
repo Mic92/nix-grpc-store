@@ -88,7 +88,7 @@ def daemon(tmp, exe):
             print("FAIL: daemon: no startup line with a port")
             return 1
         conns = []
-        with socket.create_connection(("127.0.0.1", int(port))) as sock:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=PATIENCE) as sock:
             silent(sock, True, conns)
         return verdict("daemon", conns, log)
     finally:

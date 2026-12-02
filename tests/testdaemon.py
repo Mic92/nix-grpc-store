@@ -17,6 +17,35 @@ PATIENCE = 60
 # Readings of a daemon asleep, every thread of it, with nothing new in its
 # log, after which it is taken never to log its startup line.
 IDLE_READINGS = 100
+# serve()'s tick, at most 1 s (src/daemon/main.cc). A wait counts its steps,
+# each at most TICK_S (Steps): a pause of the whole sandbox pauses the daemon
+# too, and spends at most one step of it.
+TICK_S = 1
+# The daemon's times, named as in its source: a silent peer is pinged after
+# KEEPALIVE_TIME_S and dropped KEEPALIVE_TIMEOUT_S later (src/keepalive.hh);
+# a gone client's builds are held HOLD_S for its return (sched::Core::holdMs),
+# and a placement nobody claims is given back after EXPECT_TIMEOUT_S
+# (Builder::expectTimeout).
+KEEPALIVE_TIME_S = 20
+KEEPALIVE_TIMEOUT_S = 20
+HOLD_S = 60
+EXPECT_TIMEOUT_S = 60
+
+
+class Steps:
+    """A wait's time, counted in steps of at most TICK_S, against `limit`
+    seconds."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.waited = 0.0
+        self.last = time.monotonic()
+
+    def over(self):
+        now = time.monotonic()
+        self.waited += min(now - self.last, TICK_S)
+        self.last = now
+        return self.waited > self.limit
 
 
 class Hello(socketserver.BaseRequestHandler):
@@ -87,9 +116,10 @@ def startup(proc, log):
     or once every thread of it is found asleep with its log unchanged
     IDLE_READINGS readings running: a daemon that will not log the line. A
     daemon hung otherwise (running, in D or T, or logging other lines) is
-    still waited for."""
+    waited for PATIENCE, counted in steps of at most TICK_S."""
     idle = 0
     seen = -1
+    steps = Steps(PATIENCE)
     while True:
         gone = proc.poll() is not None
         with open(log) as f:
@@ -104,6 +134,9 @@ def startup(proc, log):
             return None
         seen = len(text)
         time.sleep(0.1)
+        if steps.over():
+            print(f"startup: no startup line within {PATIENCE} s")
+            return None
 
 
 def connect(port):

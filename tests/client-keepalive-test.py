@@ -49,6 +49,7 @@ import urllib.request
 import testdaemon
 
 IDLE_S = 44  # after the client's keepalive pings at +20 s and +40 s
+PING_RATE_S = 60  # gRPC's one ping a minute for a client that sends no data (ping_rate_policy.cc:72-81)
 MAX_STRIKES = 2  # gRPC's default GRPC_ARG_HTTP2_MAX_PING_STRIKES; the daemon sets none
 UNAVAILABLE = 14
 
@@ -267,7 +268,9 @@ class Client:
 
 def scrape(port):
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics") as resp:
+        # One step (testdaemon.TICK_S): an answer that does not come is asked
+        # for again, as one that failed.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=testdaemon.TICK_S) as resp:
             text = resp.read().decode()
     except OSError:
         return None
@@ -314,7 +317,8 @@ def main():
             return setup_fail(f"no startup line with the bound ports; daemon exit {proc.poll()}")
         port, mport = int(port), int(mport)
         # The metrics say when the in-process worker is there, and nothing
-        # tells of it: ask until they do.
+        # tells of it: ask until they do, for testdaemon.PATIENCE.
+        steps = testdaemon.Steps(testdaemon.PATIENCE)
         while True:
             if proc.poll() is not None:
                 return setup_fail(f"daemon exited with {proc.returncode}")
@@ -322,13 +326,17 @@ def main():
             if vals and vals.get(("nix_grpc_sched", "workers"), 0) >= 1:
                 break
             time.sleep(0.2)
+            if steps.over():
+                return setup_fail(f"no worker within {testdaemon.PATIENCE} s: {vals}")
 
         healthy, quiet, queried = Proxy(port), Proxy(port), Proxy(port)
         proxies += [healthy, quiet, queried]
         heal = clients["healthy"] = Client([client_exe, f"127.0.0.1:{healthy.port}", DRV_HEALTHY, SYSTEM_NOWHERE])
         idle = clients["idle"] = Client([client_exe, f"127.0.0.1:{quiet.port}", DRV_IDLE])
         query = clients["query"] = Client([query_exe, plugin, f"grpc://127.0.0.1:{queried.port}?insecure=true"])
-        # The clients' lines are read on threads of their own: look until they are there.
+        # The clients' lines are read on threads of their own: look until they
+        # are there, for testdaemon.PATIENCE.
+        steps = testdaemon.Steps(testdaemon.PATIENCE)
         while True:
             # Before the lines: a client seen gone has all its lines read.
             gone = {c: c.exited() for c in clients.values()}
@@ -344,6 +352,8 @@ def main():
             if proc.poll() is not None:
                 return setup_fail(f"daemon exited with {proc.returncode}")
             time.sleep(0.1)
+            if steps.over():
+                return setup_fail(f"no Assigned, Unplaceable and first answer within {testdaemon.PATIENCE} s")
         heal_unplaced, idle_assigned = heal_unplaced[0], idle_assigned[0]
         print(f"one client has its Assigned, the other its Unplaceable; the first store query was {answered[1]!r}")
 
@@ -355,8 +365,16 @@ def main():
         heal_verdict = idle_verdict = query_verdict = None
         idle_holed = None
         # Each verdict waits for its client's line, the proxy's frames or an
-        # exit, read on threads of their own: look until all are in.
+        # exit, read on threads of their own: look until all are in. The idle
+        # client's ping comes up to PING_RATE_S into the partition and goes
+        # unanswered as long: IDLE_S, two of those, and PATIENCE more.
+        verdict_s = IDLE_S + 2 * PING_RATE_S + testdaemon.PATIENCE
+        steps = testdaemon.Steps(verdict_s)
         while heal_verdict is None or idle_verdict is None or query_verdict is None:
+            if steps.over():
+                missing = [n for n, v in (("healthy", heal_verdict), ("idle", idle_verdict), ("query", query_verdict)) if v is None]
+                print(f"FAIL: no verdict for {', '.join(missing)} within {verdict_s} s\n{client_logs()}\n{daemon_log()}")
+                return 1
             now = time.monotonic()
             if proc.poll() is not None:
                 print(f"FAIL: the daemon exited with {proc.returncode}\n{client_logs()}\n{daemon_log()}")
