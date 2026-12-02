@@ -444,6 +444,9 @@ access rules, set `trustClients` (see above).
     get only if the cache lost it (niks3 says it holds it, but the
     bucket has no narinfo for it or its NAR answers 404), so the client
     builds it; see [docs/farm.md](docs/farm.md).
+  * `--session-ttl SECS` is how long a client's session keeps the paths
+    it was told are present, uploaded or built from the garbage collector
+    after its last call, 3600 by default.
   * `--log-level info|debug` sets the access log verbosity, `info` by
     default.
 
