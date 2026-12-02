@@ -211,7 +211,7 @@ if build_server
     {'darwin': 'src/daemon/sandbox-darwin.cc', 'linux': 'src/daemon/sandbox-linux.cc'}.get(host_machine.system(), 'src/daemon/sandbox-unsupported.cc'),
   ] + (host_machine.system() == 'darwin' ? ['src/daemon/sbpl.cc'] : [])
 
-  executable('nix-grpc-daemon',
+  daemon_exe = executable('nix-grpc-daemon',
     sources : daemon_sources + [gen, eds_gen],
     include_directories : [gen_inc, src_inc],
     cpp_pch : do_pch ? ['pch/daemon_pch.hh'] : [],
@@ -260,6 +260,15 @@ if build_server
     dependencies : [nix_util_dep, curl_dep, json_dep, openssl_dep, grpc_dep, threads_dep],
   )
   test('oidc', find_program('tests/oidc-test.sh'), args : [oidc_test], timeout : 60)
+
+  test('fatal-error', find_program('tests/fatal-error-test.sh'), args : [daemon_exe], timeout : 30)
+
+  test('logfmt-plain', executable('logfmt-plain-test',
+    sources : ['tests/logfmt-plain-test.cc'],
+    include_directories : [src_inc],
+    cpp_args : ['-UNDEBUG'],
+    dependencies : [nix_util_dep, grpc_dep],
+  ))
 
   test('http', executable('http-test',
     sources : ['tests/http-test.cc'],
