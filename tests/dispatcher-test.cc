@@ -701,10 +701,33 @@ void aCancelBehindALookupCountsWhenTheStreamEnds()
     disp.workerGone(worker);
 }
 
+// The hold of a build whose client left ends in a revoke. Not once the
+// scheduler has told its clients to go to its successor: their calls still
+// wait at the builder, so the build runs on.
+void aSchedulerThatHandedOverRevokesNothing()
+{
+    for (bool const handedOver : {false, true}) {
+        Farm farm;
+        Session only;
+        farm.hello(only.conn, "w:1");
+        farm.want("a.drv");
+        assert(only.expected == std::vector<std::string>{"a.drv"});
+        if (handedOver) {
+            farm.disp.restarting();
+        }
+        farm.disp.clientGone(farm.client);
+        farm.nowMs = nixgrpc::sched::Core::holdMs;
+        farm.disp.tick();
+        assert(only.revoked.empty() == handedOver);
+        farm.disp.workerGone(only.conn);
+    }
+}
+
 } // namespace
 
 auto main() -> int
 try {
+    aSchedulerThatHandedOverRevokesNothing();
     aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes();
     aSystemWithoutBuildersGetsEveryBuilder();
     aClientThatCannotReachItsWorkerIsSentElsewhere();
