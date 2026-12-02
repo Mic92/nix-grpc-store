@@ -14,7 +14,11 @@ pub struct Node(pub &'static str);
 pub const MACHINE: Node = Node("machine");
 
 /// Between two looks at a condition. A look costs a round trip of about 20ms.
-const POLL: Duration = Duration::from_millis(100);
+pub const POLL: Duration = Duration::from_millis(100);
+
+/// How long one command may run, and one attempt of a command that is retried.
+pub const COMMAND_SECS: u64 = 300;
+pub const ATTEMPT_SECS: u64 = 60;
 
 pub fn env(key: &str) -> String {
     std_env::var(key).unwrap_or_else(|_| panic!("missing env var {key}"))
@@ -196,7 +200,7 @@ pub fn run_t(node: Node, argv: &[&str], secs: u64) -> Out {
 
 fn expect_ok(node: Node, argv: &[&str], repeatable: bool) -> String {
     let cmd = shell_join(argv);
-    let o = run(node, argv, 300, repeatable);
+    let o = run(node, argv, COMMAND_SECS, repeatable);
     assert_eq!(
         o.code,
         0,
@@ -220,7 +224,7 @@ pub fn query(node: Node, argv: &[&str]) -> String {
 
 pub fn fail(node: Node, argv: &[&str]) -> String {
     let cmd = shell_join(argv);
-    let o = run_t(node, argv, 300);
+    let o = run_t(node, argv, COMMAND_SECS);
     assert_ne!(
         o.code,
         0,
@@ -235,7 +239,7 @@ pub fn wait_until_succeeds(node: Node, argv: &[&str], secs: u64) {
     let cmd = shell_join(argv);
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
-        let o = run(node, argv, 60, true);
+        let o = run(node, argv, ATTEMPT_SECS, true);
         if o.code == 0 {
             return;
         }
@@ -316,7 +320,7 @@ pub fn journal_matches(node: Node, unit: &str, pattern: &str) -> Vec<String> {
         "--grep",
         &regex,
     ];
-    let o = run(node, &argv, 300, true);
+    let o = run(node, &argv, COMMAND_SECS, true);
     // 1: no line matched.
     assert!(
         o.code <= 1,

@@ -95,12 +95,15 @@ pkgs.testers.runNixOSTest {
       # Bulk-upload subtest needs the daemon to be a trusted user so
       # nix copy --to can add unsigned paths.
       services.nix-grpc-daemon.trustClients = true;
+      # Its only sd_notify after READY=1 is then STOPPING=1, where lifecycle tests hold it.
+      systemd.services.nix-grpc-daemon.serviceConfig.WatchdogSec = lib.mkForce 0;
 
 
       environment.systemPackages = [
         pkgs.perf
         pkgs.curl
         pkgs.openssl
+        pkgs.strace
       ];
       # Allow perf to resolve kernel symbols and record system-wide as root.
       boot.kernel.sysctl."kernel.kptr_restrict" = 0;
