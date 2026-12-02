@@ -993,10 +993,18 @@ fn sighup_rereads_nix_max_jobs_and_the_scheduler_counts_it() {
     retry(30, "the scheduler counts worker1's new slots", || {
         own() == own0 + 3 && total() == total0 + 3
     });
-    // A value nix refuses changes nothing.
+    // A value nix refuses changes nothing worker1 offers. Its nix-daemon
+    // reads the file too and refuses every connection: the local-daemon
+    // probe marks worker1 unavailable, and the scheduler counts none of its
+    // slots until the file is gone.
+    let down = "event=unhealthy reason=local_daemon";
+    let down0 = journal_count(WORKER1, UNIT, down);
     write_file(WORKER1, conf, "max-jobs = lots");
     hup("event=max_jobs_unreadable");
-    assert_eq!((own(), total()), (own0 + 3, total0 + 3));
+    wait_journal_above(WORKER1, UNIT, down, down0, 30);
+    retry(30, "worker1 keeps its slots, the scheduler counts none of them", || {
+        own() == own0 + 3 && total() == total0 - own0
+    });
     succeed(WORKER1, &["rm", conf]);
     hup("event=max_jobs from=");
     retry(30, "back to nix.conf's own max-jobs", || {
