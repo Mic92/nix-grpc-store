@@ -399,7 +399,8 @@ access rules, set `trustClients` (see above).
   * `reschedule-retries` (default 8) is how often a derivation whose
     assigned worker went away is handed back to the scheduler. The first
     retry is immediate, the next ones follow after 0.5 s, 1 s and 2 s,
-    and all later ones after 4 s.
+    and all later ones after 4 s. A broken stream after which the
+    scheduler sends the client back to the same build does not count.
   * `max-builds` (default 64) limits concurrent `BuildDerivation`
     streams.
   * `system` sends `x-nix-system` on every call, so a balancer also
@@ -435,10 +436,17 @@ access rules, set `trustClients` (see above).
   * `--lookup-threads N` is how many cache lookups a scheduler runs at
     once for incoming Wants, 32 by default. Raise it when Wants wait on a
     slow cache while the scheduler is idle.
-  * `--niks3 URL [--niks3-token-file FILE] [--niks3-client-cert FILE --niks3-client-key FILE] [--niks3-push CMD]`
+  * `--niks3 URL [--niks3-cache-url URL] [--niks3-token-file FILE] [--niks3-client-cert FILE --niks3-client-key FILE] [--niks3-push CMD]`
     publishes build outputs and uploads to a niks3 cache. The daemon
     authenticates with a bearer token, a client certificate (defaults to
-    `--tls-cert/--tls-key`), or both.
+    `--tls-cert/--tls-key`), or both. `--niks3-cache-url` is the cache as
+    nodes substitute from it. With it, a builder names an input it cannot
+    get only if the cache lost it (niks3 says it holds it, but the
+    bucket has no narinfo for it or its NAR answers 404), so the client
+    builds it; see [docs/farm.md](docs/farm.md).
+  * `--session-ttl SECS` is how long a client's session keeps the paths
+    it was told are present, uploaded or built from the garbage collector
+    after its last call, 3600 by default.
   * `--log-level info|debug` sets the access log verbosity, `info` by
     default.
 

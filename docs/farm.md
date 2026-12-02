@@ -53,6 +53,15 @@ What happens on a build:
 4. A second client that wants a derivation that is already building
    attaches to the running build.
 
+A builder that cannot get an input names it, and the client builds that
+input too before it asks for the build again. A builder with niks3 and
+`--niks3-cache-url` names an input only if the cache lost it: niks3 says
+it holds the input, but the bucket has no narinfo for it or its NAR
+answers 404. Any other failure to get an input, such as a cache that did
+not answer or an input niks3 does not list, sends the client to the
+scheduler again, up to its `reschedule-retries`, without a build of the
+input.
+
 The balancer (envoy) routes these requests. Scheduler traffic goes to
 the active scheduler. Each build goes to the builder the scheduler
 picked for it. Everything else (uploads, queries, downloads) is spread
@@ -95,9 +104,17 @@ scheduler keeps building. The scheduler waits a minute for it to
 reconnect before it starts those builds on another builder, or less if
 a client reports that it cannot reach the builder.
 
-When a client loses its connection, the builder keeps the build running
-for a minute so that the client can reattach. Ctrl-C stops the build
-immediately.
+When the stream of a build is reset on its way, the builder keeps the
+build running. The client asks the scheduler again and attaches to the
+build. Otherwise, when the client finds the builder unreachable, the
+scheduler stops the build and starts it again, unless another client
+waits for it there. The scheduler stops a build when its client cancels
+it, as Ctrl-C does, or a minute after the client's connection to the
+scheduler broke without the client returning. The minute is the
+scheduler's: it starts once a scheduler that knows the build is
+connected to its builder. An older client does not tell the builder that it cancels at
+the scheduler: the builder stops a build that only such clients called
+for once none of them is attached to it.
 
 ## Before you begin
 
@@ -371,6 +388,34 @@ remaining builds are killed and their clients are sent to another
 worker. A second SIGTERM cancels the builds immediately. `nixos-rebuild
 switch` only signals the worker, and the next connection starts the new
 generation.
+
+**Upgrade the module or the chart.** Both pass the daemon
+`--niks3-cache-url` (from `niks3.cacheUrl`, the chart's `niks3.cacheURL`). A
+`nix-grpc-daemon` older than that flag exits on it, so deploy the
+package with the module or chart it came with, not behind it.
+
+**Upgrade a single node.** A node that is its own scheduler's only
+builder (both roles, no `scheduler`, socket-activated) has no other
+builder to take new builds while it drains. There a reload, and so
+`nixos-rebuild switch`, starts the new generation at once instead: it
+takes over the sockets and the scheduler and becomes the unit's main
+process, and the old process finishes the builds it runs beside it and
+then exits (`event=handed_over`, later `event=predecessor_exited`, in
+the journal). New builds go to the new generation from the moment the
+reload returns; until the old one is done the node runs the builds of
+both, up to twice `max-jobs`. The unit's main process, the newest
+generation, neither stops nor idles out before every older one has
+exited, so that systemd does not end the unit under their builds; it
+watches each of them itself, so a generation that is no longer the main
+process exits once its own builds are over, whatever older ones still
+run. After a rollback to a daemon too old for that, the generation it
+took over from waits for the older ones instead. If the new generation cannot start, the
+reload fails and the old one serves on; one that hangs once it has the
+sockets is given up after 120 s. If it crashes after the takeover,
+systemd stops the unit and the old one's builds go with it. `stop` and
+`restart` still drain first and take no builds meanwhile. So does the
+first reload after an upgrade from a daemon without takeovers: its main
+process offers none, so the reload sends it SIGTERM as it did before.
 
 **Restart the scheduler.** This is safe at any time, see [How it
 works](#how-it-works). New builds wait until it is back, or until

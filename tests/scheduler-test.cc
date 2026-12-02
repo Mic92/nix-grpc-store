@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -14,10 +15,12 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <nix/util/error.hh>
 
+#include "client/executor.hh"
 #include "scheduler.hh"
 
 using namespace nixgrpc::sched;
@@ -84,7 +87,7 @@ auto hello(Core & shard, std::string_view addr, uint32_t jobs, const std::vector
         runs.emplace_back(drv, 7);
     }
     std::vector<Core::Superseded> ignored;
-    return shard.hello({.addr = addr, .systems = {"x"}, .features = std::move(features), .maxJobs = jobs, .running = std::move(runs)}, superseded != nullptr ? *superseded : ignored);
+    return shard.hello({.addr = addr, .systems = {"x"}, .features = std::move(features), .maxJobs = jobs, .running = std::move(runs)}, superseded != nullptr ? *superseded : ignored, 0);
 }
 
 // The drv's current assignment on `wid`.
@@ -173,7 +176,7 @@ void testWorkerGoneHolds()
         std::vector<Assign> out;
         placedOnW0(shard, out);
         std::vector<Core::Superseded> sup;
-        shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 1, .running = {{"a.drv", out[0].assignId}}}, sup);
+        shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 1, .running = {{"a.drv", out[0].assignId}}}, sup, 0);
         assert(!shard.expire(Core::holdMs, revokes) && shard.queued() == 0);
     }
     {
@@ -412,7 +415,7 @@ void testHelloAdoptsQueued()
     std::vector<Core::Superseded> sup;
     shard.want(1, {.drvPath = "q.drv", .inputs = {}, .system = "x86_64", .features = {}, .cpHintMs = 0}, 0);
     auto const wkr = shard.hello(
-        {.addr = "w", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {{"q.drv", 7}}}, sup);
+        {.addr = "w", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {{"q.drv", 7}}}, sup, 0);
     assert(sup.size() == 1 && sup.at(0).loser == noWorker);
     assert(shard.entry(sup.at(0).drv)->worker == wkr && shard.entry(sup.at(0).drv)->assignId == 7);
 }
@@ -425,10 +428,10 @@ void testPlaceabilityFlips()
     std::vector<DrvId> changed;
     auto const res = shard.want(1, {.drvPath = "k.drv", .inputs = {}, .system = "x86_64", .features = {"kvm"}, .cpHintMs = 0}, 0);
     shard.markUnplaceable(res.drv, true);
-    shard.hello({.addr = "plain", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+    shard.hello({.addr = "plain", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
     shard.placeabilityChanges(changed);
     assert(changed.empty());
-    auto const kvm = shard.hello({.addr = "kvm", .systems = {"x86_64"}, .features = {"kvm"}, .maxJobs = 1, .running = {}}, sup);
+    auto const kvm = shard.hello({.addr = "kvm", .systems = {"x86_64"}, .features = {"kvm"}, .maxJobs = 1, .running = {}}, sup, 0);
     shard.placeabilityChanges(changed);
     assert(changed.size() == 1 && !shard.entry(res.drv)->unplaceable);
     changed.clear();
@@ -444,7 +447,7 @@ void testGiveBack()
     Core shard;
     std::vector<Core::Superseded> sup;
     std::vector<Assign> out;
-    auto const first = shard.hello({.addr = "a", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+    auto const first = shard.hello({.addr = "a", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
     auto const res = shard.want(1, {.drvPath = "g.drv", .inputs = {}, .system = "x86_64", .features = {}, .cpHintMs = 0}, 0);
     shard.dispatch(out);
     assert(out.size() == 1 && out.at(0).worker == first);
@@ -453,7 +456,7 @@ void testGiveBack()
     shard.dispatch(out);
     assert(out.size() == 1 && out.at(0).worker == first); // sole worker
     out.clear();
-    auto const second = shard.hello({.addr = "b", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+    auto const second = shard.hello({.addr = "b", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
     shard.giveBack(lease(shard, first, "g.drv"), GaveBack::drv);
     shard.dispatch(out);
     assert(out.size() == 1 && out.at(0).worker == second);
@@ -527,7 +530,7 @@ void testCrossSystemPriority()
         Core shard;
         std::vector<Core::Superseded> sup;
         std::vector<Assign> out;
-        shard.hello({.addr = "w", .systems = {"x86_64", "i686"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+        shard.hello({.addr = "w", .systems = {"x86_64", "i686"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
         for (auto const * system : {"x86_64", "i686"}) {
             auto const hint = std::string_view(system) == urgent ? 1000.0 : 0.0;
             shard.want(1, {.drvPath = std::string(system) + ".drv", .inputs = {}, .system = system, .features = {}, .cpHintMs = hint}, 0);
@@ -542,8 +545,8 @@ void testSystems()
     Core shard;
     std::vector<Assign> out;
     std::vector<Core::Superseded> sup;
-    auto const arm = shard.hello({.addr = "arm", .systems = {"aarch64"}, .features = {}, .maxJobs = 2, .running = {}}, sup);
-    auto const both = shard.hello({.addr = "both", .systems = {"x86_64", "i686"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+    auto const arm = shard.hello({.addr = "arm", .systems = {"aarch64"}, .features = {}, .maxJobs = 2, .running = {}}, sup, 0);
+    auto const both = shard.hello({.addr = "both", .systems = {"x86_64", "i686"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
     shard.want(1, {.drvPath = "a.drv", .inputs = {}, .system = "i686", .features = {}, .cpHintMs = 0}, 0);
     shard.want(1, {.drvPath = "b.drv", .inputs = {}, .system = "aarch64", .features = {}, .cpHintMs = 0}, 0);
     shard.want(1, {.drvPath = "c.drv", .inputs = {}, .system = "x86_64", .features = {}, .cpHintMs = 0}, 0);
@@ -631,6 +634,27 @@ void testRunningFollowsTheWorker()
     shard.dispatch(out);
     assert(out.size() == 1 && shard.cancel(1, "a.drv") == w0);
     assert(stat().free == 0 && stat().running == 1);
+}
+
+// A build known only from a worker's Hello is held for a client to ask for
+// it, then revoked.
+void testHelloHoldsUnfollowed()
+{
+    const Core::WantInfo drv{.drvPath = "a.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0};
+    std::vector<Core::Superseded> sup;
+    for (bool const asked : {false, true}) {
+        Core shard;
+        auto const w0 =
+            shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 1, .running = {{"a.drv", 7}}}, sup, 10);
+        Revokes revokes;
+        shard.expire(Core::holdMs + 9, revokes);
+        assert(revokes.empty());
+        if (asked) {
+            shard.want(1, drv, 20);
+        }
+        shard.expire(Core::holdMs + 10, revokes);
+        assert((asked ? revokes.empty() : revokes == Revokes{{w0, "a.drv"}}));
+    }
 }
 
 // A client with a long queue does not keep a later one waiting behind it.
@@ -768,6 +792,68 @@ void testOwnersShareTheirPlace()
     assert(out.size() == 1 && shard.entry(out[0].drv)->drvPath == "5a");
 }
 
+// The client's executor and the scheduler, joined as the client's flush and
+// Dispatcher::onWant join them. The worker of the one build is gone and
+// every later call to it is refused. The job rests, and its next Want must
+// still come from a follower, or the scheduler does not hear the refusal
+// and answers with the held placement until the client gives up.
+void testARestingClientRefusesADeadWorker()
+{
+    namespace ex = nixgrpc::exec;
+    const Core::WantInfo drv{.drvPath = "a.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0};
+    constexpr ClientId client = 1;
+    Core shard;
+    std::vector<Assign> out;
+    ex::Executor exe({.threads = 1, .rescheduleRetries = ex::Executor::defaultRescheduleRetries, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    exe.connected();
+    auto const assigned = [&](WorkerId wid, uint64_t assignId) -> void {
+        exe.onAssigned(job, {.addr = shard.worker(wid).addr, .assignId = assignId, .system = {}});
+    };
+    auto const flush = [&] -> void {
+        auto part = exe.takeBatch();
+        for (size_t idx = 0; idx < part.cancels.size(); idx++) {
+            shard.cancel(client, drv.drvPath);
+        }
+        if (!part.cancels.empty()) {
+            part = exe.takeBatch();
+        }
+        for (auto const jid : part.wants) {
+            shard.refuse(client, drv.drvPath, exe.refused(jid));
+            if (auto const res = shard.want(client, drv, 0); res.assigned) {
+                assigned(res.assigned->first, res.assigned->second);
+                continue;
+            }
+            out.clear();
+            shard.dispatch(out);
+            for (auto const & asg : out) {
+                assigned(asg.worker, asg.assignId);
+            }
+        }
+    };
+    auto const w0 = hello(shard, "w0", 1);
+    flush();
+    auto run = exe.next();
+    assert(run && run->second.addr == "w0");
+    hello(shard, "w1", 1);
+    shard.workerGone(w0, 0); // its build is held for its return
+    auto now = ex::Clock::now();
+    // The first status is a stream that broke, every later one a refusal.
+    bool refused = false;
+    while (run && run->second.addr == "w0") {
+        exe.bounced(job, now, refused);
+        refused = true;
+        flush();
+        if (const auto * rest = std::get_if<ex::state::Resting>(&exe.at(job))) {
+            now = rest->until;
+            exe.reap(now, std::chrono::seconds(30));
+            flush();
+        }
+        run = exe.next();
+    }
+    assert(run && run->second.addr == "w1");
+}
+
 } // namespace
 // NOLINTEND(*-magic-numbers, *-avoid-unchecked-container-access, bugprone-unchecked-optional-access, readability-identifier-length)
 
@@ -786,6 +872,7 @@ try {
     testHelloSupersedes();
     testCancelAndClientGone();
     testRunningFollowsTheWorker();
+    testHelloHoldsUnfollowed();
     testDraining();
     testFeatures();
     testStuckFeatureSet();
@@ -800,6 +887,7 @@ try {
     testPlaceabilityFlips();
     testNoSlotsRunsNothing();
     testStaleDoneAndUnknown();
+    testARestingClientRefusesADeadWorker();
     return 0;
 } catch (std::exception & err) {
     std::cerr << err.what() << "\n";
