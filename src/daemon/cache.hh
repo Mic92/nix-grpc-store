@@ -26,7 +26,6 @@
 #include <nix/util/error.hh>
 #include <nix/util/serialise.hh>
 #include <nix/util/sync.hh>
-#include <nix/util/terminal.hh>
 
 #include "http.hh"
 #include "logfmt.hh"
@@ -160,7 +159,7 @@ public:
                 }
                 miss("no signature by a trusted key");
             } catch (nix::Error & err) {
-                miss(nix::filterANSIEscapes(err.info().msg.str(), true));
+                miss(err.info().msg.str());
             }
         }
         return std::nullopt;

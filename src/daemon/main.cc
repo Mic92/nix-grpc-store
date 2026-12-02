@@ -1702,7 +1702,12 @@ try {
     // Formatting or logging could itself throw and escape main; use plain
     // C stdio which cannot.
     static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
-    static_cast<void>(std::fputs(err.what(), stderr));
+    try {
+        // nix colours its messages; the journal wants plain text.
+        static_cast<void>(std::fputs(nix::filterANSIEscapes(err.what(), true).c_str(), stderr));
+    } catch (...) {
+        static_cast<void>(std::fputs(err.what(), stderr));
+    }
     static_cast<void>(std::fputc('\n', stderr));
     return 1;
 }
