@@ -5,12 +5,16 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
+
+#include <sys/statvfs.h>
 
 #include <nix/store/store-api.hh>
 #include <nix/store/store-open.hh>
@@ -67,6 +71,31 @@ public:
         // nix colours parts of its messages, in the middle of a phrase too.
         auto const what = nix::filterANSIEscapes(err.what(), true);
         return std::ranges::any_of(cannotOpen, [&](std::string_view needle) -> bool { return what.contains(needle); });
+    }
+
+    // The error means this node's disk is full. The nix-daemon sends its
+    // errors as text, so the words of ENOSPC or EDQUOT are all there is to go by.
+    static auto outOfSpace(const std::exception & err) -> bool
+    {
+        std::string_view const what = err.what();
+        // NOLINTBEGIN(misc-include-cleaner): EDQUOT is POSIX, <cerrno> has it.
+        return what.contains(std::system_category().message(ENOSPC))
+               || what.contains(std::system_category().message(EDQUOT));
+        // NOLINTEND(misc-include-cleaner)
+    }
+
+    // The filesystem takes no new file. One that counts no files (btrfs, a
+    // tmpfs without a limit) reports none free and has no limit on them.
+    static auto outOfInodes(const struct statvfs & vfs) -> bool
+    {
+        return vfs.f_files > 0 && vfs.f_favail == 0;
+    }
+
+    // The filesystem has no room for `need` more bytes, as an unprivileged
+    // user sees it. One that counts no blocks has no limit.
+    static auto tooSmallFor(const struct statvfs & vfs, uint64_t need) -> bool
+    {
+        return vfs.f_blocks > 0 && need >= static_cast<uint64_t>(vfs.f_bavail) * vfs.f_frsize;
     }
 
     // A restarted nix-daemon leaves the pool full of dead connections that
