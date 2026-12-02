@@ -57,6 +57,9 @@ stdenv.mkDerivation {
         ../../fuzz
         ../../tests/.clang-tidy
         ../../tests/farm-mock.py
+        ../../tests/load-plugin.hh
+        ../../tests/query-missing-test.py
+        ../../tests/query-missing-client.cc
         ../../tests/farm-client-test.cc
         ../../tests/farm-sim-test.cc
         ../../tests/farm-client-test.sh
@@ -73,6 +76,7 @@ stdenv.mkDerivation {
         ../../tests/tunnel-test.cc
         ../../tests/builder-test.cc
         ../../tests/local-store-test.cc
+        ../../tests/session-roots-test.cc
         ../../tests/plugin-loader-test.cc
         ../../tests/upload-claims-test.cc
         ../../tests/top-down-test.cc
@@ -86,6 +90,11 @@ stdenv.mkDerivation {
         ../../tests/http-test.cc
         ../../tests/dispatcher-bench.cc
         ../../tests/scheduler-grpc-bench.cc
+        ../../tests/testdaemon.py
+        ../../tests/startup-line-test.py
+        ../../tests/keepalive-test.py
+        ../../tests/plugin-client.cc
+        ../../tests/listen-test.py
       ]
     );
   };
