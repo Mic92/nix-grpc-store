@@ -843,18 +843,17 @@ public:
     };
 
     // Second caller for a drv that already builds here: wait for its result.
+    // Its admission counts it in shared.attached until the call ends.
     static auto attach(const Caller & caller, nixgrpc::Expected::Shared & shared) -> std::optional<std::string>
     {
         const auto & log = caller.log;
         log({.text = "attached to the build already running on this worker"});
-        shared.attached++;
         auto const completed = nixgrpc::followSpill(
             shared.spill, shared.mutex, shared.cv, shared.finished, nixgrpc::cancelPoll,
             [&] -> bool { return caller.gone() || stopSignal >= nixgrpc::kCancelBuilds; },
             [&](nixgrpc::SpillKind kind, std::string_view text) -> void {
                 log({.kind = static_cast<nixgrpc::BuildEvent::Kind>(kind), .text = std::string(text)});
             });
-        shared.attached--;
         if (!completed) {
             return std::nullopt;
         }

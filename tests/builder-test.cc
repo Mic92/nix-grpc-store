@@ -109,6 +109,27 @@ auto aRevokeOnceUncalledMarksAKeptBuild() -> bool
     return !shared.revoked && shared.revokeOnceUncalled && !shared.uncalled(false) && shared.uncalled(true);
 }
 
+// A call that attaches waits for the build from the moment it is admitted,
+// before it gets to wait: a build revoked once uncalled whose owner's caller
+// is gone must not end in between. Once the attached call is over, it ends.
+auto anAttachedCallKeepsARevokedBuildFromItsAdmission() -> bool
+{
+    nixgrpc::Metrics metrics{""};
+    Builder builder({.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 1}, metrics);
+    builder.onExpect(expectOf(1));
+    auto const owner = builder.admit("a.drv");
+    if (!owner) {
+        return false;
+    }
+    builder.onRevoke(revokeOf(true));
+    auto attacher = builder.admit("a.drv");
+    if (!attacher || !attacher->attach || owner->shared->uncalled(true)) {
+        return false;
+    }
+    attacher.reset();
+    return owner->shared->uncalled(true);
+}
+
 // The owner's cancel poll that ends such a build uncalled marks it so.
 auto anEndUncalledIsMarked() -> bool
 {
@@ -160,6 +181,10 @@ auto run() -> int
 {
     if (!aRevokeOnceUncalledMarksAKeptBuild()) {
         std::println("FAIL a revoke once uncalled does not mark a kept build to end once uncalled");
+        return EXIT_FAILURE;
+    }
+    if (!anAttachedCallKeepsARevokedBuildFromItsAdmission()) {
+        std::println("FAIL an attached call does not keep a build revoked once uncalled from its admission");
         return EXIT_FAILURE;
     }
     if (!anEndUncalledIsMarked()) {

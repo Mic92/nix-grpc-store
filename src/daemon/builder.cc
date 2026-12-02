@@ -123,7 +123,11 @@ auto Builder::admit(const std::string & drvPath) -> std::optional<Admission>
         return std::nullopt;
     }
     auto & ent = found->second;
-    Admission adm{.shared = ent.shared, .assignId = ent.assignId, .attach = ent.running};
+    Admission adm{
+        .shared = ent.shared,
+        .assignId = ent.assignId,
+        .attach = ent.running,
+        .waiting = ent.running ? Expected::Waiting(ent.shared) : Expected::Waiting()};
     ent.claimed = true;
     ent.running = true;
     ent.shared->kept = true;
