@@ -285,7 +285,8 @@ Detached::Detached()
         verdictPipe.writeSide.close();
         ::waitpid(child, nullptr, 0);
         static_cast<void>(::write(reloadPipe.writeSide.get(), &byte, 1));
-        ::_exit(::read(verdictPipe.readSide.get(), &byte, 1) == 1 ? EXIT_SUCCESS : EXIT_FAILURE);
+        auto const len = ::read(verdictPipe.readSide.get(), &byte, 1);
+        ::_exit(len == 1 && byte == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
     }
     // Only the control process may hold the write side of `reload`.
     reloadPipe.writeSide.close();
@@ -304,10 +305,11 @@ void Detached::ensureReloadWaits() const
     readable(-1, std::chrono::milliseconds(0), reload.get());
 }
 
-void Detached::report()
+void Detached::report(bool succeeded)
 {
-    char const byte = 0;
+    char const byte = succeeded ? 0 : 1;
     static_cast<void>(::write(verdict.get(), &byte, 1));
+    verdict.close();
 }
 
 } // namespace nixgrpc::takeover

@@ -7,7 +7,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <string>
 
@@ -280,14 +282,36 @@ void noTakeoverFromAnImpostor()
     assert(exitStatus(impostor) == 0);
 }
 
-// What a unit's ExecReload sees of a daemon that ends without a report.
-void theReloadFailsIfTheDaemonReportsNothing()
+// How many descriptors this process has open.
+auto openFds() -> std::ptrdiff_t
 {
-    auto const reload = spawn([] -> bool {
-        Detached const detached; // returns in the daemon only
-        ::_exit(0);
+    return std::distance(std::filesystem::directory_iterator("/proc/self/fd"), std::filesystem::directory_iterator{});
+}
+
+// What a unit's ExecReload sees: the status the daemon reports, failure
+// without a report. Once it has reported, the daemon holds no end of the
+// verdict pipe ('c'), which its later children would inherit.
+void theReloadExitsWithTheChildsVerdict()
+{
+    for (bool const succeeded : {true, false}) {
+        nix::Pipe closed;
+        closed.create();
+        auto const reload = spawn([&closed, succeeded] -> bool {
+            Detached detached; // returns in the daemon only
+            auto const before = openFds();
+            detached.report(succeeded);
+            auto const after = openFds();
+            assert(::write(closed.writeSide.get(), before - after == 1 ? "c" : "o", 1) == 1);
+            ::_exit(0);
+        });
+        assert(exitStatus(reload) == (succeeded ? 0 : 1));
+        assert(said(closed.readSide.get()) == "c");
+    }
+    auto const crashed = spawn([] -> bool {
+        Detached const detached;
+        ::_exit(0); // without a report
     });
-    assert(exitStatus(reload) == 1);
+    assert(exitStatus(crashed) == 1);
 }
 
 // A daemon whose reload systemd gave up on, and killed, does not take over.
@@ -311,7 +335,7 @@ void aDaemonWhoseReloadWasKilledGivesUp()
             } catch (nix::Error &) {
                 assert(::write(verdict.writeSide.get(), "g", 1) == 1);
             }
-            detached.report();
+            detached.report(true);
             ::_exit(0);
         });
         // The daemon is there before its reload goes.
@@ -380,7 +404,7 @@ void theDaemonIsTheManagersChild()
         Detached detached;
         std::array<pid_t, 2> const ours{::getpid(), ::getppid()};
         assert(::write(pids.writeSide.get(), ours.data(), sizeof(ours)) == sizeof(ours));
-        detached.report();
+        detached.report(true);
         ::_exit(0);
     });
     std::array<pid_t, 2> theirs{};
@@ -524,7 +548,7 @@ auto main() -> int
     aRejectedSuccessorDoesNotTakeOver();
     noTakeoverFromAProcessThatOffersNone();
     noTakeoverFromAnImpostor();
-    theReloadFailsIfTheDaemonReportsNothing();
+    theReloadExitsWithTheChildsVerdict();
     aDaemonWhoseReloadWasKilledGivesUp();
     theWaitForTheSocketsEndsWithTheReload();
     theDaemonIsTheManagersChild();
