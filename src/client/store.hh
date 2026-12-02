@@ -554,6 +554,15 @@ private:
     std::mutex prefetchMutex;
     PathInfoMap prefetchedInfos;
 
+    /* The paths topoSortPaths()'s QueryPathInfos left out: this thread's
+       queryPathInfoUncached() answers them as absent while Nix's sort runs.
+       No other thread or store, and no lookup after the sort, reads them. */
+    struct SortAbsent {
+      const GrpcStore * store;
+      const StorePathSet * paths;
+    };
+    static inline thread_local SortAbsent sortAbsent{};
+
     auto queryPathInfosNative(const StorePathSet &paths) -> PathInfoMap;
 
 public:
