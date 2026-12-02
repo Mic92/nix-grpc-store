@@ -277,15 +277,19 @@ private:
                                const Metadata & headers) -> StorePathSet;
 
 public:
+    // While queryMissing runs Nix's walk, answers it from the validity
+    // asked ahead (walkMissingAskedAhead).
     auto queryValidPaths(const StorePathSet & paths, SubstituteFlag maybeSubstitute)
-        -> StorePathSet override {
-      return queryValidPathsRouted(paths, maybeSubstitute, {});
-    }
+        -> StorePathSet override;
 
-    // RemoteStore would tunnel this. One RPC, with a fallback to the
-    // client-side walk for servers without QueryMissing.
-    auto queryMissing(const std::vector<DerivedPath> & targets)
+    // RemoteStore would tunnel this. One RPC; with an evaluation store,
+    // Nix's walk (walkMissingAskedAhead).
+#if NIX_COMPAT_HAS_QUERY_MISSING_EVAL_STORE
+    auto queryMissing(const std::vector<DerivedPath> & targets, Store * evalStore = nullptr)
         -> MissingPaths override;
+#else
+    auto queryMissing(const std::vector<DerivedPath> & targets) -> MissingPaths override;
+#endif
 
     // RemoteStore would tunnel this, which only trusted callers may. Nothing
     // reads more than membership from it, so QueryMissing answers it.
@@ -296,10 +300,14 @@ public:
     // RemoteStore would tunnel this even with an eval store at hand.
     auto queryPartialDerivationOutputMap(const StorePath & path, Store * evalStore)
         -> std::map<std::string, std::optional<StorePath>> override {
-      if (evalStore != nullptr && evalStore != this) {
-        return evalStore->queryStaticPartialDerivationOutputMap(path);
+      if ((evalStore == nullptr || evalStore == this) && isTrustedClient() == Trusted) {
+        return RemoteStore::queryPartialDerivationOutputMap(path, nullptr);
       }
-      return RemoteStore::queryPartialDerivationOutputMap(path, nullptr);
+      // Store's answer names every output of the derivation, with the path
+      // its realisation gives or none; a local evaluation store's static map
+      // leaves out floating ones, which reads as nothing to build.
+      // NOLINTNEXTLINE(bugprone-parent-virtual-call)
+      return Store::queryPartialDerivationOutputMap(path, evalStore);
     }
 
     auto isValidPathUncached(const StorePath & path) -> bool override {
@@ -553,6 +561,30 @@ private:
        instead of one round trip per path. */
     std::mutex prefetchMutex;
     PathInfoMap prefetchedInfos;
+
+    /* The paths topoSortPaths()'s QueryPathInfos left out: this thread's
+       queryPathInfoUncached() answers them as absent while Nix's sort runs.
+       No other thread or store, and no lookup after the sort, reads them. */
+    struct SortAbsent {
+      const GrpcStore * store;
+      const StorePathSet * paths;
+    };
+    static inline thread_local SortAbsent sortAbsent{};
+
+    /* Validity asked in batches while queryMissing() runs Nix's walk, at
+       the walk's first question to this store, and read by
+       queryValidPaths() so the walk needs no round trip of its own per
+       path or per level. Nix's walk runs on the thread that calls it, so
+       the answers are this thread's, for this store, and only while that
+       queryMissing() runs: no other caller or walk sees them. */
+    struct AskedAhead {
+      const GrpcStore * store;
+      const std::map<StorePath, bool> * valid;
+      std::function<void()> * ask;
+    };
+    static inline thread_local AskedAhead askedAhead{};
+    void askAhead(const std::vector<DerivedPath> & targets, Store & evalStore, std::map<StorePath, bool> & valid);
+    auto walkMissingAskedAhead(const std::vector<DerivedPath> & targets, Store & evalStore) -> MissingPaths;
 
     auto queryPathInfosNative(const StorePathSet &paths) -> PathInfoMap;
 
