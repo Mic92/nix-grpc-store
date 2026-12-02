@@ -1,9 +1,11 @@
 #pragma once
 // Prometheus metrics, served on --metrics-listen.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -100,7 +102,7 @@ class Metrics
     prometheus::Family<prometheus::Gauge> * schedSystemFam =
         &prometheus::BuildGauge()
              .Name("nix_grpc_sched_system")
-             .Help("Scheduler state per system and feature set: queued, unplaceable, running, slots, free")
+             .Help("Scheduler state per system and feature set: queued, unplaceable, running, slots, free, lingering")
              .Register(*registry);
     // Touched on every scheduler message; Family::Add hashes the label map each time.
     prometheus::Gauge * schedQueuedGauge = &sched->Add({{"kind", "queued"}});
@@ -300,6 +302,24 @@ public:
     void schedSystemRemove(prometheus::Gauge * gauge) const
     {
         schedSystemFam->Remove(gauge);
+    }
+    // The nix_grpc_sched_system series with these labels, if exported.
+    [[nodiscard]] auto schedSystemNow(std::string_view system, std::string_view features, std::string_view kind) const
+        -> std::optional<double>
+    {
+        for (const auto & family : schedSystemFam->Collect()) {
+            for (const auto & metric : family.metric) {
+                auto const has = [&](std::string_view name, std::string_view value) -> bool {
+                    return std::ranges::any_of(metric.label, [&](const prometheus::ClientMetric::Label & label) -> bool {
+                        return label.name == name && label.value == value;
+                    });
+                };
+                if (has("system", system) && has("features", features) && has("kind", kind)) {
+                    return metric.gauge.value;
+                }
+            }
+        }
+        return std::nullopt;
     }
 
     void schedClients(int delta) const
