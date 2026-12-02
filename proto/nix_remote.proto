@@ -173,6 +173,10 @@ message Want {
   // The assignment this client got for the drv and whose worker would not
   // serve it. The scheduler places the drv on another worker.
   uint64 refused = 11;
+  // `refused` as clients and schedulers of a downstream fork name it.
+  // Clients send both, so that such schedulers read it too. Removing this
+  // field later leaves `reserved 8;`.
+  uint64 bounced_assign_id = 8;
 }
 
 message Cancel {
