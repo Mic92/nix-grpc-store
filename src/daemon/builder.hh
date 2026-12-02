@@ -45,7 +45,10 @@ struct Expected
         std::mutex mutex;
         std::condition_variable cv;
         std::atomic<bool> revoked{false}; // scheduler moved the drv to a worker further along
-        std::atomic<unsigned> attached{0};  // callers waiting in attach(); the build outlives its first caller for them
+        // Calls attached to it, counted from their admission (Builder::admit,
+        // under the builder's lock) to their end (Waiting): the build outlives
+        // its first caller for them.
+        std::atomic<unsigned> attached{0};
         // A caller came for it: a call that broke may come back, and only
         // a Revoke says that none will, also for a client that does not
         // cancel at the scheduler.
@@ -87,6 +90,43 @@ struct Expected
         }
     };
 
+    // An attached call counted in Shared::attached until it ends.
+    class Waiting
+    {
+    public:
+        Waiting() = default;
+        explicit Waiting(std::shared_ptr<Shared> shared)
+            : shared_(std::move(shared))
+        {
+            shared_->attached++;
+        }
+        Waiting(const Waiting &) = delete;
+        auto operator=(const Waiting &) -> Waiting & = delete;
+        Waiting(Waiting && other) noexcept
+            : shared_(std::exchange(other.shared_, nullptr))
+        {
+        }
+        auto operator=(Waiting && other) noexcept -> Waiting &
+        {
+            if (this != &other) {
+                release();
+                shared_ = std::exchange(other.shared_, nullptr);
+            }
+            return *this;
+        }
+        ~Waiting() { release(); }
+
+    private:
+        void release()
+        {
+            if (shared_) {
+                shared_->attached--;
+                shared_.reset();
+            }
+        }
+        std::shared_ptr<Shared> shared_;
+    };
+
     std::shared_ptr<Shared> shared = std::make_shared<Shared>();
 };
 
@@ -120,6 +160,8 @@ public:
         std::shared_ptr<Expected::Shared> shared;
         uint64_t assignId = 0;
         bool attach = false;
+        // An attaching call waits from here on, counted before it can.
+        Expected::Waiting waiting;
     };
 
     // Any BuildDerivation for the drv, also one answered NOT_FOUND.
