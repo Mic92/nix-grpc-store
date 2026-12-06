@@ -955,11 +955,10 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
         missed(WORKER1) > missed1 && missed(WORKER2) > missed2,
         "not both users missed {input}"
     );
-    // Each miss named the input: the cache lost it.
-    assert_eq!(
-        (lost(WORKER1) - lost1, lost(WORKER2) - lost2),
-        (missed(WORKER1) - missed1, missed(WORKER2) - missed2),
-        "a miss of {input} was not counted as lost"
+    // Not each miss: the other worker may probe after the input is back.
+    assert!(
+        lost(WORKER1) > lost1 || lost(WORKER2) > lost2,
+        "no miss of {input} was counted as lost"
     );
 }
 
@@ -1103,6 +1102,7 @@ fn a_root_niks3_dropped_after_planning_is_given_back_not_rebuilt() {
     );
     let count = |kind| events(WORKER1, kind);
     let (lost0, missed0) = (count("input_lost"), count("input_not_substitutable"));
+    assert!(building().contains(&WORKER1), "the slow build ended before the input was gone");
     release_slow();
     wait_unit_done(&format!("{slow} {job}"), 240);
     let out = query(CLIENT, &["journalctl", "-u", job, "-o", "cat", "--no-pager"]);
@@ -1211,7 +1211,7 @@ fn an_input_fetch_that_fails_is_given_back_not_rebuilt() {
     let mut last = String::new();
     retry(150, "the build gets the input again", || {
         let o = build_dep_job(&store, tag, r#"["vip"]"#, 120);
-        last = o.stderr;
+        last += &o.stderr;
         o.code == 0
     });
     assert!(!last.contains("farm lacks"), "{last}");

@@ -56,14 +56,33 @@ class Http(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def text(self, code: int, body: bytes = b"", location: str = "") -> None:
+        self.send_response(code)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     def do_GET(self) -> None:
+        key = self.path[1:]
         if self.path == "/api/cache-config":
             self.reply(200, {})
         elif self.path == "/_mock/log":
             with S.lock:
                 self.reply(200, S.log)
+        elif self.path.startswith("/redirect/"):
+            self.text(302, location=self.path.removeprefix("/redirect"))
+        elif key in S.pushed:
+            self.text(200, f"URL: nar/{key.removesuffix('.narinfo')}.nar\n".encode())
+        # The bucket lost the NAR of a path whose hash part says so.
+        elif self.path.startswith("/nar/") and "lost" not in self.path:
+            self.text(200)
         else:
-            self.reply(404)
+            self.text(404)
+
+    do_HEAD = do_GET
 
     def do_POST(self) -> None:
         auth = self.headers.get("Authorization", "")

@@ -49,7 +49,8 @@ class Cache
             : client(cfg)
             , push(cfg.pushArgv)
             , verifyingPush(withVerify(cfg.pushArgv))
-            , cacheUrl(cfg.cacheUrl)
+            // A substituter URL may carry ?parameters.
+            , cacheUrl(cfg.cacheUrl.substr(0, cfg.cacheUrl.find('?')))
         {
             while (cacheUrl.ends_with('/')) {
                 cacheUrl.pop_back();
@@ -148,6 +149,7 @@ public:
             return false;
         }
         http::Call narinfo(cacheUrl + "/" + key, "", std::nullopt);
+        narinfo.opt(CURLOPT_FOLLOWLOCATION, 1L);
         auto const status = narinfo.perform();
         if (status == notFound) {
             return true;
@@ -161,6 +163,7 @@ public:
             if (field.starts_with(urlField)) {
                 http::Call nar(cacheUrl + "/" + std::string(field.substr(urlField.size())), "", std::nullopt);
                 nar.opt(CURLOPT_NOBODY, 1L);
+                nar.opt(CURLOPT_FOLLOWLOCATION, 1L);
                 return nar.perform() == notFound;
             }
         }
