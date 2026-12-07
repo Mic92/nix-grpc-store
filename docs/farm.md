@@ -53,6 +53,12 @@ What happens on a build:
 4. A second client that wants a derivation that is already building
    attaches to the running build.
 
+When a builder fails to fetch an input, the client rebuilds that input
+and retries the build. With niks3 and `--niks3-cache-url` this only
+happens if the cache has lost the input: niks3 lists it, but its narinfo
+or NAR returns 404. After any other fetch failure the client asks the
+scheduler for another builder, up to `reschedule-retries` times.
+
 The balancer (envoy) routes these requests. Scheduler traffic goes to
 the active scheduler. Each build goes to the builder the scheduler
 picked for it. Everything else (uploads, queries, downloads) is spread
@@ -371,6 +377,10 @@ remaining builds are killed and their clients are sent to another
 worker. A second SIGTERM cancels the builds immediately. `nixos-rebuild
 switch` only signals the worker, and the next connection starts the new
 generation.
+
+**Upgrade the module or the chart.** Both now pass `--niks3-cache-url`
+to the daemon. An older `nix-grpc-daemon` does not know the flag and
+exits, so upgrade the package together with the module or chart.
 
 **Restart the scheduler.** This is safe at any time, see [How it
 works](#how-it-works). New builds wait until it is back, or until
