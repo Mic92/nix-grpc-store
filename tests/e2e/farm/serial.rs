@@ -1209,13 +1209,11 @@ fn an_input_fetch_that_fails_is_given_back_not_rebuilt() {
     assert!(holders(&inp).is_empty(), "{:?}", holders(&inp));
     // Without the reset worker1 gets the input, no build of it needed: on a
     // connection of its own while the ones that failed still shun the cache.
-    let mut last = String::new();
     retry(150, "the build gets the input again", || {
         let o = build_dep_job(&store, tag, r#"["vip"]"#, 120);
-        last = o.stderr;
+        assert!(!o.stderr.contains("farm lacks"), "{}", o.stderr);
         o.code == 0
     });
-    assert!(!last.contains("farm lacks"), "{last}");
     assert_eq!(holders(&inp), [WORKER1]);
     // nix shuns a cache for 60 s on a connection a download from it failed
     // on, and worker1's daemon keeps those connections: their queries fail
