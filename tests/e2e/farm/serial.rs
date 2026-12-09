@@ -517,6 +517,22 @@ fn a_finished_build_is_published_after_its_client_left() {
     wait_until_succeeds(CLIENT, &query, 120);
 }
 
+/// Uploads a new path straight to `w`, so that it publishes. Bounded below
+/// run_t's limit: it runs from guards, where a panic would abort.
+fn republish(w: Node) {
+    let _ = run_t(
+        CLIENT,
+        &[
+            "sh",
+            "-c",
+            r#"date +%s%N > /tmp/republish && timeout 100 nix copy --no-check-sigs --to "$1" "$(nix-store --add /tmp/republish)""#,
+            "sh",
+            &direct(w),
+        ],
+        120,
+    );
+}
+
 /// When niks3 can't take a build's outputs, the build fails with the upload
 /// error instead of being rebuilt on the other worker.
 #[test]
@@ -541,6 +557,11 @@ fn a_failed_upload_fails_the_build_instead_of_rebuilding_it() {
     impl Drop for Unblock {
         fn drop(&mut self) {
             block("-D");
+            // A worker whose publish failed is kept out of the way until
+            // one works there again.
+            for w in WORKERS {
+                republish(w);
+            }
         }
     }
     spawn_build("pubdown", "pubdown");
@@ -556,6 +577,146 @@ fn a_failed_upload_fails_the_build_instead_of_rebuilding_it() {
     assert!(log.contains("publish failed"), "{log}");
     assert_eq!(built() - before, 1, "{log}");
     assert_eq!(failed() - failed_before, 1, "{log}");
+}
+
+/// Empties `broken`'s niks3 token and fails an upload there, until the
+/// scheduler and the balancer keep it out of the way. Dropping the result
+/// restores the token and republishes.
+fn stop_publishing(broken: Node) -> Restore {
+    let sys = system();
+    let token = succeed(broken, &["sh", "-c", "ls /nix/store/*-niks3-token"])
+        .trim()
+        .to_string();
+    succeed(
+        broken,
+        &[
+            "sh",
+            "-c",
+            // The next push starts afresh and reads it. pushFlags come
+            // between `push` and `--stdin`; the daemon's own command line
+            // names `niks3 push` but not `--stdin`.
+            r#": > /tmp/empty-token && mount --bind /tmp/empty-token "$1" && { pkill -f 'push .*--[s]tdin' || true; }"#,
+            "sh",
+            &token,
+        ],
+    );
+    // Later tests need the token and the builder back, also when this one
+    // fails: an upload that publishes brings it back.
+    let mounted = Restore(broken, token);
+    let path = succeed(CLIENT, &["sh", "-c", "echo nopub > /tmp/nopub && nix-store --add /tmp/nopub"])
+        .trim()
+        .to_string();
+    let failing = || journal_count(leader(), UNIT, "event=publish_failing");
+    let before = failing();
+    // The client retries a failed publish for as long as it is let.
+    let o = run_t(
+        CLIENT,
+        &["timeout", "30", "nix", "copy", "--no-check-sigs", "--to", &direct(broken), &path],
+        60,
+    );
+    assert_ne!(o.code, 0, "{}", o.combined());
+    retry(60, "the scheduler hears that the builder cannot publish", || failing() > before);
+    retry(60, "the balancer sends the builder nothing", || !members(&sys).contains(&broken));
+    mounted
+}
+
+struct Restore(Node, String);
+
+impl Restore {
+    /// Gives the builder its token back, telling it nothing.
+    fn unmount(&self) {
+        succeed(self.0, &["umount", &self.1]);
+    }
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let _ = run_t(self.0, &["sh", "-c", r#"! mountpoint -q "$1" || umount "$1""#, "sh", &self.1], 30);
+        republish(self.0);
+    }
+}
+
+/// Builds one derivation through the balancer. A client that builds several
+/// in a row asks for the next while the builder's Done for the one before
+/// may still be on its way to the scheduler.
+fn build_alone(tag: &str) {
+    succeed(
+        CLIENT,
+        &["nix", "build", "--no-link", "--store", &envoy(), "--eval-store", "auto", "-f", &expr("DEP"), "input", "--argstr", "tag", tag],
+    );
+}
+
+/// A builder whose publishes fail, here for an empty niks3 token, gets
+/// builds only while no other has a slot, and nothing else from the
+/// balancer, until a publish works there again.
+#[test]
+fn a_builder_that_cannot_publish_gets_no_work_while_another_can_take_it() {
+    farm_ready();
+    let sys = system();
+    let broken = standby();
+    let mounted = stop_publishing(broken);
+    let built = || events(broken, "built");
+    let built_before = built();
+    build_alone("nopub");
+    drop(mounted);
+    assert_eq!(built() - built_before, 0, "the build went to the builder that cannot publish");
+    wait_members(&sys, &WORKERS);
+    retry(60, "scheduler settled", settled);
+}
+
+/// Only a publish tells a builder that publishing works again, and it gets
+/// no build while the other one has a slot: under low load it stays out of
+/// the way, however long. Once the other is full, the next build goes to it,
+/// and its publish brings it back.
+#[test]
+fn a_builder_that_can_publish_again_gets_a_build_once_the_other_is_full() {
+    farm_ready();
+    let sys = system();
+    let broken = standby();
+    let other = leader();
+    let mounted = stop_publishing(broken);
+    mounted.unmount();
+    // A query for a path the builder lacks publishes nothing: it is no news.
+    let absent = succeed(CLIENT, &["sh", "-c", "echo absent > /tmp/absent && nix-store --add /tmp/absent"]);
+    let asked = run_t(CLIENT, &["nix-store", "--store", &direct(broken), "--check-validity", absent.trim()], 60);
+    assert!(asked.combined().contains("is not valid"), "{}", asked.combined());
+    // The scheduler takes a builder's messages in order: once it has heard of
+    // the full disk, it has heard all that the query made the builder say.
+    let counted = || gauge_sum(other, r#"kind="slots""#);
+    let all = counted();
+    let avail = succeed(broken, &["df", "--output=avail", "-B1", "/nix/store"]);
+    let avail: u64 = avail.lines().last().unwrap().trim().parse().unwrap();
+    succeed(broken, &["fallocate", "-l", &(avail - 100 * 1024 * 1024).to_string(), "/nix/.rw-store/fill"]);
+    retry(30, "the scheduler hears of the full disk", || counted() < all);
+    succeed(broken, &["rm", "/nix/.rw-store/fill"]);
+    retry(30, "the scheduler counts the builder's slots again", || counted() == all);
+    let built = || events(broken, "built");
+    let built_before = built();
+    // The scheduler counts a Done when it takes it, before it takes the next
+    // request: each build is asked for once the other has its slot back.
+    let done = || events(other, "done_BUILT");
+    for i in 0..3 {
+        let before = done();
+        build_alone(&format!("idle{i}"));
+        retry(30, "the scheduler takes the builder's Done", || done() > before);
+    }
+    assert_eq!(built() - built_before, 0, "a build went to the builder while the other had a slot");
+    assert!(!members(&sys).contains(&broken), "the builder is back without a publish");
+    let slots = gauge(other, "nix_grpc_build_slots");
+    let tags = (0..=slots).map(|i| format!("\"full{i}\"")).collect::<Vec<_>>().join(" ");
+    let burst = format!("map (tag: import {} {{ inherit tag; }}) [ {tags} ]", expr("SLOW"));
+    succeed(
+        CLIENT,
+        &["systemd-run", "--unit", "full", "nix", "build", "--store", &envoy(), "--eval-store", "auto", "--impure", "--expr", &burst],
+    );
+    retry(90, "the builder takes the build the other has no slot for", || building().contains(&broken));
+    release_slow();
+    wait_unit_done("full", 120);
+    assert_unit_success("full");
+    assert_eq!(built() - built_before, 1);
+    retry(60, "its publish brings the builder back", || members(&sys).contains(&broken));
+    drop(mounted);
+    retry(60, "scheduler settled", settled);
 }
 
 #[test]

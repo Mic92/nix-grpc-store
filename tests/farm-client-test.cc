@@ -171,6 +171,23 @@ void testCache(Suite & tst, const std::string & base, const std::string & mock)
     auto const have = cache.holds({"aaaa.narinfo", "bbbb.narinfo", "cccc.narinfo"});
     tst.check(have == std::unordered_set<std::string>{"aaaa.narinfo", "bbbb.narinfo"}, "published paths are held");
     tst.check(cache.holds({}).empty(), "empty query, no request");
+
+    // What a builder tells the scheduler of its publishes.
+    std::string said;
+    cache.onPublished([&](bool works) -> void { said += works ? "worked " : "failed "; });
+    auto const fails = [&](const char * path, const nixgrpc::Cancelled & cancelled) -> bool {
+        try {
+            cache.publish({path}, cancelled);
+        } catch (nix::Error &) {
+            return true;
+        }
+        return false;
+    };
+    cache.publish({});
+    tst.check(said.empty(), "nothing to push, nothing said");
+    tst.check(!fails("/nix/store/cccc-baz", nixgrpc::never) && said == "worked ", "a push that worked is said");
+    tst.check(fails("/nix/store/hang", [] -> bool { return true; }) && said == "worked ", "a wait given up says nothing");
+    tst.check(fails("/nix/store/fail", nixgrpc::never) && said == "worked failed ", "a push that failed is said");
 }
 
 } // namespace

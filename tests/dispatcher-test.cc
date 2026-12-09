@@ -8,6 +8,9 @@
 #include <string>
 #include <vector>
 
+#include <google/protobuf/unknown_field_set.h>
+
+#include "builder.hh"
 #include "dispatcher.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
@@ -201,6 +204,105 @@ void aFailingWorkerIsRested()
     farm.disp.workerGone(sick.conn);
 }
 
+// A builder whose last publish failed says so in its Hello and, when that
+// changes, in a Load. Until one works again it gets a build only while no
+// other worker has a slot, and the balancer gets it as draining.
+void aBuilderThatCannotPublishIsKeptOutOfTheWay()
+{
+    Farm farm;
+    Session broken;
+    Session other;
+    constexpr uint32_t more = 4; // so it would be picked first
+    nixgrpc::Builder builder({.advertise = "w:1", .systems = {"x"}, .features = {}, .maxJobs = more}, farm.metrics);
+    std::vector<bool> told;
+    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
+        if (msg.has_load()) {
+            told.push_back(msg.load().publish_failing());
+        }
+        nix::remote::WorkerMsgs msgs;
+        *msgs.add_msgs() = msg;
+        farm.disp.workerMsgs(broken.conn, msgs);
+        return true;
+    });
+    auto const left = [&] -> bool { return farm.disp.membership()->at("x").front().draining; };
+
+    builder.published(false);
+    builder.greet();
+    farm.hello(other.conn, "w:2");
+    assert(told.empty() && left());
+    farm.want("a.drv");
+    // A Load for the drain says that publishing still fails.
+    builder.setUnavailable(nixgrpc::Builder::Unavailable::lowDisk, true);
+    builder.setUnavailable(nixgrpc::Builder::Unavailable::lowDisk, false);
+    assert((told == std::vector<bool>{true, true}));
+    farm.want("b.drv");
+    farm.want("c.drv");
+    assert((farm.sentTo == std::vector<std::string>{"w:2", "w:2", "w:1"})); // w:2 was full
+
+    // One publish that works lifts it. Its Load says the drain again.
+    builder.published(false);
+    builder.setUnavailable(nixgrpc::Builder::Unavailable::lowDisk, true);
+    builder.published(true);
+    farm.want("d.drv");
+    assert((told == std::vector<bool>{true, true, true, false}) && broken.expected == std::vector<std::string>{"c.drv"});
+    builder.setUnavailable(nixgrpc::Builder::Unavailable::lowDisk, false);
+    assert((broken.expected == std::vector<std::string>{"c.drv", "d.drv"}) && !left());
+    builder.published(false);
+    assert((told == std::vector<bool>{true, true, true, false, false, true}) && left());
+    farm.disp.workerGone(broken.conn);
+    farm.disp.workerGone(other.conn);
+}
+
+// A Load read from the wire: publish_failing is field 2, and a builder whose
+// publishes work leaves it out. The scheduler takes both.
+void aLoadSaysPublishFailingInFieldTwo()
+{
+    Farm farm;
+    Session builder;
+    farm.hello(builder.conn, "w:1");
+    auto const left = [&] -> bool { return farm.disp.membership()->at("x").front().draining; };
+    auto const load = [&](bool failing) -> void {
+        constexpr int publishFailingField = 2;
+        nix::remote::Load sent;
+        if (failing) {
+            sent.mutable_unknown_fields()->AddVarint(publishFailingField, 1);
+        }
+        nix::remote::WorkerMsgs msgs;
+        bool const parsed = msgs.add_msgs()->mutable_load()->ParseFromString(sent.SerializeAsString());
+        assert(parsed);
+        farm.disp.workerMsgs(builder.conn, msgs);
+    };
+    load(true);
+    assert(left());
+    load(false);
+    assert(!left());
+    farm.disp.workerGone(builder.conn);
+}
+
+// A builder that greets while it drains says in that Load too that its
+// publishes fail: the scheduler takes the state from every Load.
+void aBuilderThatGreetsWhileDrainingSaysItCannotPublish()
+{
+    Farm farm;
+    Session session;
+    nixgrpc::Builder builder({.advertise = "w:1", .systems = {"x"}, .features = {}, .maxJobs = 1}, farm.metrics);
+    std::vector<bool> told;
+    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
+        if (msg.has_load()) {
+            told.push_back(msg.load().publish_failing());
+        }
+        nix::remote::WorkerMsgs msgs;
+        *msgs.add_msgs() = msg;
+        farm.disp.workerMsgs(session.conn, msgs);
+        return true;
+    });
+    builder.published(false);
+    builder.setUnavailable(nixgrpc::Builder::Unavailable::lowDisk, true);
+    builder.greet();
+    assert((told == std::vector<bool>{true}));
+    farm.disp.workerGone(session.conn);
+}
+
 // One worker gives a build back while the other is busy. True if the build
 // goes back to the giver.
 auto backOnGiverWhileOtherBusy(nix::remote::Done::Reason reason) -> bool
@@ -301,6 +403,9 @@ try {
     aClientThatCannotReachItsWorkerIsSentElsewhere();
     aWorkerThatRestedGetsItsDerivationBack();
     aFailingWorkerIsRested();
+    aLoadSaysPublishFailingInFieldTwo();
+    aBuilderThatCannotPublishIsKeptOutOfTheWay();
+    aBuilderThatGreetsWhileDrainingSaysItCannotPublish();
     aBuildGivenBackForAFailureOfItsWorkerWaitsForTheOther();
     aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker();
     loopbackWorkerMayAnswerACommand();
