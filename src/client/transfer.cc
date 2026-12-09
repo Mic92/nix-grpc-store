@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -27,9 +28,12 @@
 #include <nix/store/path.hh>
 #include <nix/store/store-api.hh>
 #include <nix/store/worker-protocol.hh>
+#include <nix/util/error.hh>
+#include <nix/util/finally.hh>
 #include <nix/util/logging.hh>
 #include <nix/util/repair-flag.hh>
 #include <nix/util/serialise.hh>
+#include <nix/util/types.hh>
 #include <nix/util/util.hh>
 
 #include "channel.hh"
@@ -38,8 +42,24 @@
 #include "nix_remote.pb.h"
 #include "path-info-wire.hh"
 #include "pump.hh"
+#include "top-down.hh"
 
 namespace nix {
+
+namespace {
+
+// Store's own queryMissing, which walks the graph with this store's path
+// queries, given the evaluation store where this Nix takes one.
+auto walkMissing(Store & store, const std::vector<DerivedPath> & targets,
+                 [[maybe_unused]] Store * evalStore) -> MissingPaths {
+#if NIX_COMPAT_HAS_QUERY_MISSING_EVAL_STORE
+  return store.Store::queryMissing(targets, evalStore);
+#else
+  return store.Store::queryMissing(targets);
+#endif
+}
+
+} // namespace
 
 auto GrpcStore::queryValidPathsRouted(const StorePathSet & paths, SubstituteFlag maybeSubstitute,
                            const Metadata & headers) -> StorePathSet {
@@ -49,9 +69,14 @@ auto GrpcStore::queryValidPathsRouted(const StorePathSet & paths, SubstituteFlag
     request.add_paths(std::string(path.to_string()));
   }
   remote::QueryValidPathsReply reply;
+  // The farm holds what it answers present for our session, so its garbage
+  // collector cannot take an input we leave out of the build before the
+  // build that uses it starts. Routed calls carry it already
+  // (routingFor), with the same value, so both copies are our session.
   retrying("QueryValidPaths", [&] -> grpc::Status {
     nixgrpc::Call call;
     addHeaders(call.ctx(), headers);
+    call.ctx().AddMetadata("x-nix-session", session);
     reply.Clear();
     return stub->QueryValidPaths(&call.ctx(), request, &reply);
   });
@@ -59,30 +84,211 @@ auto GrpcStore::queryValidPathsRouted(const StorePathSet & paths, SubstituteFlag
   for (const auto &path : reply.paths()) {
     res.insert(StorePath(path));
   }
+  // A path this process found absent (a sort's answer) and another client
+  // has since uploaded: forget the absence.
+  for (const auto & path : res) {
+    if (auto const cached = queryPathInfoFromClientCache(path); cached && *cached == nullptr) {
+      invalidatePathInfoCacheFor(path);
+    }
+  }
   return res;
 }
 
-auto GrpcStore::queryMissing(const std::vector<DerivedPath> & targets)
+namespace {
+
+// What Nix's queryMissing walk visits: a derivation and the outputs wanted of
+// it. Reads each derivation from the evaluation store once, when asked; one
+// it cannot read has no outputs or inputs here, and is left to the walk.
+class WalkGraph {
+public:
+  using Node = DerivedPath::Built;
+
+  explicit WalkGraph(Store & evalStore) : evalStore(&evalStore) {}
+
+  // The wanted outputs whose paths are known, each with its derivation.
+  auto keys(const Node & node) -> std::vector<StorePath> {
+    std::vector<StorePath> wanted;
+    auto const & drvPath = node.drvPath->getBaseStorePath();
+    for (const auto & [name, path] : outputs(drvPath)) {
+      if (path && node.outputs.contains(name)) {
+        wanted.push_back(*path);
+        derivers.insert_or_assign(*path, drvPath);
+      }
+    }
+    return wanted;
+  }
+
+  // The input derivations, each with the outputs this one uses.
+  auto children(const Node & node) -> std::vector<Node> {
+    std::map<StorePath, StringSet> used;
+    if (const auto * drv = read(node.drvPath->getBaseStorePath())) {
+      nixcompat::forInputOutputs(*drv, [&](const StorePath & input, const std::string & name) -> void {
+        used[input].insert(name);
+      });
+    }
+    std::vector<Node> below;
+    below.reserve(used.size());
+    for (auto & [input, names] : used) {
+      below.push_back(
+          Node{.drvPath = makeConstantStorePathRef(input), .outputs = OutputsSpec::Names{std::move(names)}});
+    }
+    return below;
+  }
+
+  // Of these outputs, those the client's substituters have, asked only for
+  // a derivation that allows substitutes, as Nix's walk asks.
+  auto substitutable(const StorePathSet & paths) -> StorePathSet {
+    StorePathCAMap query;
+    for (const auto & path : paths) {
+      const auto * drv = read(derivers.at(path));
+      if (drv != nullptr && nixcompat::substitutesAllowed(*evalStore, *drv)) {
+        query.emplace(path, std::nullopt);
+      }
+    }
+    SubstitutablePathInfos infos;
+    evalStore->Store::querySubstitutablePathInfos(query, infos);
+    StorePathSet found;
+    for (const auto & [path, _info] : infos) {
+      found.insert(path);
+    }
+    return found;
+  }
+
+private:
+  Store * evalStore;
+  std::map<StorePath, std::map<std::string, std::optional<StorePath>>> outputMaps;
+  std::map<StorePath, std::optional<Derivation>> drvs;
+  std::map<StorePath, StorePath> derivers;
+
+  auto outputs(const StorePath & drvPath) -> const std::map<std::string, std::optional<StorePath>> & {
+    auto found = outputMaps.find(drvPath);
+    if (found == outputMaps.end()) {
+      std::map<std::string, std::optional<StorePath>> known;
+      try {
+        known = evalStore->queryStaticPartialDerivationOutputMap(drvPath);
+      } catch (Error & err) {
+        debug("not asking ahead for '%s': %s", evalStore->printStorePath(drvPath), err.what());
+      }
+      found = outputMaps.emplace(drvPath, std::move(known)).first;
+    }
+    return found->second;
+  }
+
+  auto read(const StorePath & drvPath) -> const Derivation * {
+    auto found = drvs.find(drvPath);
+    if (found == drvs.end()) {
+      std::optional<Derivation> drv;
+      try {
+        drv = evalStore->readDerivation(drvPath);
+      } catch (Error & err) {
+        debug("not asking ahead below '%s': %s", evalStore->printStorePath(drvPath), err.what());
+      }
+      found = drvs.emplace(drvPath, std::move(drv)).first;
+    }
+    return found->second ? &*found->second : nullptr;
+  }
+};
+
+} // namespace
+
+auto GrpcStore::queryValidPaths(const StorePathSet & paths, SubstituteFlag maybeSubstitute) -> StorePathSet {
+  if (askedAhead.store != this || maybeSubstitute != NoSubstitute) {
+    // For our session: a worker keeps what it answers present, such as
+    // the inputs a build's plan leaves out.
+    return queryValidPathsRouted(paths, maybeSubstitute, {{"x-nix-session", session}});
+  }
+  if (auto * ask = askedAhead.ask; ask != nullptr && *ask) {
+    std::exchange(*ask, nullptr)();
+  }
+  StorePathSet held;
+  StorePathSet unasked;
+  for (const auto & path : paths) {
+    if (auto const known = askedAhead.valid->find(path); known == askedAhead.valid->end()) {
+      unasked.insert(path);
+    } else if (known->second) {
+      held.insert(path);
+    }
+  }
+  if (!unasked.empty()) {
+    held.merge(queryValidPathsRouted(unasked, NoSubstitute, {}));
+  }
+  return held;
+}
+
+// Nix's walk asks about validity one path at a time, or (on a Nix that
+// batches it) one level of the graph at a time, a round trip each. So at its
+// first question, ask ahead in batches, top-down as the walk goes: the
+// targets, then the inputs of the derivations whose wanted outputs the farm
+// lacks and the client's substituters cannot provide, as the walk goes below
+// only those. Each call takes a level and the levels below it that fit in
+// topDownBudget, so it may cover derivations the walk never reaches. Only
+// validity is recorded: the walk still decides everything, and asks what the
+// batches did not reach (a derivation the evaluation store cannot read, a
+// reference of a substitutable output) itself.
+void GrpcStore::askAhead(const std::vector<DerivedPath> & targets, Store & evalStore,
+                         std::map<StorePath, bool> & valid) {
+  auto const ask = [&](const StorePathSet & paths) -> StorePathSet {
+    auto held = queryValidPathsRouted(paths, NoSubstitute, {});
+    for (const auto & path : paths) {
+      valid.insert_or_assign(path, held.contains(path));
+    }
+    return held;
+  };
+  WalkGraph graph(evalStore);
+  std::vector<WalkGraph::Node> roots;
+  // Store paths given as targets (`nix path-info` passes each of its
+  // arguments so): the walk asks each one's validity on its own.
+  StorePathSet opaque;
+  for (const auto & target : targets) {
+    if (const auto * path = std::get_if<DerivedPath::Opaque>(&target.raw())) {
+      opaque.insert(path->path);
+    }
+    const auto * built = std::get_if<DerivedPath::Built>(&target.raw());
+    if (built != nullptr && std::holds_alternative<SingleDerivedPath::Opaque>(built->drvPath->raw())) {
+      roots.push_back(*built);
+    }
+  }
+  if (!opaque.empty()) {
+    ask(opaque);
+  }
+  nixgrpc::missingTopDown(
+      std::move(roots), [&](const WalkGraph::Node & node) -> std::vector<StorePath> { return graph.keys(node); },
+      [&](const WalkGraph::Node & node) -> std::vector<WalkGraph::Node> { return graph.children(node); }, ask,
+      nixgrpc::topDownBudget, [&](const StorePathSet & paths) -> StorePathSet { return graph.substitutable(paths); });
+}
+
+auto GrpcStore::walkMissingAskedAhead(const std::vector<DerivedPath> & targets, Store & evalStore)
     -> MissingPaths {
+  std::map<StorePath, bool> valid;
+  std::function<void()> ask = [&] -> void { askAhead(targets, evalStore, valid); };
+  auto const outer = std::exchange(askedAhead, {.store = this, .valid = &valid, .ask = &ask});
+  Finally const restore([&] -> void { askedAhead = outer; });
+  return walkMissing(*this, targets, &evalStore);
+}
+
+#if NIX_COMPAT_HAS_QUERY_MISSING_EVAL_STORE
+auto GrpcStore::queryMissing(const std::vector<DerivedPath> & targets, Store * evalStore)
+    -> MissingPaths {
+#else
+auto GrpcStore::queryMissing(const std::vector<DerivedPath> & targets) -> MissingPaths {
+  Store * const evalStore = nullptr; // this Nix passes none (Nix pull request 16433)
+#endif
+  if (evalStore != nullptr && evalStore != this) {
+    // The remote daemon cannot read the caller's evaluation store. Walk the
+    // graph client-side, using native RPCs for build-store path queries.
+    return walkMissingAskedAhead(targets, *evalStore);
+  }
+
   remote::QueryMissingRequest request;
   for (const auto & target : targets) {
     request.add_targets(target.to_string(*this));
   }
   remote::QueryMissingReply reply;
-  bool unimplemented = false;
   retrying("QueryMissing", [&] -> grpc::Status {
     nixgrpc::Call call;
     reply.Clear();
-    auto const status = stub->QueryMissing(&call.ctx(), request, &reply);
-    unimplemented = status.error_code() == grpc::StatusCode::UNIMPLEMENTED;
-    return unimplemented ? grpc::Status::OK : status;
+    return stub->QueryMissing(&call.ctx(), request, &reply);
   });
-  if (unimplemented) {
-    // Deliberate: RemoteStore::queryMissing would tunnel, the generic
-    // Store walk works with native path queries.
-    // NOLINTNEXTLINE(bugprone-parent-virtual-call)
-    return Store::queryMissing(targets);
-  }
   MissingPaths res;
   for (const auto & path : reply.will_build()) {
     res.willBuild.insert(StorePath(path));
@@ -169,17 +375,32 @@ auto GrpcStore::topoSortPaths(const StorePathSet &paths) -> StorePaths {
   // here, right before querying their info one by one; prefetch them in
   // a single RPC.
   std::map<StorePath, uint64_t> sizes;
+  StorePathSet absent = paths;
   if (!paths.empty()) {
     auto infos = queryPathInfosNative(paths);
     for (const auto & [infoPath, info] : infos) {
       sizes.emplace(infoPath, info->narSize);
+      absent.erase(infoPath);
     }
     std::scoped_lock const lock(prefetchMutex);
     prefetchedInfos.merge(infos);
   }
+  // The reply answers for every path asked, so one it leaves out is absent
+  // (printMissing() sorts derivations before they are uploaded): unless this
+  // client holds its info, Nix's sort reads it as absent without a round
+  // trip, and Nix remembers that as it would the daemon's answer.
+  auto const outer = std::exchange(sortAbsent, {.store = this, .paths = &absent});
+  debug("sorting %d paths, %d of them absent", paths.size(), absent.size());
+  StorePaths sorted;
+  try {
+    sorted = Store::topoSortPaths(paths);
+  } catch (...) {
+    sortAbsent = outer;
+    throw;
+  }
+  sortAbsent = outer;
   // copyPaths() consumes the sources in reverse topological order.
   // Record it so narFromPath() can pipeline its NAR requests.
-  auto sorted = Store::topoSortPaths(paths);
   narFetcher.recordOrder({sorted.rbegin(), sorted.rend()}, std::move(sizes));
   return sorted;
 }
@@ -233,6 +454,10 @@ void GrpcStore::queryPathInfoUncached(const StorePath & path, InfoCallback callb
             return;
           }
         }
+        if (sortAbsent.store == this && sortAbsent.paths->contains(path)) {
+          callback(nullptr);
+          return;
+        }
 
         {
           std::scoped_lock const lock(infoBatchMutex);
@@ -259,6 +484,10 @@ void GrpcStore::addMultipleToStoreRouted(
     retrying("AddMultipleToStore", [&] -> grpc::Status {
       return addMultipleToStoreOnce(paths, act, repair, checkSigs, headers);
     });
+    // A path this process found absent before (a sort's answer) is valid now.
+    for (const auto & [pathInfo, nar] : paths) {
+      invalidatePathInfoCacheFor(pathInfo.path);
+    }
 }
 
 auto GrpcStore::addMultipleToStoreOnce(
