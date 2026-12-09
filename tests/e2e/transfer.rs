@@ -316,6 +316,16 @@ fn a_build_names_its_client_session_to_the_daemon() {
         "/tmp/client-session.nix",
         &drv_expr("client-session", "echo named > $out"),
     );
+    // Only what this build sends counts: the lifecycle tests build through
+    // the same relay first.
+    let sent = "/run/nix-grpc-recorded/sent";
+    let before = succeed(&[
+        "sh",
+        "-c",
+        "stat -c %s \"$1\" 2>/dev/null || echo 0",
+        "sh",
+        sent,
+    ]);
     succeed(&[
         "nix",
         "build",
@@ -331,10 +341,13 @@ fn a_build_names_its_client_session_to_the_daemon() {
     // A worker-protocol string: its length as 8 bytes, then the bytes,
     // padded to 8 with NULs.
     succeed(&[
-        "grep",
-        "-caP",
+        "sh",
+        "-c",
+        "tail -c +$(($2 + 1)) \"$1\" | grep -caP \"$3\"",
+        "sh",
+        sent,
+        before.trim(),
         r"build-client\x00{4} \x00{7}[0-9a-f]{32}",
-        "/run/nix-grpc-recorded/sent",
     ]);
 }
 
