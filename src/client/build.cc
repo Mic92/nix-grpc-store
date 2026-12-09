@@ -53,6 +53,7 @@
 #include "nix_remote.pb.h"
 #include "retry.hh"
 #include "top-down.hh"
+#include "want.hh"
 
 namespace nix {
 
@@ -302,7 +303,7 @@ struct GrpcStore::Run {
     for (auto const jid : wants) {
       auto * msg = batch.add_msgs();
       fillWant(msg->mutable_want(), *byId.at(jid));
-      msg->mutable_want()->set_refused(exe.refused(jid));
+      nixgrpc::setRefused(*msg->mutable_want(), exe.refused(jid));
       bytes += msg->ByteSizeLong();
       sent.push_back(jid);
       if (bytes >= maxBatchBytes) {
