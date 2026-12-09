@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -14,10 +15,12 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <nix/util/error.hh>
 
+#include "client/executor.hh"
 #include "scheduler.hh"
 
 using namespace nixgrpc::sched;
@@ -768,6 +771,68 @@ void testOwnersShareTheirPlace()
     assert(out.size() == 1 && shard.entry(out[0].drv)->drvPath == "5a");
 }
 
+// The client's executor and the scheduler, joined as the client's flush and
+// Dispatcher::onWant join them. The worker of the one build is gone and
+// every later call to it is refused. The job rests, and its next Want must
+// still come from a follower, or the scheduler does not hear the refusal
+// and answers with the held placement until the client gives up.
+void testARestingClientRefusesADeadWorker()
+{
+    namespace ex = nixgrpc::exec;
+    const Core::WantInfo drv{.drvPath = "a.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0};
+    constexpr ClientId client = 1;
+    Core shard;
+    std::vector<Assign> out;
+    ex::Executor exe({.threads = 1, .rescheduleRetries = ex::Executor::defaultRescheduleRetries, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    exe.connected();
+    auto const assigned = [&](WorkerId wid, uint64_t assignId) -> void {
+        exe.onAssigned(job, {.addr = shard.worker(wid).addr, .assignId = assignId, .system = {}});
+    };
+    auto const flush = [&] -> void {
+        auto part = exe.takeBatch();
+        for (size_t idx = 0; idx < part.cancels.size(); idx++) {
+            shard.cancel(client, drv.drvPath);
+        }
+        if (!part.cancels.empty()) {
+            part = exe.takeBatch();
+        }
+        for (auto const jid : part.wants) {
+            shard.refuse(client, drv.drvPath, exe.refused(jid));
+            if (auto const res = shard.want(client, drv, 0); res.assigned) {
+                assigned(res.assigned->first, res.assigned->second);
+                continue;
+            }
+            out.clear();
+            shard.dispatch(out);
+            for (auto const & asg : out) {
+                assigned(asg.worker, asg.assignId);
+            }
+        }
+    };
+    auto const w0 = hello(shard, "w0", 1);
+    flush();
+    auto run = exe.next();
+    assert(run && run->second.addr == "w0");
+    hello(shard, "w1", 1);
+    shard.workerGone(w0, 0); // its build is held for its return
+    auto now = ex::Clock::now();
+    // The first status is a stream that broke, every later one a refusal.
+    bool refused = false;
+    while (run && run->second.addr == "w0") {
+        exe.bounced(job, now, refused);
+        refused = true;
+        flush();
+        if (const auto * rest = std::get_if<ex::state::Resting>(&exe.at(job))) {
+            now = rest->until;
+            exe.reap(now, std::chrono::seconds(30));
+            flush();
+        }
+        run = exe.next();
+    }
+    assert(run && run->second.addr == "w1");
+}
+
 } // namespace
 // NOLINTEND(*-magic-numbers, *-avoid-unchecked-container-access, bugprone-unchecked-optional-access, readability-identifier-length)
 
@@ -800,6 +865,7 @@ try {
     testPlaceabilityFlips();
     testNoSlotsRunsNothing();
     testStaleDoneAndUnknown();
+    testARestingClientRefusesADeadWorker();
     return 0;
 } catch (std::exception & err) {
     std::cerr << err.what() << "\n";
