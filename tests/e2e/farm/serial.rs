@@ -1028,14 +1028,12 @@ fn a_root_niks3_dropped_after_planning_is_given_back_not_rebuilt() {
             &envoy(),
             "--eval-store",
             "auto",
-            "-f",
-            &expr("SLOW"),
-            "--argstr",
-            "tag",
-            slow,
-            "--arg",
-            "features",
-            r#"["vip"]"#,
+            "--impure",
+            "--expr",
+            // The slow fixture, held for three of its 90 s rounds: past both
+            // waits below and the deletions. release_slow() still ends it.
+            // No `$` or `%`: systemd-run expands both in the command line.
+            r#"derivation { name = "slow-dropped-slow"; system = builtins.currentSystem; requiredSystemFeatures = [ "vip" ]; builder = "/bin/sh"; args = [ "-c" ("/bin/sh -c 'read -t 90 x < /dev/zero; read -t 90 x < /dev/zero; read -t 90 x < /dev/zero'; echo dropped-slow > " + builtins.placeholder "out") ]; }"#,
         ],
     );
     retry(60, "worker1 runs the slow build", || {
