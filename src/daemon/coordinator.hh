@@ -23,6 +23,7 @@
 #include "eds.hh"
 #include "elector.hh"
 #include "idle.hh"
+#include "machines.hh"
 #include "metrics.hh"
 #include "nix_remote.grpc.pb.h"
 #include "nix_remote.pb.h"
@@ -80,6 +81,9 @@ public:
     void start(grpc::Server & server);
     // From the serve loop, ~1 Hz.
     void tick();
+    // SIGHUP: without --max-jobs, read nix's max-jobs anew and hand the
+    // scheduler the builder's new capacity. From the serve loop.
+    void reloadNixConfig();
     // Before Shutdown(): peers of the scheduler are told to reconnect rather
     // than left to find a dead stream.
     void restarting();
@@ -94,6 +98,9 @@ private:
     std::optional<Elector> elector;
     grpc::HealthCheckServiceInterface * health = nullptr;
     std::atomic<bool> lastHealthy{true};
+    std::optional<MachinesFile> machinesFile; // --machines-file
+    // Hands the builder the file's machines when it has changed.
+    void readMachines(Builder & bld);
     void setSchedulerActive(bool active);
     void runRemoteSession(Builder & bld, const std::stop_token & stop);
     void askLocalDaemon(Builder & bld);

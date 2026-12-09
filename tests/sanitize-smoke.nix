@@ -28,11 +28,15 @@ package.stdenv.mkDerivation {
       sleep 0.2
     done
 
+    # One machine of a system nothing here builds for.
+    echo '{"machines": [{"systems": {"s390x-linux": []}, "jobs": 1}]}' > machines.json
+
     # The native RPCs read NARs from the filesystem, so they need the
     # chroot store's real root.
     nix-grpc-daemon --listen 127.0.0.1:50051 \
       --proxy-socket "$NIX_DAEMON_SOCKET_PATH" \
       --proxy-store "unix://$NIX_DAEMON_SOCKET_PATH?root=$TMPDIR/remote" \
+      --machines-file "$PWD/machines.json" \
       --log-level debug 2> daemon.log &
     daemon_pid=$!
     store="grpc://127.0.0.1:50051?insecure=1"
@@ -55,6 +59,23 @@ package.stdenv.mkDerivation {
       sleep 0.2
     done
     client store info --json --store "$store"
+
+    # The builder was handed the file's machines (the line has the count it
+    # states), and a change of the file is seen at a tick.
+    grep 'event=machines count=1 error=""' daemon.log
+    echo '{"machines": []}' > machines.json
+    for _ in $(seq 50); do
+      grep -q 'event=machines count=0 error=""' daemon.log && break
+      sleep 0.2
+    done
+    grep 'event=machines count=0 error=""' daemon.log
+    # A file of another form states no machines, and the line says why.
+    echo '{}' > machines.json
+    for _ in $(seq 50); do
+      grep -q 'event=machines count=0 error="machines: not an object' daemon.log && break
+      sleep 0.2
+    done
+    grep 'event=machines count=0 error="machines: not an object' daemon.log
 
     # Exercise the pipelined NAR stream, bulk import and batched queries.
     mkdir small
