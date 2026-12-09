@@ -46,6 +46,31 @@ struct Expected
         std::condition_variable cv;
         std::atomic<bool> revoked{false}; // scheduler moved the drv to a worker further along
         std::atomic<unsigned> attached{0};  // callers waiting in attach(); the build outlives its first caller for them
+        // A caller came for it: a call that broke may come back, and only
+        // a Revoke says that none will, also for a client that does not
+        // cancel at the scheduler.
+        std::atomic<bool> kept{false};
+        // A scheduler handing over revoked it once no call waits for it
+        // (Revoke.once_uncalled): kept or not, it ends when uncalled.
+        std::atomic<bool> revokeOnceUncalled{false};
+        // The owner ended it because it was uncalled after such a revoke.
+        std::atomic<bool> endedUncalled{false};
+        // Nobody waits for the build and nobody will: it ends.
+        [[nodiscard]] auto uncalled(bool callerGone) const -> bool
+        {
+            return callerGone && attached == 0 && (!kept || revokeOnceUncalled);
+        }
+        // Owner only: uncalled(), noting when a revoke once uncalled is why.
+        [[nodiscard]] auto endsUncalled(bool callerGone) -> bool
+        {
+            if (!uncalled(callerGone)) {
+                return false;
+            }
+            if (revokeOnceUncalled) {
+                endedUncalled = true;
+            }
+            return true;
+        }
         bool finished = false;
         std::string resultWire; // BuildDerivationDone serialised
         // Written before `finished`.
@@ -102,6 +127,7 @@ public:
     // caller's assignment, 0 if it does not say. Waits a short while for an
     // assignment that is still on its way.
     auto claim(const std::string & drvPath, uint64_t assignId = 0) -> bool;
+    // Marks the build kept (Expected::Shared::kept).
     auto admit(const std::string & drvPath) -> std::optional<Admission>;
     void finished(
         const std::string & drvPath,
@@ -109,6 +135,11 @@ public:
         const std::vector<std::pair<std::string, uint64_t>> & outputs,
         std::string resultWire,
         nix::remote::Done::Reason reason = nix::remote::Done::REASON_UNSPECIFIED);
+    // The owner's build ended cancelled, after its finished(). Counts a revoke
+    // that ended it as one `revoked` event: the owner may have ended it
+    // uncalled and an outright Revoke for it still come before it gets here.
+    // True if one came outright: its caller hears it was superseded.
+    auto endedCancelled(const Expected::Shared & shared, const std::string & drvPath) -> bool;
     [[nodiscard]] auto holding() const -> size_t;
 
     // Sent on every (re)connect. Reports the builds a client came for and
