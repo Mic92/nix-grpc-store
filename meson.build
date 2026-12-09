@@ -74,11 +74,20 @@ has_add_temp_roots = cxx.compiles('''
 void f(nix::Store & s) { s.addTempRoots({}); }
 ''', dependencies : [nix_store_dep, nix_util_dep], name : 'Store::addTempRoots')
 
+# Store::queryMissing with an evaluation store (Nix pull request 16433) is only in
+# the Nix forks that carry that PR; released Nix and master have the
+# one-argument virtual alone.
+has_query_missing_eval_store = cxx.compiles('''
+#include <nix/store/store-api.hh>
+void f(nix::Store & s) { static_cast<void>(s.queryMissing({}, &s)); }
+''', dependencies : [nix_store_dep, nix_util_dep], name : 'Store::queryMissing with an evaluation store')
+
 # Version macros for src/nix-compat.hh.
 nix_compat_args = [
   '-DNIX_COMPAT_VERSION_MAJOR=' + nix_ver[0],
   '-DNIX_COMPAT_VERSION_MINOR=' + nix_ver_minor,
   '-DNIX_COMPAT_HAS_ADD_TEMP_ROOTS=' + (has_add_temp_roots ? '1' : '0'),
+  '-DNIX_COMPAT_HAS_QUERY_MISSING_EVAL_STORE=' + (has_query_missing_eval_store ? '1' : '0'),
 ]
 
 # --- protobuf / gRPC codegen -----------------------------------------------
@@ -150,7 +159,7 @@ else
   module_suffix = 'so'
 endif
 
-shared_module('nix-grpc-store',
+client_plugin = shared_module('nix-grpc-store',
   sources : ['src/client/store.cc', 'src/client/build.cc', 'src/client/transfer.cc', 'src/client/channel.cc', gen],
   include_directories : [gen_inc, src_inc],
   cpp_pch : do_pch ? ['pch/client_pch.hh'] : [],
@@ -210,7 +219,7 @@ if build_server
     {'darwin': 'src/daemon/sandbox-darwin.cc', 'linux': 'src/daemon/sandbox-linux.cc'}.get(host_machine.system(), 'src/daemon/sandbox-unsupported.cc'),
   ] + (host_machine.system() == 'darwin' ? ['src/daemon/sbpl.cc'] : [])
 
-  executable('nix-grpc-daemon',
+  daemon_exe = executable('nix-grpc-daemon',
     sources : daemon_sources + [gen, eds_gen],
     include_directories : [gen_inc, src_inc],
     cpp_pch : do_pch ? ['pch/daemon_pch.hh'] : [],
@@ -266,6 +275,20 @@ if build_server
     dependencies : [nix_util_dep, curl_dep, json_dep, threads_dep],
     cpp_args : ['-UNDEBUG'],
   ))
+
+  # queryMissing with an evaluation store, through the plugin as nix loads
+  # it: a QueryValidPaths per batch of derivations, not per output, and
+  # Nix's own answer. Skips (77) without Nix pull request 16433.
+  query_missing_client = executable('query-missing-client',
+    sources : ['tests/query-missing-client.cc'],
+    include_directories : [src_inc],
+    cpp_args : nix_compat_args,
+    dependencies : common_deps + [nix_store_dep, nix_util_dep, dependency('dl')],
+  )
+  test('query-missing', find_program('python3'),
+    args : [files('tests/query-missing-test.py'), daemon_exe, query_missing_client, client_plugin],
+    timeout : 300,
+  )
 
   test('scheduler', executable('scheduler-test',
     sources : ['tests/scheduler-test.cc'],
@@ -410,6 +433,22 @@ if build_server
     dependencies : [threads_dep],
     cpp_args : ['-UNDEBUG'],
   ))
+
+  # These start the daemon itself, on ports it picks (tests/testdaemon.py).
+  # -B: importing the helper writes no bytecode into the source tree.
+  python = find_program('python3')
+  test('startup-line', python, args : ['-B', files('tests/startup-line-test.py'), daemon_exe], timeout : 180)
+  # Each waits for the keepalive's ping and then for the drop, about 80 s.
+  keepalive_test = ['-B', files('tests/keepalive-test.py')]
+  test('keepalive-daemon', python, args : keepalive_test + ['daemon', daemon_exe], timeout : 360)
+  test('keepalive-builder', python, args : keepalive_test + ['builder', daemon_exe], timeout : 360)
+  # The plugin as nix loads it, with one store query.
+  plugin_client = executable('plugin-client',
+    sources : ['tests/plugin-client.cc'],
+    dependencies : common_deps + [nix_store_dep, nix_util_dep, dependency('dl')],
+  )
+  test('keepalive-client', python, args : keepalive_test + ['client', plugin_client, client_plugin], timeout : 360)
+  test('listen', python, args : ['-B', files('tests/listen-test.py'), daemon_exe], timeout : 180)
 endif
 
 # --- fuzzers ----------------------------------------------------------------
