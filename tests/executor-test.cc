@@ -284,6 +284,27 @@ void freeBounces()
     assert(outcome(exe, job) == Outcome::gaveUp);
 }
 
+// A worker that went away while the scheduler sent the job elsewhere has had
+// its free bounce: when it goes away again, that counts.
+void redirectedDepartureCounts()
+{
+    Executor exe({.threads = 1, .rescheduleRetries = 0, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    exe.connected();
+    exe.takeWants();
+    exe.onAssigned(job, place("a"));
+    exe.next();
+    exe.onAssigned(job, place("b"));
+    exe.bounced(job, Clock::now(), {.refused = false, .left = true});
+    exe.next();
+    exe.bounced(job, Clock::now(), {.refused = false, .left = true});
+    assert((exe.takeWants() == std::vector<JobId>{job}));
+    exe.onAssigned(job, place("a"));
+    exe.next();
+    exe.bounced(job, Clock::now(), {.refused = false, .left = true});
+    assert(outcome(exe, job) == Outcome::gaveUp);
+}
+
 // A free bounce is not waited for, also after counted ones made the job rest.
 void freeBounceDoesNotRest()
 {
@@ -326,6 +347,7 @@ auto main() -> int
         everyEndCancels();
         disconnectForgetsFollows();
         freeBounces();
+        redirectedDepartureCounts();
         freeBounceDoesNotRest();
     } catch (const std::exception & err) {
         std::cerr << err.what() << "\n";

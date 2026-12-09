@@ -365,6 +365,10 @@ public:
             return;
         }
         if (run->redirect) {
+            // Not counted, but the worker has had its free bounce.
+            if (why.left) {
+                job.leftBy.insert(run->at.addr);
+            }
             auto placement = std::move(*run->redirect);
             to(jid, state::Assigned{.at = std::move(placement)});
             ready.push_back(jid);
