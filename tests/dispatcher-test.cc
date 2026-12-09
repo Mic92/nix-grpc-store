@@ -175,6 +175,24 @@ void aWorkerThatRestedGetsItsDerivationBack()
     farm.disp.workerGone(busy.conn);
 }
 
+// A Load that states max_jobs changes the slots of a connected worker. The
+// Loads of the test above state none and leave them.
+void aLoadWithMaxJobsChangesTheSlots()
+{
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1", 1);
+    farm.want("a.drv");
+    farm.want("b.drv");
+    assert(worker.expected == std::vector<std::string>{"a.drv"});
+
+    nix::remote::WorkerMsgs grown;
+    grown.add_msgs()->mutable_load()->set_max_jobs(2);
+    farm.disp.workerMsgs(worker.conn, grown);
+    assert((worker.expected == std::vector<std::string>{"a.drv", "b.drv"}));
+    farm.disp.workerGone(worker.conn);
+}
+
 // A worker that gives back build after build for a failure of its own gets
 // none for a while. Its client waits and is not told the build has no worker.
 void aFailingWorkerIsRested()
@@ -300,6 +318,7 @@ try {
     aSystemWithoutBuildersGetsEveryBuilder();
     aClientThatCannotReachItsWorkerIsSentElsewhere();
     aWorkerThatRestedGetsItsDerivationBack();
+    aLoadWithMaxJobsChangesTheSlots();
     aFailingWorkerIsRested();
     aBuildGivenBackForAFailureOfItsWorkerWaitsForTheOther();
     aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker();
