@@ -169,7 +169,10 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
     if (status.error_code() != grpc::StatusCode::ABORTED) {
       printError("%s: %s, asking the scheduler again", job.drvPath.to_string(), firstLine(status.error_message()));
     }
-    return Bounced{.refused = status.error_code() == grpc::StatusCode::UNAVAILABLE};
+    {
+      auto const why = nixgrpc::bounceOf(status);
+      return Bounced{.refused = why.refused, .left = why.left};
+    }
   default:
     checkStatus(status, "BuildDerivation");
   }
@@ -342,7 +345,7 @@ struct GrpcStore::Run {
         work->job->result = std::move(*result);
         exe.finished(work->jid, succeeded);
       } else if (const auto * bounce = std::get_if<Bounced>(&res)) {
-        exe.bounced(work->jid, std::chrono::steady_clock::now(), bounce->refused);
+        exe.bounced(work->jid, std::chrono::steady_clock::now(), {.refused = bounce->refused, .left = bounce->left});
       }
             flushLocked();
     }
