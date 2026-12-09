@@ -116,6 +116,11 @@ void Dispatcher::tickLocked()
         dispatchLocked();
         metrics.schedRested(core.resting());
     }
+    // Builds kept for clients that left, their time over. Nothing else need
+    // happen for a while, so the series are exported in this round.
+    if (core.expireLingers(nowMs())) {
+        statsPending = true;
+    }
     if (statsPending) {
         exportStats(true);
     }
@@ -452,6 +457,7 @@ void Dispatcher::exportStats(bool force)
             metrics.schedSystem(key.system, key.features, "workers", sst.workers),
             metrics.schedSystem(key.system, key.features, "slots", sst.slots),
             metrics.schedSystem(key.system, key.features, "free", sst.free),
+            metrics.schedSystem(key.system, key.features, "lingering", sst.lingering),
         };
         previous.erase(key);
     }
@@ -686,10 +692,13 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
          .inputs = {want.inputs().begin(), want.inputs().end()}, // string_views into `want`
          .system = system,
          .features = {want.required_features().begin(), want.required_features().end()},
-         .cpHintMs = static_cast<double>(want.cp_hint_ms())},
+         .cpHintMs = static_cast<double>(want.cp_hint_ms()),
+         .lingerMs = static_cast<double>(want.linger_s()) * msPerSecond},
         nowMs());
     if (res.assigned) {
         client.send(assignedMsg(res.drv));
+        // It may have been kept until now (`lingering`).
+        exportStats(false);
         return;
     }
     dispatchLocked();
