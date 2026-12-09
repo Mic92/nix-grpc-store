@@ -399,15 +399,54 @@ access rules, set `trustClients` (see above).
   * `reschedule-retries` (default 8) is how often a derivation whose
     assigned worker went away is handed back to the scheduler. The first
     retry is immediate, the next ones follow after 0.5 s, 1 s and 2 s,
-    and all later ones after 4 s.
+    and all later ones after 4 s. A broken stream after which the
+    scheduler sends the client back to the same build does not count.
   * `max-builds` (default 64) limits concurrent `BuildDerivation`
     streams.
+  * `release-lease` (default false) makes connecting (`nix store info`)
+    first end, on the scheduler, the lease the `grpc-lease` setting
+    names; see below.
   * `system` sends `x-nix-system` on every call, so a balancer also
     routes input uploads and substitution to a worker of that system.
     Use one `nix.buildMachines` entry per system.
   * `debug` prints which CA bundle and client certificate were loaded
     and turns on gRPC's TCP/TLS handshake tracing on stderr.
     `NIX_GRPC_DEBUG=1` does the same and also applies to the build hook.
+
+One Nix setting, not a URI parameter, asks the scheduler to keep this
+client's builds once it leaves: `grpc-linger` (seconds; at most the
+scheduler's `--max-linger`). Set it per invocation
+(`--option grpc-linger 60`) or in `NIX_CONFIG`. A build hook gets the
+setting only from a trusted user.
+
+A second setting, `grpc-lease`, names whose promise that linger is: one
+id for every `nix build` of a chain that runs one after the other.
+Once a build's last client leaves, the scheduler keeps it while any
+lease on it is live, in whatever state it is: running, even while other
+builds wait for its slot; assigned to a builder (and back in its place
+in the queue should the builder give it back or go); or queued, in its
+place, though not placed while no client is there to take it. The next
+client to ask for it follows it again instead of starting it anew.
+Each lease counts on its own, from when the last client of that lease
+left; a client without a linger neither keeps a build nor ends another
+client's lease. A linger without a lease keeps a build for the longest
+such linger and cannot be released. When the chain is over, end its
+lease:
+
+    NIX_CONFIG="grpc-lease = $chain" nix store info --store "grpc://host:port?release-lease=true"
+
+This prints `released lease …: N builds`, N being the builds that
+carried the lease, and fails if `grpc-lease` is unset or the scheduler
+does not answer within `connect-timeout` plus 10 s (one that predates
+leases). Builds only that lease kept are let go; one a client of the
+lease still follows runs on for it, and is let go as it leaves. For
+`--max-linger` a Want with that lease keeps nothing: the scheduler
+remembers each released id that long, a Release that came before any
+Want of its lease too, at most 65,536 of them, so Releases of fresh ids
+flooding in can drop a real one early. A restarted scheduler has
+forgotten them, as it has its leases. Whoever knows the id and may schedule can
+end the lease, so set it in the environment, not on the command line;
+the report and the scheduler's log show only its first 8 characters.
 
 ## Server flags
 
@@ -439,6 +478,11 @@ access rules, set `trustClients` (see above).
     publishes build outputs and uploads to a niks3 cache. The daemon
     authenticates with a bearer token, a client certificate (defaults to
     `--tls-cert/--tls-key`), or both.
+  * `--max-linger SECS` is the longest a scheduler keeps a build for a
+    client that left and asked for that with `grpc-linger`, 600 by
+    default; `0` turns this off. It is a setting because how long a
+    client's next invocation takes to come back depends on that client;
+    a farm whose slots should go to waiting builds sooner lowers it.
   * `--log-level info|debug` sets the access log verbosity, `info` by
     default.
 
@@ -477,7 +521,7 @@ With `--metrics-listen 127.0.0.1:9464` (NixOS:
 | `nix_grpc_nar_bytes_total` | direction, cn | uncompressed NAR bytes imported/exported |
 | `nix_grpc_build_info` | version, worker, system, features | constant 1, for joins and version skew |
 | `nix_grpc_sched` | kind = queued, workers, rested, clients, leader | scheduler state; `rested` counts workers that get no builds because they kept giving builds back |
-| `nix_grpc_sched_system` | system, features, kind = queued, unplaceable, running, workers, slots, free | queue (by required features) and capacity (by offered features), for autoscaling |
+| `nix_grpc_sched_system` | system, features, kind = queued, unplaceable, running, workers, slots, free, lingering | queue (by required features) and capacity (by offered features), for autoscaling; `lingering` counts builds not yet forgotten for a client that left (`Want.linger_s`); one of them that waits for a worker is not in `queued` |
 | `nix_grpc_unavailable` | reason = stopping, low_disk, local_daemon | 1 while a worker takes no new builds for that reason |
 | `nix_grpc_events_total` | kind | assigned, cached, attached, give_back, given_back_<reason>, expect_late, unexpected_build, scheduler_take_over, scheduler_yield, … |
 | `nix_grpc_lookup_seconds` | stage = queued, cache | scheduler: time a batch of build requests waits for a lookup thread, then for the cache's answer. Not part of the queue wait |
