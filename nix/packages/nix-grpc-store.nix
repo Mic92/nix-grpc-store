@@ -42,6 +42,7 @@ stdenv.mkDerivation {
         ../../meson.options
         ../../pch/client_pch.hh
         ../../proto/nix_remote.proto
+        ../../src/build-answer.hh
         ../../src/client
         ../../src/keepalive.hh
         ../../src/macro-compat.hh
@@ -67,9 +68,13 @@ stdenv.mkDerivation {
         ../../tests/xfcc-test.cc
         ../../tests/sbpl-test.cc
         ../../tests/sandbox-test.cc
+        ../../tests/takeover-test.cc
+        ../../tests/take-over-option-test.cc
+        ../../tests/session-ttl-option-test.cc
         ../../tests/log-spill-test.cc
         ../../tests/push-test.cc
         ../../tests/daemon-probe-test.cc
+        ../../tests/drain-pass-test.cc
         ../../tests/tunnel-test.cc
         ../../tests/builder-test.cc
         ../../tests/local-store-test.cc

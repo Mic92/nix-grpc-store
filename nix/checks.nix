@@ -135,6 +135,21 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     phase = "upload";
   };
 
+  # A reload hands a node that is its own only builder over to its successor.
+  handover = import ../tests/handover.nix {
+    e2eTests = pkgs.callPackage ../tests/e2e { };
+    inherit pkgs;
+    nixPkgs = nixPackages;
+    module = nixosModule;
+  };
+
+  bounce = import ../tests/bounce.nix {
+    e2eTests = pkgs.callPackage ../tests/e2e { };
+    inherit pkgs niks3;
+    nixPkgs = nixPackages;
+    module = nixosModule;
+  };
+
   helm = import ../tests/helm.nix {
     inherit pkgs;
     chart = ../deploy/helm/nix-grpc-farm;
