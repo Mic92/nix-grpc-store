@@ -1282,6 +1282,9 @@ void serve(
         } else {
             if (!draining) {
                 draining = true;
+                if (accepting != nullptr) {
+                    accepting->stop();
+                }
                 nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "draining"}});
                 if (coord.builder) {
                     coord.builder->setUnavailable(nixgrpc::Builder::Unavailable::stopping, true);
