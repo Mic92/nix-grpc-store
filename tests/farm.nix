@@ -218,6 +218,8 @@ pkgs.testers.runNixOSTest {
       imports = [ (worker "worker1") ];
       testCerts.certs.worker1 = cert "worker-1" "DNS:worker1,DNS:lb,IP:${ip.worker1},URI:spiffe://farm.test/worker/1";
       nix.settings.system-features = [ "vip" ];
+      # Rewritten under the running daemon by the max-jobs e2e test.
+      nix.extraOptions = "!include /run/nix-max-jobs.conf";
       services.nix-grpc-daemon.workerName = "node-a";
       # With worker2, two builders for a system other than the default.
       services.nix-grpc-daemon.extraSystems = [ "riscv64-linux" ];
@@ -228,6 +230,8 @@ pkgs.testers.runNixOSTest {
       # Pins a build to worker2, like vip does for worker1.
       nix.settings.system-features = [ "w2" ];
       services.nix-grpc-daemon.extraSystems = [ "riscv64-linux" ];
+      # Absent at first, then written by the machines subtest.
+      services.nix-grpc-daemon.machinesFile = "/run/nix-grpc-machines.json";
       services.nix-grpc-daemon.schedulerTokenFile = "/run/scheduler-token";
       systemd.services.scheduler-token = {
         requiredBy = [ "nix-grpc-daemon.service" ];
@@ -367,6 +371,13 @@ pkgs.testers.runNixOSTest {
                 for w in [worker1, worker2]
             )
         retry(advertised, timeout_seconds=60)
+
+    with subtest("a builder reads its machines file again when it changes"):
+        # One machine of a system no test builds for, so that it bounds nothing here.
+        worker2.succeed("echo '{\"machines\": [{\"systems\": {\"s390x-linux\": []}, \"jobs\": 1}]}' > /run/nix-grpc-machines.json")
+        worker2.wait_until_succeeds("journalctl -u nix-grpc-daemon -o cat | grep 'event=machines count=1'", timeout=60)
+        worker2.succeed("echo '{\"machines\": []}' > /run/nix-grpc-machines.json")
+        worker2.wait_until_succeeds("journalctl -u nix-grpc-daemon -o cat | grep 'event=machines count=0 error=\"\"'", timeout=60)
 
     with subtest("independent builds"):
         run_e2e(nodes, env, "farm::independent::", "--test-threads=3")

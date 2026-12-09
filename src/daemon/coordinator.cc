@@ -2,6 +2,7 @@
 #include "dispatcher.hh"
 #include "idle.hh"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -34,7 +35,9 @@
 #include <grpcpp/support/sync_stream.h>
 
 #include <nix/store/globals.hh>
+#include <nix/util/error.hh>
 #include <nix/util/file-system.hh>
+#include <nix/util/terminal.hh>
 
 #include "acl.hh"
 #include "auth.hh"
@@ -46,10 +49,12 @@
 #include "keepalive.hh"
 #include "logfmt.hh"
 #include "metrics.hh"
+#include "nix-compat.hh"
 #include "nix_remote.grpc.pb.h"
 #include "nix_remote.pb.h"
 #include "options.hh"
 #include "sched-reactor.hh"
+#include "scheduler.hh"
 
 namespace nixgrpc {
 
@@ -62,6 +67,12 @@ using nix::remote::WorkerMsgs;
 
 namespace {
 constexpr int minReconnectBackoffMs = 2'000;
+
+// Nix's max-jobs as its configuration says now. 0 (no local builds) still takes one.
+auto nixMaxJobs() -> unsigned
+{
+    return std::clamp(nixcompat::configuredMaxBuildJobs(), 1U, static_cast<unsigned>(sched::FreeIndex::maxSlots));
+}
 } // namespace
 
 // ---------------------------------------------------------- SchedulerService
@@ -175,7 +186,7 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
     , metrics(metrics)
 {
     if (options.builder) {
-        Builder::Config self{.advertise = options.advertise, .systems = {nix::settings.thisSystem.get()}, .features = {}, .maxJobs = options.maxJobs};
+        Builder::Config self{.advertise = options.advertise, .systems = {nix::settings.thisSystem.get()}, .features = {}, .maxJobs = options.maxJobs != 0 ? options.maxJobs : nixMaxJobs()};
         self.systems.append_range(nix::settings.extraPlatforms.get());
         self.systems.append_range(options.extraSystems);
         // nix.conf may list the daemon's own system under extra-platforms.
@@ -183,7 +194,11 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
         std::erase_if(self.systems, [&seen](const std::string & system) -> bool { return !seen.insert(system).second; });
         self.features.append_range(nix::settings.systemFeatures.get());
         builder.emplace(std::move(self), metrics);
-        metrics.buildSlots(options.maxJobs);
+        metrics.buildSlots(builder->maxJobs());
+        if (!options.machinesFile.empty()) {
+            machinesFile.emplace(options.machinesFile);
+            readMachines(*builder);
+        }
     }
     if (options.scheduler) {
         Dispatcher::PresentFn present;
@@ -387,7 +402,9 @@ void Coordinator::tick()
     if (!builder) {
         return;
     }
-    builder->tick();
+    auto & bld = *builder;
+    readMachines(bld);
+    bld.tick();
     struct statvfs vfs{};
     if (options.minFree == 0 || statvfs(options.storeDir.c_str(), &vfs) != 0) {
         return;
@@ -395,8 +412,40 @@ void Coordinator::tick()
     const bool healthy = static_cast<uint64_t>(vfs.f_bavail) * vfs.f_frsize >= options.minFree;
     if (lastHealthy.exchange(healthy) != healthy) {
         logLine(LogLevel::info, {{"event", healthy ? "healthy" : "unhealthy"}, {"reason", std::string(Builder::name(Builder::Unavailable::lowDisk))}});
-        builder->setUnavailable(Builder::Unavailable::lowDisk, !healthy);
+        bld.setUnavailable(Builder::Unavailable::lowDisk, !healthy);
     }
+}
+
+void Coordinator::readMachines(Builder & bld)
+{
+    if (!machinesFile) {
+        return;
+    }
+    auto read = machinesFile->changed();
+    if (!read) {
+        return;
+    }
+    bld.setMachines(std::move(read->machines));
+    // The count is what the builder states now.
+    logLine(LogLevel::info, {{"event", "machines"}, {"count", std::to_string(bld.machineCount())}, {"error", read->error}});
+}
+
+void Coordinator::reloadNixConfig()
+{
+    if (!builder || options.maxJobs != 0) {
+        return;
+    }
+    unsigned jobs = 0;
+    try {
+        jobs = nixMaxJobs();
+    } catch (nix::Error & err) {
+        // A value nix refuses must not end a daemon that has builds running.
+        logLine(LogLevel::info, {{"event", "max_jobs_unreadable"}, {"error", nix::filterANSIEscapes(err.info().msg.str(), true)}});
+        return;
+    }
+    logLine(LogLevel::info, {{"event", "max_jobs"}, {"from", std::to_string(builder->maxJobs())}, {"to", std::to_string(jobs)}});
+    metrics.buildSlots(jobs);
+    builder->setMaxJobs(jobs);
 }
 
 } // namespace nixgrpc
