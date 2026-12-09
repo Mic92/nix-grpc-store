@@ -49,7 +49,8 @@ class Cache
             : client(cfg)
             , push(cfg.pushArgv)
             , verifyingPush(withVerify(cfg.pushArgv))
-            , cacheUrl(cfg.cacheUrl)
+            // Without nix's store parameters, such as ?priority=10.
+            , cacheUrl(cfg.cacheUrl.substr(0, cfg.cacheUrl.find('?')))
         {
             while (cacheUrl.ends_with('/')) {
                 cacheUrl.pop_back();
