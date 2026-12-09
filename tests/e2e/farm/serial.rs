@@ -650,6 +650,55 @@ fn interrupting_the_client_stops_the_build_on_the_worker() {
 }
 
 #[test]
+fn a_client_interrupted_while_its_build_waits_for_a_worker_leaves() {
+    farm_ready();
+    succeed(
+        CLIENT,
+        &[
+            "systemd-run",
+            "--unit",
+            "idle",
+            "nix",
+            "build",
+            "--store",
+            &envoy(),
+            "--eval-store",
+            "auto",
+            "-f",
+            &expr("JOB"),
+            "--argstr",
+            "tag",
+            "idle",
+            "--arg",
+            "features",
+            r#"["gpu"]"#,
+        ],
+    );
+    // A client that does not leave must not stay for the next test.
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            run_t(CLIENT, &["systemctl", "stop", "idle"], 120);
+        }
+    }
+    let _stop = Stop;
+    // No worker offers the feature: the build waits at the scheduler and no
+    // call of the client runs.
+    let unplaceable = format!(
+        r#"nix_grpc_sched_system{{features="gpu",kind="unplaceable",system="{}"}}"#,
+        system()
+    );
+    retry(60, "one unplaceable build", || {
+        gauge(leader(), &unplaceable) == 1
+    });
+    succeed(CLIENT, &["systemctl", "kill", "-s", "INT", "idle"]);
+    wait_unit_done("idle", 20);
+    retry(30, "no unplaceable build", || {
+        gauge(leader(), &unplaceable) == 0
+    });
+}
+
+#[test]
 fn a_deploy_mid_build_drains_and_the_new_generation_takes_over() {
     farm_ready();
     spawn_build("sw", "sw");
@@ -735,6 +784,67 @@ fn queue_gauges_show_a_burst_while_every_build_blocks() {
         &format!(r#"nix_grpc_queue_seconds_count{{system="{sys}"}}"#),
     );
     assert!(waits >= slots + 2, "{waits}");
+}
+
+/// A builder the balancer cannot connect to still holds its session with
+/// the scheduler and is given builds. The client hands each one back, and
+/// that first bounce off the builder costs none of `reschedule-retries`.
+#[test]
+fn a_builder_the_balancer_cannot_reach_hands_its_builds_to_another() {
+    farm_ready();
+    let sys = system();
+    let ldr = leader();
+    let cut = standby();
+    fn reject(node: Node, op: &str) {
+        succeed(
+            node,
+            &["iptables", op, "INPUT", "-p", "tcp", "-s", "lb", "--dport", "50051", "-j", "REJECT", "--reject-with", "tcp-reset"],
+        );
+    }
+    struct Accept(Node);
+    impl Drop for Accept {
+        fn drop(&mut self) {
+            reject(self.0, "-D");
+        }
+    }
+    reject(cut, "-I");
+    let accept = Accept(cut);
+    retry(30, "the balancer lost the builder", || unhealthy(&sys).contains(&cut));
+    // Slow builds only the leader offers (its feature) take all its slots,
+    // one more waits: the build below can only be placed on `cut` first.
+    // No `$` or `%`: systemd-run expands both in the command line.
+    let feature = if ldr == WORKER1 { "vip" } else { "w2" };
+    let fill = format!(
+        r#"map (i: derivation {{ name = "unreach-fill-" + toString i; system = builtins.currentSystem; requiredSystemFeatures = [ "{feature}" ]; builder = "/bin/sh"; args = [ "-c" ("/bin/sh -c 'read -t 90 x < /dev/zero'; echo " + toString i + " > " + builtins.placeholder "out") ]; }}) (builtins.genList (i: i) {n})"#,
+        n = gauge_sum(ldr, r#"kind="slots""#) + 1
+    );
+    let farm = |unit: &str, store: &str, e: &str| {
+        succeed(
+            CLIENT,
+            &["systemd-run", "--unit", unit, "nix", "build", "--no-link", "--store", store, "--eval-store", "auto", "--impure", "--expr", e],
+        );
+    };
+    farm("unreach-fill", &envoy(), &fill);
+    retry(60, "the leader's slots are taken", || gauge_sum(ldr, r#"kind="queued""#) >= 1);
+    let refused = events(ldr, "refused");
+    farm(
+        "unreach",
+        &format!("{}&reschedule-retries=0", envoy()),
+        &format!(r#"import {} {{ tag = "unreach"; }}"#, expr("JOB")),
+    );
+    // Nothing frees the leader before the client has handed the build back,
+    // or given up.
+    retry(60, "the build bounced off the builder", || {
+        events(ldr, "refused") > refused || run_t(CLIENT, &["systemctl", "is-active", "-q", "unreach"], 60).code != 0
+    });
+    release_until_done("unreach", 300);
+    release_until_done("unreach-fill", 300);
+    drop(accept);
+    assert_unit_success("unreach");
+    assert!(events(ldr, "refused") > refused);
+    assert_unit_success("unreach-fill");
+    wait_members(&sys, &WORKERS);
+    retry(60, "scheduler settled", settled);
 }
 
 fn has_vip_build_info(line: &str) -> bool {
@@ -953,4 +1063,103 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
         missed(WORKER1) > missed1 && missed(WORKER2) > missed2,
         "not both users missed {input}"
     );
+}
+
+/// Moves the scheduler to `w`.
+fn lead(w: Node) {
+    if leader() == w {
+        return;
+    }
+    let was = leader();
+    let pattern = "event=scheduler_take_over";
+    let before = journal_count(w, UNIT, pattern);
+    succeed(was, &["systemctl", "stop", "nix-grpc-daemon.service"]);
+    wait_journal_above(w, UNIT, pattern, before, 30);
+    succeed(was, &["systemctl", "start", "nix-grpc-daemon.service"]);
+    wait_members(&system(), &WORKERS);
+    retry(60, "scheduler settled", settled);
+    assert_eq!(leader(), w);
+}
+
+#[test]
+fn a_build_whose_stream_is_cut_while_its_client_rests_goes_on() {
+    farm_ready();
+    // Then the balancer's connections to worker1 carry the build only.
+    lead(WORKER2);
+    succeed(
+        CLIENT,
+        &[
+            "systemd-run",
+            "--unit",
+            "flap",
+            "nix",
+            "build",
+            "--store",
+            // Cuts after which the client attaches again do not count.
+            &format!("{}&reschedule-retries=1", envoy()),
+            "--eval-store",
+            "auto",
+            "-f",
+            &expr("SLOW"),
+            "--argstr",
+            "tag",
+            "flap",
+            "--arg",
+            "features",
+            r#"["vip"]"#,
+        ],
+    );
+    // A failure here must not leave its build to the next test.
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            run_t(CLIENT, &["systemctl", "kill", "-s", "CONT", "flap"], 60);
+            run_t(CLIENT, &["systemctl", "stop", "flap"], 60);
+            release_slow();
+        }
+    }
+    let _stop = Stop;
+    wait_building();
+    assert_eq!(building(), [WORKER1]);
+    let ip = env("NGS_WORKER1_IP");
+    // The scheduler's line for a build its builder ended.
+    let ended = || journal_count(WORKER2, UNIT, "slow-flap.*outcome=CANCELLED");
+    let ended0 = ended();
+    // The first cut finds the client frozen. After the others the client
+    // rests by itself before it asks again, and only its follow keeps the
+    // scheduler from ending the build meanwhile.
+    for cut in 1..=3 {
+        let attached = events(WORKER1, "attached");
+        if cut == 1 {
+            // Frozen, the client cannot ask for its build again.
+            succeed(CLIENT, &["systemctl", "kill", "-s", "STOP", "flap"]);
+        }
+        // Like a tunnel or proxy on the way resetting the stream.
+        succeed(LB, &["ss", "-tK", "dst", &ip, "dport", "=", ":50051"]);
+        if cut == 1 {
+            // Far longer than a builder takes to see that its call is gone.
+            sleep(3);
+            succeed(CLIENT, &["systemctl", "kill", "-s", "CONT", "flap"]);
+        }
+        let mut again = false;
+        for _ in 0..60 {
+            again = events(WORKER1, "attached") > attached;
+            if again || ended() > ended0 {
+                break;
+            }
+            sleep(1);
+        }
+        assert_eq!(
+            ended(),
+            ended0,
+            "the builder ended the build while its client rested (cut {cut})"
+        );
+        assert!(
+            again,
+            "the client did not attach to its build within 60 s of cut {cut}"
+        );
+    }
+    release_slow();
+    wait_unit_done("flap", 90);
+    assert_unit_success("flap");
 }

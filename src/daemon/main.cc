@@ -77,6 +77,7 @@
 #include <nix/util/unix-domain-socket.hh>
 #include <nix/util/util.hh>
 
+#include "build-answer.hh"
 #include "build-log.hh"
 #include "acl.hh"
 #include "auth.hh"
@@ -836,6 +837,7 @@ public:
         std::function<bool()> gone; // it no longer waits for the result
         nixgrpc::BuildEventSink log;
         bool cacheLost = false;   // it builds again because the cache lost the NAR
+        bool keeps = false;       // it cancels at the scheduler: `gone` alone does not end the build
         std::string missingInput; // out: the input that could not be fetched
     };
 
@@ -963,7 +965,7 @@ public:
                 return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
             }
         }
-        auto adm = builder.admit(drvName);
+        auto adm = builder.admit(drvName, caller.keeps);
         if (!adm) {
             metrics.event("unexpected_build");
             return {grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here: " + drvName};
@@ -1044,7 +1046,7 @@ public:
         std::vector<std::pair<std::string, uint64_t>> & outputs) -> grpc::Status
     {
         auto const cancelled = [&] -> bool {
-            return (caller.gone() && shared.attached == 0) || shared.revoked || stopSignal >= nixgrpc::kCancelBuilds;
+            return shared.uncalled(caller.gone()) || shared.revoked || stopSignal >= nixgrpc::kCancelBuilds;
         };
         nixgrpc::Metrics::Phase phase(metrics, "BuildDerivation", "substitute");
         // Roots inputs and outputs until publish is done.
@@ -1111,7 +1113,7 @@ public:
         const nix::remote::BuildDerivationRequest * request,
         BuildWriter * writer) -> grpc::Status override
     {
-        return guarded([&] -> grpc::Status {
+        auto status = guarded([&] -> grpc::Status {
             auto const rpc = begin(*context, "BuildDerivation", nixgrpc::Role::write, request->build_mode());
             // The whole call, attachers too: the drain waits for it.
             nixgrpc::Metrics::Held const inflight(metrics, "BuildDerivation");
@@ -1146,6 +1148,7 @@ public:
                 .gone = [context] -> bool { return context->IsCancelled(); },
                 .log = sendLogLine,
                 .cacheLost = context->client_metadata().contains("x-nix-cache-lost"),
+                .keeps = request->cancels_at_scheduler(),
             };
             if (auto const status =
                     build(caller, *localStore, drvPath, drv, request->assign_id(), mode, limits, inputs, *chunk.mutable_done());
@@ -1166,6 +1169,10 @@ public:
                  {"input_s", std::to_string(static_cast<int>(inputs.seconds))}});
             return grpc::Status::OK;
         });
+        // So the client tells this answer from a stream that broke under the
+        // call, whatever its message quotes (nixgrpc::buildGoesOn).
+        nixgrpc::markAnswered(*context);
+        return status;
     }
 
     auto FetchNars(
