@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include <google/protobuf/unknown_field_set.h>
+
 #include "dispatcher.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
@@ -175,6 +177,29 @@ void aWorkerThatRestedGetsItsDerivationBack()
     farm.disp.workerGone(busy.conn);
 }
 
+// A Load that states max_jobs changes the slots of a connected worker. The
+// Loads of the test above state none and leave them.
+void aLoadWithMaxJobsChangesTheSlots()
+{
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1", 1);
+    farm.want("a.drv");
+    farm.want("b.drv");
+    assert(worker.expected == std::vector<std::string>{"a.drv"});
+
+    // As read from the wire: max_jobs is field 3.
+    constexpr int maxJobsField = 3;
+    nix::remote::Load sent;
+    sent.mutable_unknown_fields()->AddVarint(maxJobsField, 2);
+    nix::remote::WorkerMsgs grown;
+    bool const parsed = grown.add_msgs()->mutable_load()->ParseFromString(sent.SerializeAsString());
+    assert(parsed);
+    farm.disp.workerMsgs(worker.conn, grown);
+    assert((worker.expected == std::vector<std::string>{"a.drv", "b.drv"}));
+    farm.disp.workerGone(worker.conn);
+}
+
 // A worker that gives back build after build for a failure of its own gets
 // none for a while. Its client waits and is not told the build has no worker.
 void aFailingWorkerIsRested()
@@ -300,6 +325,7 @@ try {
     aSystemWithoutBuildersGetsEveryBuilder();
     aClientThatCannotReachItsWorkerIsSentElsewhere();
     aWorkerThatRestedGetsItsDerivationBack();
+    aLoadWithMaxJobsChangesTheSlots();
     aFailingWorkerIsRested();
     aBuildGivenBackForAFailureOfItsWorkerWaitsForTheOther();
     aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker();
