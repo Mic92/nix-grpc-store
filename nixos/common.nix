@@ -350,7 +350,19 @@ in
     maxJobs = lib.mkOption {
       type = lib.types.nullOr (lib.types.ints.between 1 63);
       default = null;
-      description = "Concurrent builds. Defaults to `nix.settings.max-jobs`.";
+      description = "Concurrent builds. Defaults to `nix.settings.max-jobs`, read again on SIGHUP.";
+    };
+    machinesFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        The machines this builder's nix-daemon hands builds on to, as JSON:
+        `{"machines": [{"systems": {"<system>": [<features>]}, "jobs": N}]}`.
+        Read at start and whenever it changes. The builder then gets a build
+        only while, by the scheduler's count, a machine that can run it has
+        a free slot; a build none of them can run is bounded by `maxJobs`
+        alone. Absent or unreadable, it bounds nothing.
+      '';
     };
     lookupThreads = lib.mkOption {
       type = lib.types.nullOr (lib.types.ints.between 1 1024);
