@@ -335,7 +335,9 @@ gone() { for c in "$@"; do case $(systemctl show -P ActiveState "$c") in inactiv
 while kill -0 "$a" 2>/dev/null && ! c=$(gone "$@"); do sleep 1; done
 if kill -0 "$a" 2>/dev/null; then
   kill "$a" "$p" 2>/dev/null
-  # The line may have come just before the client ended.
+  # The line may have come just before the client ended; --sync waits until
+  # journald has taken what the client wrote.
+  journalctl --sync
   [ "$(journalctl -u "$u" -q --no-pager --case-sensitive=true --grep "$g" | wc -l)" -gt "$n" ] && exit 0
   echo "$c ended before the line" >&2; journalctl -u "$c" --no-pager >&2; exit 3
 fi
@@ -373,7 +375,9 @@ pub fn retry(clients: &[(Node, &str)], what: &str, mut f: impl FnMut() -> bool) 
             return;
         }
         if let Some(&(node, c)) = clients.iter().find(|&&(node, c)| ended(node, c)) {
-            // It may have brought the state about just before it ended.
+            // It may have brought the state about just before it ended; let
+            // journald take what it wrote first.
+            query(node, &["journalctl", "--sync"]);
             if f() {
                 return;
             }

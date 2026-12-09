@@ -85,6 +85,8 @@
           while not cond():
               for m, unit in clients:
                   if ended(m, unit):
+                      # Once journald has taken what the client wrote.
+                      m.execute("journalctl --sync", timeout=None)
                       if cond():
                           return
                       journal = m.execute(f"journalctl -a --no-pager -u {unit}", timeout=None)[1]
