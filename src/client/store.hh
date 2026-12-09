@@ -502,6 +502,7 @@ public:
 
         struct Bounced {
       bool refused = false; // the worker answered that it cannot serve builds now, or was not reachable
+      bool cut = false;     // the stream broke: the worker may still hold the build
     };
         struct MissingInput {
       StorePath path;
