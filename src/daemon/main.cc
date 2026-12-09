@@ -1404,10 +1404,11 @@ void resume(Succession & next, nixgrpc::Metrics & metrics)
     } catch (std::exception & err) {
         logLine(LogLevel::info, {{"event", "metrics_unavailable"}, {"error", err.what()}});
     }
-    next.acceptor->start();
     next.paused = false;
-    // A stop that came meanwhile keeps the builder out for good.
+    // A stop that came meanwhile keeps the builder out, and new connections
+    // in the listen queue, for good.
     if (stopSignal == 0) {
+        next.acceptor->start();
         next.builder->setUnavailable(nixgrpc::Builder::Unavailable::stopping, false);
     }
 }
@@ -1570,6 +1571,10 @@ void serve(
         } else {
             if (!draining) {
                 draining = true;
+                // New connections wait in the listen queue for the next activation.
+                if (gen.acceptor && !gen.acceptor->stop(tick)) {
+                    logLine(LogLevel::info, {{"event", "acceptor_stuck"}});
+                }
                 startDraining(server, coord);
             }
             nixgrpc::drainTick(coord, service);
