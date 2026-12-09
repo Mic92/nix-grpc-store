@@ -248,6 +248,22 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
             options.sandboxWrite.emplace_back(next());
         } else if (arg == "--min-free") {
             options.minFree = parseSize(next());
+        } else if (arg == "--take-over") {
+            // NOLINTNEXTLINE(misc-include-cleaner): pid_t comes from <unistd.h>.
+            auto pid = parseInt<pid_t>(next());
+            // Not 0 or below: kill() reads those as groups of processes. Not 1:
+            // init is no unit's main process.
+            if (!pid || *pid <= 1) {
+                throw nix::Error("--take-over expects the PID of the unit's main process");
+            }
+            options.takeOverFrom = pid;
+        } else if (arg == "--session-ttl") {
+            auto secs = parseInt<unsigned>(next());
+            // 0 would end each session at the next tick, between its calls.
+            if (!secs || *secs == 0) {
+                throw nix::Error("--session-ttl expects a positive number of seconds");
+            }
+            options.sessionTtl = std::chrono::seconds(*secs);
         } else {
             throw nix::Error("unknown flag '%s'", arg);
         }
@@ -289,6 +305,9 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
         options.advertise = tunnel::nodeName(tunnel::certName(options.tlsCert), options.workerName);
     }
     options.advertise = bracketHost(options.advertise);
+    if (options.takeOverFrom && !options.handsOver()) {
+        throw nix::Error("--take-over is for a node that is its own scheduler's only builder (--role builder,scheduler without --scheduler)");
+    }
     if (options.advertise.empty()) {
         options.advertise = options.listen;
     }
