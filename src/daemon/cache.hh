@@ -143,6 +143,8 @@ public:
     [[nodiscard]] auto lost(std::string_view hashPart) -> bool
     {
         constexpr long notFound = 404;
+        // As many as nix follows when it substitutes.
+        constexpr long maxRedirects = 10;
         auto const * url = lostUrl();
         if (url == nullptr) {
             return false;
@@ -153,6 +155,8 @@ public:
             return false;
         }
         http::Call narinfo(cacheUrl + "/" + key, "", std::nullopt);
+        narinfo.opt(CURLOPT_FOLLOWLOCATION, 1L);
+        narinfo.opt(CURLOPT_MAXREDIRS, maxRedirects);
         auto const status = narinfo.perform();
         if (status == notFound) {
             return true;
@@ -166,6 +170,8 @@ public:
             if (field.starts_with(urlField)) {
                 http::Call nar(cacheUrl + "/" + std::string(field.substr(urlField.size())), "", std::nullopt);
                 nar.opt(CURLOPT_NOBODY, 1L);
+                nar.opt(CURLOPT_FOLLOWLOCATION, 1L);
+                nar.opt(CURLOPT_MAXREDIRS, maxRedirects);
                 return nar.perform() == notFound;
             }
         }
