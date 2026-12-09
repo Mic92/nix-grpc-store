@@ -150,7 +150,7 @@ else
   module_suffix = 'so'
 endif
 
-shared_module('nix-grpc-store',
+client_plugin = shared_module('nix-grpc-store',
   sources : ['src/client/store.cc', 'src/client/build.cc', 'src/client/transfer.cc', 'src/client/channel.cc', gen],
   include_directories : [gen_inc, src_inc],
   cpp_pch : do_pch ? ['pch/client_pch.hh'] : [],
@@ -207,10 +207,11 @@ if build_server
     'src/daemon/options.cc',
     'src/daemon/tunnel.cc',
     'src/daemon/tunnels.cc',
+    'src/daemon/takeover.cc',
     {'darwin': 'src/daemon/sandbox-darwin.cc', 'linux': 'src/daemon/sandbox-linux.cc'}.get(host_machine.system(), 'src/daemon/sandbox-unsupported.cc'),
   ] + (host_machine.system() == 'darwin' ? ['src/daemon/sbpl.cc'] : [])
 
-  executable('nix-grpc-daemon',
+  daemon_exe = executable('nix-grpc-daemon',
     sources : daemon_sources + [gen, eds_gen],
     include_directories : [gen_inc, src_inc],
     cpp_pch : do_pch ? ['pch/daemon_pch.hh'] : [],
@@ -307,7 +308,21 @@ if build_server
       dependencies : [nix_util_dep],
       cpp_args : ['-UNDEBUG'],
     ))
+
+    test('takeover', executable('takeover-test',
+      sources : ['tests/takeover-test.cc', 'src/daemon/takeover.cc'],
+      include_directories : [src_inc, include_directories('src/daemon')],
+      dependencies : [nix_util_dep, grpc_dep],
+      cpp_args : ['-UNDEBUG'],
+    ))
   endif
+
+  test('take-over-option', executable('take-over-option-test',
+    sources : ['tests/take-over-option-test.cc', 'src/daemon/options.cc', 'src/daemon/tunnel.cc', 'src/daemon/tunnels.cc'],
+    include_directories : [src_inc, include_directories('src/daemon')],
+    dependencies : [nix_util_dep, nix_store_dep, grpc_dep, threads_dep, openssl_dep, ssl_dep, curl_dep, json_dep],
+    cpp_args : nix_compat_args + ['-UNDEBUG'],
+  ))
 
   test('acl', executable('acl-test',
     sources : ['tests/acl-test.cc'],
@@ -344,12 +359,13 @@ if build_server
     cpp_args : ['-UNDEBUG'],
   ))
 
-  test('local-store', executable('local-store-test',
+  local_store_test = executable('local-store-test',
     sources : ['tests/local-store-test.cc', gen],
     include_directories : [gen_inc, src_inc, include_directories('src/daemon')],
     dependencies : common_deps + [nix_store_dep, nix_util_dep],
-    cpp_args : ['-UNDEBUG'],
-  ))
+    cpp_args : nix_compat_args + ['-UNDEBUG'],
+  )
+  test('local-store', local_store_test)
 
   test('tunnel', executable('tunnel-test',
     sources : ['tests/tunnel-test.cc', 'src/daemon/tunnel.cc', 'src/daemon/tunnels.cc'],
@@ -410,6 +426,45 @@ if build_server
     dependencies : [threads_dep],
     cpp_args : ['-UNDEBUG'],
   ))
+
+  # These start the daemon itself, on ports it picks (tests/testdaemon.py).
+  # -B: importing the helper writes no bytecode into the source tree.
+  python = find_program('python3')
+  test('startup-line', python, args : ['-B', files('tests/startup-line-test.py'), daemon_exe], timeout : 180)
+  # Each waits for the keepalive's ping and then for the drop, about 80 s.
+  keepalive_test = ['-B', files('tests/keepalive-test.py')]
+  test('keepalive-daemon', python, args : keepalive_test + ['daemon', daemon_exe], timeout : 360)
+  test('keepalive-builder', python, args : keepalive_test + ['builder', daemon_exe], timeout : 360)
+  # The plugin as nix loads it, with one store query.
+  plugin_client = executable('plugin-client',
+    sources : ['tests/plugin-client.cc'],
+    dependencies : common_deps + [nix_store_dep, nix_util_dep, dependency('dl')],
+  )
+  test('keepalive-client', python, args : keepalive_test + ['client', plugin_client, client_plugin], timeout : 360)
+  test('listen', python, args : ['-B', files('tests/listen-test.py'), daemon_exe], timeout : 180)
+  # A test does not wait for good on a daemon that never logs its startup line.
+  test('testdaemon-bound', python, args : ['-B', files('tests/testdaemon-bound-test.py')], timeout : 120)
+  # The tests' greeter is done before their interpreter finalizes, or a
+  # traceback it is still writing aborts a test that passed.
+  test('testdaemon', python, args : ['-B', files('tests/testdaemon-test.py')], timeout : 60)
+  # The build that only a vanished client wanted ends, and is not placed again.
+  test('client-gone', python, args : ['-B', files('tests/client-gone-test.py'), daemon_exe], timeout : 360)
+  # A placement nobody claims whose outputs the node's store has is settled
+  # from that store by the daemon's own thread, while its client still waits.
+  test('built-here', python, args : ['-B', files('tests/built-here-test.py'), daemon_exe, local_store_test], timeout : 120)
+  # A client waiting on its Schedule stream notices a partition by its own
+  # pings, which get it no GOAWAY too_many_pings, and a store query they cut
+  # off is asked again.
+  keepalive_client = executable('keepalive-client',
+    sources : ['tests/keepalive-client.cc', 'src/client/channel.cc', gen],
+    include_directories : [gen_inc, src_inc, include_directories('src/client')],
+    cpp_args : nix_compat_args,
+    dependencies : common_deps + [nix_store_dep, nix_util_dep, openssl_dep],
+  )
+  test('client-keepalive', python,
+    args : ['-B', files('tests/client-keepalive-test.py'), daemon_exe, keepalive_client, plugin_client, client_plugin],
+    timeout : 360,
+  )
 endif
 
 # --- fuzzers ----------------------------------------------------------------
