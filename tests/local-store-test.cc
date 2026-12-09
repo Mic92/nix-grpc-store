@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -18,11 +19,13 @@
 #include <signal.h> // NOLINT(modernize-deprecated-headers): SIGPIPE is POSIX, not in <csignal>.
 #include <sys/socket.h>
 #include <sys/stat.h> // NOLINT(misc-include-cleaner): which header has S_IRWXU differs per platform.
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <nix/store/globals.hh>
 #include <nix/store/path.hh>
 #include <nix/util/error.hh> // NOLINT(misc-include-cleaner): which header has SysError differs per Nix version.
+#include <nix/util/file-system.hh>
 #include <nix/util/serialise.hh>
 #include <nix/util/terminal.hh>
 #include <nix/util/unix-domain-socket.hh>
@@ -92,6 +95,17 @@ auto longNarIsLost() -> bool
     }
 }
 
+// Whether the error nix throws for a write to `path` counts as a full disk.
+auto writeIsOutOfSpace(const std::string & path) -> bool
+{
+    try {
+        nix::writeFile(path, "x");
+    } catch (const std::exception & err) {
+        return LocalStore::outOfSpace(err);
+    }
+    return false;
+}
+
 auto run() -> int
 {
     nix::initLibStore();
@@ -139,6 +153,47 @@ auto run() -> int
     }
     if (LocalStore::lost(nix::SysError(ENOENT, "opening file '/nix/var/log/nix/drvs/x'"))) {
         std::println("FAIL a missing file counts as a lost nix-daemon");
+        status = EXIT_FAILURE;
+    }
+
+#ifdef __linux__
+    // Linux's /dev/full answers every write with ENOSPC.
+    if (!writeIsOutOfSpace("/dev/full")) {
+        std::println("FAIL a write the disk has no room for does not count as out of space");
+        status = EXIT_FAILURE;
+    }
+#endif
+    if (writeIsOutOfSpace((dir / "absent" / "file").string())) {
+        std::println("FAIL a write into a missing directory counts as out of space");
+        status = EXIT_FAILURE;
+    }
+    // What statvfs reports for a filesystem that counts no files: all zero.
+    if (LocalStore::outOfInodes({})) {
+        std::println("FAIL a filesystem that counts no files counts as out of inodes");
+        status = EXIT_FAILURE;
+    }
+    // Some blocks of 4 KiB left out of more.
+    constexpr uint64_t blockSize = 4096;
+    constexpr uint64_t blocksLeft = 10;
+    constexpr uint64_t bytesLeft = blockSize * blocksLeft;
+    struct statvfs left{};
+    left.f_blocks = blocksLeft * 2;
+    left.f_bavail = blocksLeft;
+    left.f_frsize = blockSize;
+    if (LocalStore::tooSmallFor(left, bytesLeft - 1)) {
+        std::println("FAIL a NAR smaller than what is left does not fit");
+        status = EXIT_FAILURE;
+    }
+    if (!LocalStore::tooSmallFor(left, bytesLeft)) {
+        std::println("FAIL a NAR of exactly what is left fits");
+        status = EXIT_FAILURE;
+    }
+    if (!LocalStore::tooSmallFor(left, bytesLeft + 1)) {
+        std::println("FAIL a NAR bigger than what is left fits");
+        status = EXIT_FAILURE;
+    }
+    if (LocalStore::tooSmallFor({}, UINT64_MAX)) {
+        std::println("FAIL a filesystem that counts no blocks has no room");
         status = EXIT_FAILURE;
     }
 
