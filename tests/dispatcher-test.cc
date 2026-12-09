@@ -11,6 +11,7 @@
 #include "dispatcher.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
+#include "scheduler.hh"
 
 namespace {
 
@@ -54,6 +55,26 @@ struct Farm
         wnt->set_system("x");
         wnt->set_refused(refused);
         disp.clientMsgs(client, msgs);
+    }
+
+    // Another client asks to have its build kept (Want.linger_s) and its
+    // stream ends.
+    void wantKeptAndLeave(const std::string & drv, uint32_t lingerS)
+    {
+        auto const other = disp.connectClient([](const nix::remote::SchedMsg &) -> bool { return true; }, {});
+        nix::remote::ClientMsgs msgs;
+        auto * wnt = msgs.add_msgs()->mutable_want();
+        wnt->set_drv_path(drv);
+        wnt->set_system("x");
+        wnt->set_linger_s(lingerS);
+        disp.clientMsgs(other, msgs);
+        disp.clientGone(other);
+    }
+
+    // The nix_grpc_sched_system series of the farm's one feature set.
+    [[nodiscard]] auto series(const std::string & kind) const -> double
+    {
+        return metrics.schedSystemNow("x", "", kind);
     }
 };
 
@@ -292,10 +313,111 @@ void aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes()
     farm.disp.workerGone(tunnelled.conn);
 }
 
+constexpr uint32_t askedS = 600; // more than the scheduler grants
+constexpr double holdMs = nixgrpc::sched::Core::holdMs;
+
+// A client asks to have its assigned build kept and leaves. The series say
+// so until a client is back for the build, and again once that one left.
+// The build is revoked when its hold ends, once, as without the asking, and
+// the round that ends the keeping exports the series.
+void aKeptAssignedBuildIsCountedAndRevokedOnce()
+{
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1");
+    farm.wantKeptAndLeave("a.drv", askedS);
+    constexpr double backMs = 2000; // a client is back for the build
+    constexpr double leftMs = 4000; // and has left again
+    farm.nowMs = backMs;
+    farm.disp.tick();
+    assert(farm.series("lingering") == 1 && farm.series("running") == 1);
+    farm.want("a.drv");
+    farm.nowMs = leftMs;
+    farm.disp.tick();
+    assert(farm.sentTo.size() == 1 && farm.series("lingering") == 0);
+    farm.disp.clientGone(farm.client);
+    farm.nowMs = leftMs + holdMs - 1;
+    farm.disp.tick();
+    assert(worker.revoked.empty() && farm.series("lingering") == 1);
+    farm.nowMs = leftMs + holdMs;
+    farm.disp.tick();
+    assert(worker.revoked == std::vector<std::string>{"a.drv"});
+    assert(farm.series("lingering") == 0);
+    farm.disp.workerGone(worker.conn);
+}
+
+// A build kept while it waits for a worker is forgotten when its time is
+// over, and the round that forgets it exports the series, with nothing
+// else going on.
+void aKeptWaitingBuildsEndIsExported()
+{
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1", 1);
+    farm.want("busy.drv");
+    farm.wantKeptAndLeave("q.drv", askedS);
+    farm.disp.tick();
+    assert(farm.series("lingering") == 1 && farm.series("queued") == 0);
+    farm.nowMs = holdMs;
+    farm.disp.tick();
+    assert(farm.series("lingering") == 0);
+    farm.disp.workerGone(worker.conn);
+}
+
+// A client is told its build is unplaceable and leaves, and the build is
+// kept. A worker that can run it comes and is busy, a client is back for
+// the build, and the worker goes: that client is told Unplaceable, as it
+// is for a build that was not kept.
+void aClientBackForAKeptBuildIsToldUnplaceable()
+{
+    Farm farm;
+    farm.wantKeptAndLeave("u.drv", askedS);
+    Session worker;
+    farm.hello(worker.conn, "w:1", 1);
+    farm.want("busy.drv");
+    farm.want("u.drv");
+    assert(farm.sentTo.size() == 1 && !farm.unplaceable);
+    farm.disp.workerGone(worker.conn);
+    assert(farm.unplaceable);
+}
+
+// The same build, kept, is reported as running by a worker's Hello, and a
+// client wants it only after the kept time: it is sent to that worker.
+// The worker goes and does not return within its hold: that client is
+// told Unplaceable too.
+void aClientAfterTheKeptTimeIsToldUnplaceable()
+{
+    constexpr uint64_t reported = 7; // the worker's id for its assignment
+    Farm farm;
+    farm.wantKeptAndLeave("v.drv", askedS);
+    Session worker;
+    nix::remote::WorkerMsgs msgs;
+    auto * hel = msgs.add_msgs()->mutable_hello();
+    hel->set_addr("w:1");
+    hel->add_systems("x");
+    hel->set_max_jobs(1);
+    auto * run = hel->add_running();
+    run->set_drv_path("v.drv");
+    run->set_assign_id(reported);
+    farm.disp.workerMsgs(worker.conn, msgs);
+    farm.nowMs = holdMs;
+    farm.disp.tick();
+    farm.want("v.drv");
+    assert(farm.sentTo.size() == 1 && !farm.unplaceable);
+    farm.disp.workerGone(worker.conn);
+    farm.nowMs = 3 * holdMs;
+    farm.disp.tick();
+    assert(farm.unplaceable);
+}
+
 } // namespace
 
 auto main() -> int
 try {
+    aKeptAssignedBuildIsCountedAndRevokedOnce();
+    aKeptWaitingBuildsEndIsExported();
+    aClientBackForAKeptBuildIsToldUnplaceable();
+    aClientAfterTheKeptTimeIsToldUnplaceable();
     aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes();
     aSystemWithoutBuildersGetsEveryBuilder();
     aClientThatCannotReachItsWorkerIsSentElsewhere();

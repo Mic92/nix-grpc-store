@@ -150,18 +150,41 @@ else
   module_suffix = 'so'
 endif
 
-shared_module('nix-grpc-store',
-  sources : ['src/client/store.cc', 'src/client/build.cc', 'src/client/transfer.cc', 'src/client/channel.cc', gen],
-  include_directories : [gen_inc, src_inc],
-  cpp_pch : do_pch ? ['pch/client_pch.hh'] : [],
+# The plugin itself: the store type and its settings, without gRPC, so that a
+# process that opens no grpc:// store does not load it.
+# GrpcStoreConfig::openStore loads the gRPC client below from the same
+# directory. See src/client/store-config.hh.
+client_plugin = shared_library('nix-grpc-store',
+  sources : ['src/client/store-config.cc'],
+  include_directories : [src_inc],
   # nix_plugin_entry() skips registering the store when the running Nix
   # version differs from the one the plugin was built against.
-  cpp_args : nix_compat_args + ['-DNIX_GRPC_BUILT_AGAINST_NIX="' + nix_store_dep.version() + '"'],
-  dependencies : common_deps + nix_header_deps + [openssl_dep],
+  cpp_args : nix_compat_args + [
+    '-DNIX_GRPC_MODULE_SUFFIX="' + module_suffix + '"',
+    '-DNIX_GRPC_BUILT_AGAINST_NIX="' + nix_store_dep.version() + '"',
+  ],
+  dependencies : nix_header_deps + [dependency('dl')],
   link_args : plugin_link_args,
   name_prefix : '',
   install : true,
   install_dir : get_option('libdir') / 'nix' / 'nix-grpc-store-versions' / nix_soversion,
+)
+
+shared_module('nix-grpc-store-impl',
+  sources : ['src/client/store.cc', 'src/client/build.cc', 'src/client/transfer.cc', 'src/client/channel.cc', gen],
+  include_directories : [gen_inc, src_inc],
+  cpp_pch : do_pch ? ['pch/client_pch.hh'] : [],
+  cpp_args : nix_compat_args,
+  dependencies : common_deps + nix_header_deps + [openssl_dep],
+  # For nixgrpc::lingerSeconds alone (store-config.cc). Its RUNPATH does not
+  # name its own directory: the dynamic linker binds it to the copy the
+  # loader already opened, which has the same soname.
+  link_with : client_plugin,
+  link_args : plugin_link_args,
+  name_prefix : '',
+  install : true,
+  install_dir : get_option('libdir') / 'nix' / 'nix-grpc-store-versions' / nix_soversion,
+  install_rpath : host_machine.system() == 'darwin' ? '@loader_path' : '',
 )
 
 # Loaded via nix.conf `plugin-files`. It dlopen()s the build matching the
