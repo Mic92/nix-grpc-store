@@ -955,11 +955,14 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
         missed(WORKER1) > missed1 && missed(WORKER2) > missed2,
         "not both users missed {input}"
     );
-    // Each miss named the input: the cache lost it.
-    assert_eq!(
-        (lost(WORKER1) - lost1, lost(WORKER2) - lost2),
-        (missed(WORKER1) - missed1, missed(WORKER2) - missed2),
-        "a miss of {input} was not counted as lost"
+    // A miss named the input: the cache lost it. A worker that asks the
+    // cache only after the rebuild was published counts a miss, not a loss.
+    let (lost1, lost2) = (lost(WORKER1) - lost1, lost(WORKER2) - lost2);
+    assert!(
+        lost1 + lost2 >= 1
+            && lost1 <= missed(WORKER1) - missed1
+            && lost2 <= missed(WORKER2) - missed2,
+        "losses {lost1} and {lost2} of {input} do not match its misses"
     );
 }
 
