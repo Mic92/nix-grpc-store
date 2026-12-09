@@ -98,8 +98,9 @@ a client reports that it cannot reach the builder.
 When a client loses its connection to the builder, the builder stops
 the build once no other client is attached to it. The client asks the
 scheduler again. If it reaches the builder while the build still runs,
-it attaches to it. Otherwise the build starts from the beginning. Ctrl-C
-stops the build immediately.
+it attaches to it. If another client kept it running and it has
+finished, the client gets its outputs. Otherwise the build starts from
+the beginning. Ctrl-C stops the build immediately.
 
 ## Before you begin
 
