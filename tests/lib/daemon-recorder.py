@@ -11,15 +11,17 @@ lock = threading.Lock()
 
 
 def pump(src, dst, record):
-    while data := src.recv(65536):
-        if record:
-            with lock, open(out, "ab") as f:
-                f.write(data)
-        dst.sendall(data)
     try:
-        dst.shutdown(socket.SHUT_WR)
-    except OSError:
-        pass
+        while data := src.recv(65536):
+            if record:
+                with lock, open(out, "ab") as f:
+                    f.write(data)
+            dst.sendall(data)
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
 
 
 if os.path.exists(listen):
