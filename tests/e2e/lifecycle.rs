@@ -118,6 +118,7 @@ fn connect_during_exit(how: &str) {
     let left = if how == "stop" { "event=signal_exit" } else { "event=idle_exit" };
     assert!(o.contains("held: yes"), "the daemon never sat in STOPPING=1:\n{o}");
     assert!(o.contains(&format!("exit line: {left}")), "the daemon left another way:\n{o}");
+    assert!(o.contains("release: yes"), "the client never reached the held daemon's listener:\n{o}");
     assert!(o.contains("client=0"), "the client failed:\n{o}");
     assert!(!o.contains(", retrying"), "the client lost its first connection:\n{o}");
     assert!(o.contains("late=0"), "the exiting daemon served it:\n{o}");
