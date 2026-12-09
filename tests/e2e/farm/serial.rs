@@ -928,6 +928,8 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
     lose_nar(&input);
     let missed = |w| events(w, "input_not_substitutable");
     let (missed1, missed2) = (missed(WORKER1), missed(WORKER2));
+    let lost = |w| events(w, "input_lost");
+    let (lost1, lost2) = (lost(WORKER1), lost(WORKER2));
     let users = format!(
         r#"map (f: (import {dep} {{ tag = "{tag}"; salt = f; features = [ "vip" ]; jobFeatures = [ f ]; }}).job) [ "vip" "w2" ]"#
     );
@@ -953,4 +955,269 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
         missed(WORKER1) > missed1 && missed(WORKER2) > missed2,
         "not both users missed {input}"
     );
+    // Each miss named the input: the cache lost it.
+    assert_eq!(
+        (lost(WORKER1) - lost1, lost(WORKER2) - lost2),
+        (missed(WORKER1) - missed1, missed(WORKER2) - missed2),
+        "a miss of {input} was not counted as lost"
+    );
+}
+
+/// An input whose narinfo the bucket lost, while niks3 still holds it, is
+/// named and built anew.
+#[test]
+fn an_input_whose_narinfo_the_cache_lost_is_built_again() {
+    farm_ready();
+    let tag = "lostinfo";
+    let inp = input_only_in_the_cache(tag);
+    lose(&format!("{}.narinfo", &inp["/nix/store/".len()..][..32]));
+    let lost = || events(WORKER1, "input_lost");
+    let lost0 = lost();
+    let built = build_dep_job(&envoy(), tag, r#"["vip"]"#, 240);
+    assert_eq!(built.code, 0, "the build failed: {}", built.stderr);
+    assert!(
+        built.stderr.contains(&format!("farm lacks '{inp}'")),
+        "{inp} was not built anew: {}",
+        built.stderr
+    );
+    assert!(lost() > lost0, "the miss of {inp} was not counted as lost");
+}
+
+/// An input that niks3 no longer lists, which another substituter offers but
+/// worker1 cannot get from it, is given back, not named and built anew: the
+/// cache did not lose it. niks3's GC takes it after the client counted the
+/// farm holding it, while the job waits for worker1's one slot. Named to run
+/// before an_input_fetch_that_fails_is_given_back_not_rebuilt: if that one
+/// fails early, worker1's connections still shun the cache for 60 s.
+#[test]
+fn a_root_niks3_dropped_after_planning_is_given_back_not_rebuilt() {
+    farm_ready();
+    let tag = "dropped";
+    let inp = input_only_in_the_cache(tag);
+    let narinfo = format!("{}.narinfo", &inp["/nix/store/".len()..][..32]);
+    let nar = nar_of(&inp);
+    // Offered by the other substituter too, signed with the cache's key,
+    // which the builders trust.
+    let offer = env("NGS_OFFER_URL");
+    succeed(
+        CLIENT,
+        &[
+            "nix",
+            "copy",
+            "--no-check-sigs",
+            "--from",
+            &env("NGS_NIKS3_URL"),
+            "--to",
+            &offer,
+            &inp,
+        ],
+    );
+    let slow = "dropped-slow";
+    succeed(
+        CLIENT,
+        &[
+            "systemd-run",
+            "--unit",
+            slow,
+            "nix",
+            "build",
+            "--store",
+            &envoy(),
+            "--eval-store",
+            "auto",
+            "-f",
+            &expr("SLOW"),
+            "--argstr",
+            "tag",
+            slow,
+            "--arg",
+            "features",
+            r#"["vip"]"#,
+        ],
+    );
+    retry(60, "worker1 runs the slow build", || {
+        building().contains(&WORKER1)
+    });
+    let job = "dropped-job";
+    succeed(
+        CLIENT,
+        &[
+            "systemd-run",
+            "--unit",
+            job,
+            "nix",
+            "build",
+            "-L",
+            "--no-link",
+            "--store",
+            &format!("{}&reschedule-retries=2", envoy()),
+            "--eval-store",
+            "auto",
+            "-f",
+            &expr("DEP"),
+            "job",
+            "--argstr",
+            "tag",
+            tag,
+            "--arg",
+            "features",
+            r#"["vip"]"#,
+        ],
+    );
+    retry(60, "the job waits for worker1", || {
+        gauge_sum(leader(), r#"kind="queued""#) >= 1
+    });
+    // niks3's GC takes it: niks3 no longer lists it, nothing in the bucket.
+    succeed(
+        LB,
+        &[
+            "runuser",
+            "-u",
+            "postgres",
+            "--",
+            "psql",
+            "-d",
+            "niks3",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            &format!(
+                "UPDATE objects SET deleted_at = timezone('UTC', now()), \
+                 first_deleted_at = timezone('UTC', now()) WHERE key = '{narinfo}'"
+            ),
+        ],
+    );
+    lose(&narinfo);
+    lose(&nar);
+    // And no builder gets its NAR from the other substituter.
+    succeed(
+        CLIENT,
+        &[
+            "sh",
+            "-c",
+            r#"rm "$1/$(sed -n 's/^URL: //p' "$1/$2")""#,
+            "sh",
+            offer.trim_start_matches("file://"),
+            &narinfo,
+        ],
+    );
+    let count = |kind| events(WORKER1, kind);
+    let (lost0, missed0) = (count("input_lost"), count("input_not_substitutable"));
+    release_slow();
+    wait_unit_done(&format!("{slow} {job}"), 240);
+    let out = query(CLIENT, &["journalctl", "-u", job, "-o", "cat", "--no-pager"]);
+    assert_ne!(unit_result(CLIENT, job), "success", "{out}");
+    assert!(out.contains("gave up after 3 reschedules"), "{out}");
+    assert!(
+        out.contains("there is no substituter that can build it"),
+        "not the input that failed: {out}"
+    );
+    assert!(!out.contains("farm lacks"), "built anew: {out}");
+    assert_eq!(count("input_lost"), lost0);
+    assert!(count("input_not_substitutable") - missed0 >= 3);
+}
+
+/// Until this is dropped, the cache (port 5751) resets worker1's downloads
+/// of one NAR as root, which its nix-daemon runs as. Everything else still
+/// comes, and nix-grpc-daemon, another user, still reaches that NAR.
+struct NarRefused(String);
+
+impl NarRefused {
+    fn new(nar: &str) -> Self {
+        let refused = Self(format!("GET /{nar}"));
+        for tables in ["iptables", "ip6tables"] {
+            succeed(WORKER1, &refused.rule(tables, "-I"));
+        }
+        refused
+    }
+
+    fn rule<'a>(&'a self, tables: &'a str, op: &'a str) -> Vec<&'a str> {
+        vec![
+            tables,
+            op,
+            "OUTPUT",
+            "-p",
+            "tcp",
+            "--dport",
+            "5751",
+            "-m",
+            "owner",
+            "--uid-owner",
+            "0",
+            "-m",
+            "string",
+            "--algo",
+            "bm",
+            "--string",
+            self.0.as_str(),
+            "-j",
+            "REJECT",
+            "--reject-with",
+            "tcp-reset",
+        ]
+    }
+}
+
+impl Drop for NarRefused {
+    fn drop(&mut self) {
+        for tables in ["iptables", "ip6tables"] {
+            run_t(WORKER1, &self.rule(tables, "-D"), 60);
+        }
+    }
+}
+
+/// A NAR download that fails is not a NAR the cache lost: the input is not
+/// named, and the client asks the scheduler again instead of building it.
+#[test]
+fn an_input_fetch_that_fails_is_given_back_not_rebuilt() {
+    farm_ready();
+    let tag = "fetchfail";
+    let inp = input_only_in_the_cache(tag);
+    let store = format!("{}&reschedule-retries=2", envoy());
+    let count = |kind| events(WORKER1, kind);
+    let (lost0, missed0) = (count("input_lost"), count("input_not_substitutable"));
+    let failed = {
+        let _refused = NarRefused::new(&nar_of(&inp));
+        build_dep_job(&store, tag, r#"["vip"]"#, 240)
+    };
+    let failed_at = Instant::now();
+    assert!(
+        failed.code != 0 && failed.stderr.contains("gave up after 3 reschedules"),
+        "{}",
+        failed.combined()
+    );
+    // What nix says for a NAR the cache lost too.
+    assert!(
+        failed
+            .stderr
+            .contains("there is no substituter that can build it"),
+        "not the NAR download that failed: {}",
+        failed.stderr
+    );
+    assert!(
+        !failed.stderr.contains("farm lacks"),
+        "built anew on a fetch that failed: {}",
+        failed.stderr
+    );
+    assert_eq!(count("input_lost"), lost0);
+    // One per placement: 3 the client counts, and maybe one it does not, for
+    // a message it reads as the worker going away: goneAway (retry.hh)
+    // matches the "Connection reset" in nix's error.
+    let missed = count("input_not_substitutable") - missed0;
+    assert!((3..=4).contains(&missed), "{missed} placements missed the input");
+    assert!(holders(&inp).is_empty(), "{:?}", holders(&inp));
+    // Without the reset worker1 gets the input, no build of it needed: on a
+    // connection of its own while the ones that failed still shun the cache.
+    let mut last = String::new();
+    retry(150, "the build gets the input again", || {
+        let o = build_dep_job(&store, tag, r#"["vip"]"#, 120);
+        last = o.stderr;
+        o.code == 0
+    });
+    assert!(!last.contains("farm lacks"), "{last}");
+    assert_eq!(holders(&inp), [WORKER1]);
+    // nix shuns a cache for 60 s on a connection a download from it failed
+    // on, and worker1's daemon keeps those connections: their queries fail
+    // until then. Leave the farm as the next tests expect it.
+    std::thread::sleep(std::time::Duration::from_secs(65).saturating_sub(failed_at.elapsed()));
 }

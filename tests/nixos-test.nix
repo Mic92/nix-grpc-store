@@ -127,6 +127,37 @@ pkgs.testers.runNixOSTest {
         }
       '';
 
+      # An input, fixed-output like a fetched source, and a consumer of it
+      # that also waits for a gate, which runs until a test releases it.
+      environment.etc."gc.nix".text = ''
+        let
+          input = derivation {
+            name = "gc-input";
+            system = builtins.currentSystem;
+            builder = "/bin/sh";
+            args = [ "-c" "echo GC-INPUT-BUILT >&2; printf %s gc > $out" ];
+            outputHashMode = "flat";
+            outputHashAlgo = "sha256";
+            outputHash = builtins.hashString "sha256" "gc";
+          };
+          gate = derivation {
+            name = "gc-gate";
+            system = builtins.currentSystem;
+            builder = "/bin/sh";
+            args = [ "-c" "/bin/sh -c 'read -t 90 x < /dev/zero'; echo gate > $out" ];
+          };
+        in
+        {
+          inherit input;
+          consumer = derivation {
+            name = "gc-consumer";
+            system = builtins.currentSystem;
+            builder = "/bin/sh";
+            args = [ "-c" "read x < ''${input}; read y < ''${gate}; echo $x $y > $out" ];
+          };
+        }
+      '';
+
       # Bench corpora as input-addressed outputs: CA paths from `nix store
       # add` are re-hashed on import (RewritingSink), skewing the benchmark.
       environment.etc."blob.nix".text = ''
