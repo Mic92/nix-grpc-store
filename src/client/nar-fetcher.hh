@@ -390,7 +390,8 @@ private:
                     // A path cut off mid-NAR cannot resume, but the ones not
                     // started yet can go on a fresh stream.
                     auto const cutOff = std::ranges::stable_partition(pending, &NarSpool::untouched, &Pending::spool);
-                    if (cutOff.begin() == pending.begin() || !fetcher.retry.shouldRetry(status, backoff)) {
+                    if (cutOff.begin() == pending.begin() || stop.stop_requested()
+                        || !fetcher.retry.shouldRetry(status, backoff)) {
                         failAll(pending, cause);
                         return;
                     }
