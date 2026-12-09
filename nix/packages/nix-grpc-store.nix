@@ -62,14 +62,20 @@ stdenv.mkDerivation {
         ../../tests/farm-client-test.sh
         ../../tests/oidc-test.cc
         ../../tests/oidc-test.sh
+        ../../tests/fatal-error-test.sh
+        ../../tests/logfmt-plain-test.cc
         ../../tests/acl-test.cc
         ../../tests/build-log-test.cc
         ../../tests/xfcc-test.cc
         ../../tests/sbpl-test.cc
         ../../tests/sandbox-test.cc
+        ../../tests/takeover-test.cc
+        ../../tests/take-over-option-test.cc
+        ../../tests/session-ttl-option-test.cc
         ../../tests/log-spill-test.cc
         ../../tests/push-test.cc
         ../../tests/daemon-probe-test.cc
+        ../../tests/drain-pass-test.cc
         ../../tests/tunnel-test.cc
         ../../tests/builder-test.cc
         ../../tests/local-store-test.cc
