@@ -160,5 +160,9 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     nixPkgs = nixPackages;
     module = nixosModule;
   };
+
+  # The daemon the images carry, built against nixpkgs' Nix, without
+  # building the images or booting k3s.
+  image-daemon = packages.image-daemon;
 }
 // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") { inherit k3s; }
