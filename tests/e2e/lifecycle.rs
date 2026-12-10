@@ -91,8 +91,10 @@ fn connect_during_exit(how: &str) {
                echo "exit line: $(journalctl _PID="$pid" -o cat | grep -o -m1 -E "event=(idle|signal)_exit")"
                timeout "$attempt" nix store info --store "$store" </dev/null >"$log/client" 2>&1 &
                client=$!
+               # Queued on the listener, then seen still held: queued during the hold.
+               queued() { ss -Hltn "sport = :50051" | grep -q "^LISTEN *[1-9]" && stopping_held && echo "queued while held"; }
                released() {
-                 ss -Hltn "sport = :50051" | grep -q "^LISTEN *[1-9]" || ! kill -0 "$client" ||
+                 queued || ! kill -0 "$client" ||
                    journalctl _PID="$pid" -o cat | grep -A1000 -E "event=(idle|signal)_exit" | grep -q event=rpc_start
                }
                poll release 0 released
@@ -118,7 +120,7 @@ fn connect_during_exit(how: &str) {
     let left = if how == "stop" { "event=signal_exit" } else { "event=idle_exit" };
     assert!(o.contains("held: yes"), "the daemon never sat in STOPPING=1:\n{o}");
     assert!(o.contains(&format!("exit line: {left}")), "the daemon left another way:\n{o}");
-    assert!(o.contains("release: yes"), "the client never reached the held daemon's listener:\n{o}");
+    assert!(o.contains("queued while held"), "the client never reached the held daemon's listener:\n{o}");
     assert!(o.contains("client=0"), "the client failed:\n{o}");
     assert!(!o.contains(", retrying"), "the client lost its first connection:\n{o}");
     assert!(o.contains("late=0"), "the exiting daemon served it:\n{o}");
