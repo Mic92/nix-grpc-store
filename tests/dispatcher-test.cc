@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "builder.hh"
 #include "dispatcher.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
@@ -292,6 +293,37 @@ void aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes()
     farm.disp.workerGone(tunnelled.conn);
 }
 
+// The node's daemon starts while its nix-daemon hangs: the builder greets
+// draining (Coordinator::start after askLocalDaemon), and builds are wanted.
+// The scheduler in the same process must place none on it. Each would come
+// straight back and be placed there again, inside greet(), which the
+// daemon's readiness waits for. Past `cut` Expects that loop is cut here, so
+// that it fails the count instead of hanging.
+void aBuilderThatGreetsDrainingIsPlacedNothing()
+{
+    constexpr std::size_t cut = 100;
+    Farm farm;
+    nixgrpc::Builder builder({.advertise = "w:1", .systems = {"x"}, .features = {}, .maxJobs = 2}, farm.metrics);
+    std::size_t expects = 0;
+    auto const worker = farm.disp.loopbackWorker([&](const nix::remote::SchedCmd & cmd) -> void {
+        if (cmd.has_expect() && ++expects <= cut) {
+            builder.onExpect(cmd.expect());
+        }
+    });
+    builder.setSend([&](const nix::remote::WorkerMsgs & msgs) -> bool {
+        farm.disp.workerMsgs(*worker, msgs);
+        return true;
+    });
+    farm.want("a.drv");
+    builder.setUnavailable(nixgrpc::Builder::Unavailable::localDaemonDown, true);
+    assert(builder.greet());
+    assert(expects == 0 && farm.sentTo.empty());
+    // Its nix-daemon answers again: the build goes there.
+    builder.setUnavailable(nixgrpc::Builder::Unavailable::localDaemonDown, false);
+    assert(expects == 1 && farm.sentTo == std::vector<std::string>{"w:1"});
+    farm.disp.workerGone(*worker);
+}
+
 } // namespace
 
 auto main() -> int
@@ -306,6 +338,7 @@ try {
     loopbackWorkerMayAnswerACommand();
     endOfADroppedSessionKeepsTheNewOne();
     dropPlacesItsWorkElsewhere();
+    aBuilderThatGreetsDrainingIsPlacedNothing();
     return 0;
 } catch (std::exception &) {
     return 1;
