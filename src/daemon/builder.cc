@@ -186,6 +186,7 @@ auto Builder::hello() -> WorkerMsg
         hel->add_features(feat);
     }
     hel->set_max_jobs(config.maxJobs);
+    hel->set_publish_failing(publishFailing_);
     auto lck = state.lock();
     lck->newestExpect = 0; // a new session, maybe of a new scheduler, counts anew
     // A slot nobody claimed is dropped, not reported: the scheduler would
@@ -247,6 +248,19 @@ void Builder::setUnavailable(Unavailable why, bool holds)
     if (draining) {
         giveBack(takeUnclaimed([](const Expected &) -> bool { return true; }), nix::remote::Done::DRAINING);
     }
+}
+
+void Builder::published(bool works)
+{
+    std::scoped_lock const lock(unavailableMutex);
+    if (publishFailing_.exchange(!works) == !works || !greeted_) {
+        return;
+    }
+    // The scheduler takes the drain from every Load: say it again.
+    WorkerMsg msg;
+    msg.mutable_load()->set_draining(draining());
+    msg.mutable_load()->set_publish_failing(!works);
+    send(msg);
 }
 
 auto Builder::takeUnclaimed(const std::function<bool(const Expected &)> & pred)

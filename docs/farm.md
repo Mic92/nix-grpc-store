@@ -99,6 +99,11 @@ When a client loses its connection, the builder keeps the build running
 for a minute so that the client can reattach. Ctrl-C stops the build
 immediately.
 
+A build fails when the binary cache does not take its outputs. Until a
+publish works on that builder again, the scheduler gives it a build only
+when no other builder has a free slot, and the balancer sends it no
+uploads or queries.
+
 ## Before you begin
 
 You need:
