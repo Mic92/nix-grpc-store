@@ -83,6 +83,11 @@ public:
     // Before Shutdown(): peers of the scheduler are told to reconnect rather
     // than left to find a dead stream.
     void restarting();
+    // The store takes no new file. It may have bytes to spare, which is all
+    // --min-free looks at.
+    [[nodiscard]] auto outOfInodes() const -> bool;
+    // The store has no room for `need` more bytes.
+    [[nodiscard]] auto tooSmallFor(uint64_t need) const -> bool;
 
 private:
     const Options & options;

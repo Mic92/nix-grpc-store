@@ -855,6 +855,185 @@ fn low_disk_drains_a_worker_and_builds_go_to_the_other() {
     retry(30, "the scheduler counts the worker's slots again", || slots() == slots0);
 }
 
+/// Worker2's build logs go to a directory that takes no new file, while its
+/// store has room.
+struct NoLogDir;
+
+impl NoLogDir {
+    fn new() -> Self {
+        let cmd = "mkdir -p /nix/var/log/nix/drvs && mount -t tmpfs -o nr_inodes=1 nolog /nix/var/log/nix/drvs";
+        succeed(WORKER2, &["sh", "-c", cmd]);
+        let guard = NoLogDir;
+        let out = fail(WORKER2, &["mkdir", "/nix/var/log/nix/drvs/probe"]);
+        assert!(out.contains("No space left on device"), "{out}");
+        guard
+    }
+}
+
+impl Drop for NoLogDir {
+    fn drop(&mut self) {
+        run_t(WORKER2, &["umount", "-l", "/nix/var/log/nix/drvs"], 60);
+    }
+}
+
+/// Worker2's store takes no new file while it has bytes to spare, so the
+/// free space that `minFree` looks at does not show it. Nor do its temp
+/// roots, which share the store's disk where the store is not a tmpfs.
+struct NoInodes(String);
+
+impl NoInodes {
+    fn new() -> Self {
+        let df = succeed(WORKER2, &["df", "--output=itotal,iused", "/nix/.rw-store"]);
+        let mut cols = df.lines().last().unwrap().split_whitespace().map(String::from);
+        let (total, used) = (cols.next().unwrap(), cols.next().unwrap());
+        let opts = format!("remount,nr_inodes={used}");
+        succeed(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"]);
+        let guard = NoInodes(total);
+        let roots = "/nix/var/nix/temproots";
+        succeed(WORKER2, &["mount", "-t", "tmpfs", "-o", "nr_inodes=1", "noroots", roots]);
+        for probe in ["/nix/.rw-store/probe", "/nix/var/nix/temproots/probe"] {
+            let out = fail(WORKER2, &["touch", probe]);
+            assert!(out.contains("No space left on device"), "{out}");
+        }
+        guard
+    }
+}
+
+impl Drop for NoInodes {
+    fn drop(&mut self) {
+        run_t(WORKER2, &["umount", "-l", "/nix/var/nix/temproots"], 60);
+        let opts = format!("remount,nr_inodes={}", self.0);
+        run_t(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"], 60);
+    }
+}
+
+fn instantiate(attr: &str, tag: &str, extra: &[&str]) -> String {
+    let dep = expr("DEP");
+    let mut cmd = vec!["nix-instantiate", dep.as_str(), "-A", attr, "--argstr", "tag", tag];
+    cmd.extend_from_slice(extra);
+    succeed(CLIENT, &cmd).trim().to_string()
+}
+
+/// `nix build` through the balancer in a unit of its own.
+fn spawn_nix_build(unit: &str, args: &[&str]) {
+    let envoy = envoy();
+    let mut cmd = vec!["systemd-run", "--unit", unit, "nix", "build", "--store", envoy.as_str()];
+    cmd.extend(["--eval-store", "auto"]);
+    cmd.extend_from_slice(args);
+    succeed(CLIENT, &cmd);
+}
+
+/// Builds `drv` while a slow build that only worker1 may run holds its one
+/// slot, so the scheduler places `drv` on worker2, which `lack` leaves
+/// without room. Worker2 has to give the drv back for its disk, and worker1
+/// builds it once it is free. Returns the client's log.
+fn built_by_worker1_once_worker2_gave_it_back<G>(tag: &str, drv: &str, lack: impl FnOnce() -> G) -> String {
+    // After a panic both builds are still going. They end here, not during
+    // a later test.
+    struct Release(String);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            release_slow();
+            let ended = format!("while systemctl is-active -q {}; do sleep 1; done", self.0);
+            run_t(CLIENT, &["timeout", "120", "sh", "-c", &ended], 180);
+        }
+    }
+    let (busy, unit) = (format!("busy-{tag}"), format!("build-{tag}"));
+    let slow = format!(
+        r#"derivation {{ name = "{busy}"; system = builtins.currentSystem; requiredSystemFeatures = [ "vip" ]; builder = "/bin/sh"; args = [ "-c" "/bin/sh -c 'read -t 90 x < /dev/zero'; echo {tag} > $out" ]; }}"#
+    );
+    spawn_nix_build(&busy, &["--impure", "--expr", &slow]);
+    let _release = Release(format!("{busy} {unit}"));
+    retry(60, "a slow build holds worker1", || building() == [WORKER1]);
+    let lack = lack();
+    let count = |kinds: &[&str]| -> i64 {
+        WORKERS
+            .into_iter()
+            .map(|w| kinds.iter().map(|kind| events(w, kind)).sum::<i64>())
+            .sum()
+    };
+    let given = || count(&["given_back_TRANSIENT_FAILURE"]);
+    // Every way a worker ends an assignment it took up, bar a build.
+    let answered = || count(&["done_FAILED", "done_GIVEN_BACK"]);
+    let (given0, answered0) = (given(), answered());
+    spawn_nix_build(&unit, &[&format!("{drv}^*")]);
+    retry(180, "worker2 answered for the drv, or the build ended", || {
+        answered() > answered0 || unit_state(CLIENT, &unit) != "active"
+    });
+    assert!(
+        given() > given0,
+        "worker2 did not give {drv} back for its disk\n{}",
+        journal(CLIENT, &unit)
+    );
+    drop(lack);
+    release_slow();
+    wait_unit_done(&format!("{busy} {unit}"), 120);
+    assert_unit_success(&unit);
+    let out = succeed(CLIENT, &["nix-store", "-q", "--outputs", drv]);
+    assert_eq!(holders(out.trim()), [WORKER1]);
+    // Worker2 builds again. A build that ends there also clears the
+    // scheduler's count of its failures, which would rest it at the third.
+    let after = build(&envoy(), &format!("{tag}-after"), &["--arg", "features", r#"["w2"]"#]);
+    assert_eq!(holders(&after), [WORKER2]);
+    journal(CLIENT, &unit)
+}
+
+/// The nix-daemon cannot create the build's log: its error names the full
+/// disk, and the other worker builds the drv.
+#[test]
+fn a_drv_whose_log_its_worker_cannot_create_is_built_by_the_other() {
+    farm_ready();
+    let drv = instantiate("input", "nolog", &[]);
+    built_by_worker1_once_worker2_gave_it_back("nolog", &drv, NoLogDir::new);
+}
+
+/// Worker2 cannot fetch the drv, and the client's upload would find no room
+/// there either: the other worker gets the drv and the upload.
+#[test]
+fn a_drv_its_worker_has_no_disk_to_fetch_is_built_by_the_other() {
+    farm_ready();
+    let drv = instantiate("input", "nodisk", &[]);
+    built_by_worker1_once_worker2_gave_it_back("nodisk", &drv, NoInodes::new);
+}
+
+/// An input in the cache that worker2 has no disk to fetch is not missing
+/// on the farm: the drv moves to worker1 and nothing is built again.
+#[test]
+fn an_input_its_worker_has_no_disk_for_is_not_rebuilt() {
+    farm_ready();
+    // vip builds the input on worker1, the job may run anywhere.
+    let vip = ["--arg", "features", r#"["vip"]"#, "--arg", "jobFeatures", "[]"];
+    let input = instantiate("input", "nodiskin", &vip);
+    let envoy = envoy();
+    let installable = format!("{input}^*");
+    succeed(
+        CLIENT,
+        &["nix", "build", "--no-link", "--store", &envoy, "--eval-store", "auto", &installable],
+    );
+    let drv = instantiate("job", "nodiskin", &vip);
+    succeed(CLIENT, &["nix", "copy", "--to", &direct(WORKER2), &drv]);
+    let log = built_by_worker1_once_worker2_gave_it_back("nodiskin", &drv, NoInodes::new);
+    assert!(!log.contains("farm lacks"), "{log}");
+}
+
+/// A worker without room for an upload answers that it is unavailable, which
+/// the client retries: behind the balancer the next try can reach a worker
+/// that has room. A client that names the worker gives up when its
+/// `restart-grace` is spent.
+#[test]
+fn an_upload_its_worker_has_no_disk_for_is_retried() {
+    farm_ready();
+    let drv = instantiate("input", "nodiskup", &[]);
+    let store = format!("{}&restart-grace=1", direct(WORKER2));
+    let _lack = NoInodes::new();
+    let o = run_t(CLIENT, &["nix", "copy", "--to", &store, &drv], 60);
+    let out = o.combined();
+    assert!(
+        o.code != 0 && out.contains("out of space: ") && out.contains(", retrying"),
+        "{out}"
+    );
+}
+
 /// The balancer sends a request to the worker in its `x-nix-worker` header,
 /// for a system both workers build for and for one that nobody builds for.
 /// Any other worker would refuse the build as "not scheduled here".

@@ -144,6 +144,12 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
         using nix::Error::Error;
     };
 
+    // The answer for this node's full disk: another worker may have room.
+    static auto noSpace(std::string_view what) -> grpc::Status
+    {
+        return {grpc::StatusCode::UNAVAILABLE, "out of space: " + std::string(what)};
+    }
+
     // Publishing makes our paths everyone's. Without it the client may not rely on them.
     // Returns the paths the cache took from us.
     auto publish(
@@ -255,6 +261,9 @@ private:
             }
             nixgrpc::logLine(
                 nixgrpc::LogLevel::info, {{"event", "handler_error"}, {"error", std::string(err.what())}});
+            if (full(err)) {
+                return noSpace(err.what());
+            }
             return {grpc::StatusCode::INTERNAL, err.what()};
         }
     }
@@ -764,6 +773,30 @@ public:
         return coord.cache.offered(store, path);
     }
 
+    // This node's disk failed, not the caller. Nix's error says so where it
+    // survives; where Nix drops the reason, the disk does: no inode or no
+    // byte left.
+    [[nodiscard]] auto full(const std::exception & err) const -> bool
+    {
+        return nixgrpc::LocalStore::outOfSpace(err) || coord.outOfInodes() || coord.tooSmallFor(0);
+    }
+
+    // A fetch of `path` failed, and nix does not say why. A full disk, or
+    // less room than a substituter's NAR of it, is this node's disk, not the
+    // path.
+    auto noRoomFor(nix::Store & store, const nix::StorePath & path, const std::exception & err) const -> bool
+    {
+        if (full(err)) {
+            return true;
+        }
+        try {
+            auto const offered = offeredIfRemote(store, path);
+            return offered.has_value() && coord.tooSmallFor(offered->info->narSize);
+        } catch (nix::Error &) {
+            return false;
+        }
+    }
+
     static auto parseTargets(nix::Store & store, const auto & strings) -> std::vector<nix::DerivedPath>
     {
         std::vector<nix::DerivedPath> targets;
@@ -801,6 +834,9 @@ public:
             counted.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - before).count();
             metrics.inputs(counted);
         } catch (nix::Error & err) {
+            if (missing.empty() ? full(err) : noRoomFor(localStore, localStore.parseStorePath(missing), err)) {
+                return noSpace(err.what());
+            }
             // Another worker may still hold it locally. UNAVAILABLE makes the client retry elsewhere.
             metrics.event("input_not_substitutable");
             return {grpc::StatusCode::FAILED_PRECONDITION, workerName + ": input not substitutable: " + err.what()};
@@ -925,6 +961,45 @@ public:
         std::jthread thread_;
     };
 
+    // The drv here, fetched if need be. NOT_FOUND makes the client upload it.
+    // Without room the upload would find none here either, so a drv this
+    // node expected is given back.
+    auto ensureDrv(
+        nix::Store & localStore, const nix::StorePath & drvPath, nixgrpc::Builder & builder, bool expected) const
+        -> grpc::Status
+    {
+        if (localStore.isValidPath(drvPath)) {
+            return grpc::Status::OK;
+        }
+        try {
+            nixcompat::ensurePath(localStore, drvPath);
+        } catch (nix::Error & err) {
+            if (!noRoomFor(localStore, drvPath, err)) {
+                return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
+            }
+            if (expected) {
+                builder.finished(
+                    std::string(drvPath.to_string()), nix::remote::Done::GIVEN_BACK, {}, {},
+                    nix::remote::Done::TRANSIENT_FAILURE);
+            }
+            return noSpace(err.what());
+        }
+        return grpc::Status::OK;
+    }
+
+    // This node's disk failed before build() took the drv: give it back, so
+    // another builder may take it. A drv already running here is its owner's.
+    void giveBackForDisk(const nix::StorePath & drvPath, uint64_t assignId) const
+    {
+        auto const drvName = std::string(drvPath.to_string());
+        if (!coord.builder || !coord.builder->claim(drvName, assignId)) {
+            return;
+        }
+        if (auto const adm = coord.builder->admit(drvName); adm && !adm->attach) {
+            coord.builder->finished(drvName, nix::remote::Done::GIVEN_BACK, {}, {}, nix::remote::Done::TRANSIENT_FAILURE);
+        }
+    }
+
     // gRPC errors mean "ask the scheduler again", build outcomes travel as BuildResult.
     auto build(
         Caller & caller,
@@ -952,16 +1027,13 @@ public:
         // The client is here: the lease holds through its upload. NOT_FOUND
         // makes it upload the closure and retry, so admit comes after.
         // A client that names no assignment may be ahead of its Expect.
-        if (!builder.claim(drvName, assignId) && assignId != 0) {
+        bool const expected = builder.claim(drvName, assignId);
+        if (!expected && assignId != 0) {
             metrics.event("unexpected_build");
             return {grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here: " + drvName};
         }
-        if (!localStore.isValidPath(drvPath)) {
-            try {
-                nixcompat::ensurePath(localStore, drvPath);
-            } catch (nix::Error &) {
-                return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
-            }
+        if (auto status = ensureDrv(localStore, drvPath, builder, expected); !status.ok()) {
+            return status;
         }
         auto adm = builder.admit(drvName);
         if (!adm) {
@@ -1008,6 +1080,15 @@ public:
                 metrics.event("revoked");
                 return {grpc::StatusCode::ABORTED, "superseded, another worker was already building this"};
             }
+            throw;
+        } catch (nix::Error & err) {
+            // This node's disk failed, not the build. A build that is BUILT
+            // stays so: it is not given back to be built again.
+            if (outcome != nix::remote::Done::BUILT && full(err)) {
+                outcome = nix::remote::Done::GIVEN_BACK;
+                reason = nix::remote::Done::TRANSIENT_FAILURE;
+            }
+            report();
             throw;
         } catch (...) {
             report();
@@ -1138,7 +1219,14 @@ public:
             for (auto & [name, path] : staticOutputs(*localStore, drv)) {
                 held.push_back(std::move(path));
             }
-            holdForSession(rpc, held);
+            try {
+                holdForSession(rpc, held);
+            } catch (nix::Error & err) {
+                if (full(err)) {
+                    giveBackForDisk(drvPath, request->assign_id());
+                }
+                throw;
+            }
 
             nix::remote::BuildDerivationChunk chunk;
             nixgrpc::Metrics::Inputs inputs;
