@@ -53,12 +53,20 @@ struct AnyPort
 // Listening on any TCP port, or exactly these (possibly none).
 using ListenPorts = std::variant<AnyPort, std::vector<uint16_t>>;
 
+// A subtree the daemon may write, and whether it may make symlinks there
+// (session roots). Seatbelt has no right of its own for symlinks.
+struct Writable
+{
+    CanonicalPath path;
+    bool links = false;
+};
+
 struct Policy
 {
     // Everything is readable: certificates and tokens are re-read in place and
     // rotation repoints symlinks, so no path list stays valid. File permissions
     // still apply. The policy restricts writes, exec, sockets and TCP ports.
-    std::vector<CanonicalPath> writePaths;
+    std::vector<Writable> writePaths;
     // Unix sockets the daemon may connect to.
     std::vector<CanonicalPath> connectSockets;
     // Unix sockets the daemon may create and listen on.

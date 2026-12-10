@@ -61,6 +61,7 @@
 #include <nix/store/path-info.hh>
 #include <nix/store/path.hh>
 #include <nix/store/store-api.hh>
+#include <nix/store/store-open.hh>
 #include <nix/store/worker-protocol.hh>
 // Generic definitions for the std::vector serialiser wrappers used by
 // BuildPaths, which libnixstore does not instantiate explicitly.
@@ -69,6 +70,7 @@
 #include <nix/util/error.hh>
 #include <nix/util/file-descriptor.hh>
 #include <nix/util/file-system.hh>
+#include <nix/util/logging.hh>
 #include <nix/util/ref.hh>
 #include <nix/util/repair-flag.hh>
 #include <nix/util/users.hh>
@@ -136,7 +138,8 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
 
     nixgrpc::LocalStore local;
     nixgrpc::UploadClaims uploads;
-    nixgrpc::SessionRoots sessions{[this] -> nix::ref<nix::Store> { return local.scoped(); }};
+    // None for a store elsewhere: holds fail.
+    std::optional<nixgrpc::SessionRoots> sessions;
 
     // Retryable on another worker or later: guarded() maps it to UNAVAILABLE.
     struct Unavailable : nix::Error
@@ -306,19 +309,29 @@ private:
     // Writers only: a session pins disk until it expires.
     void holdForSession(const Rpc & rpc, const std::vector<nix::StorePath> & paths)
     {
-        if (rpc.caller.role < nixgrpc::Role::write) {
+        if (rpc.caller.role < nixgrpc::Role::write || paths.empty()) {
             return;
         }
         auto const & meta = rpc.context->client_metadata();
         if (auto const found = meta.find("x-nix-session"); found != meta.end()) {
-            sessions.hold(std::string_view(found->second.data(), found->second.size()), paths);
+            if (!sessions) {
+                throw nix::Error("cannot hold session roots: the store is not on this machine");
+            }
+            sessions->hold(std::string_view(found->second.data(), found->second.size()), paths);
         }
     }
 
 public:
     void tick()
     {
-        sessions.expire();
+        if (sessions) {
+            sessions->expire();
+        }
+    }
+
+    [[nodiscard]] auto sessionCount() -> size_t
+    {
+        return sessions ? sessions->size() : 0;
     }
 
     NixRemoteService(
@@ -329,7 +342,8 @@ public:
         nixgrpc::IdleTracker & idle,
         nixgrpc::LogLevel logLevel,
         nixgrpc::Auth & auth,
-        nixgrpc::Coordinator & coord)
+        nixgrpc::Coordinator & coord,
+        const std::optional<std::filesystem::path> & sessionsDir)
         : workerName(std::move(workerName))
         , metrics(metrics)
         , idle(idle)
@@ -339,6 +353,9 @@ public:
         , coord(coord)
         , local(std::move(storeUri))
     {
+        if (sessionsDir) {
+            sessions.emplace([this] -> nix::ref<nix::Store> { return local.scoped(); }, *sessionsDir);
+        }
     }
 
     auto Connect(grpc::ServerContext * context, GrpcStream * stream) -> grpc::Status override
@@ -1258,7 +1275,7 @@ void serve(
     bool draining = false;
     for (;;) {
         if (stopSignal == 0) {
-            if (options.idleTimeout && idle.idleFor() >= *options.idleTimeout) {
+            if (options.idleTimeout && nixgrpc::idleExit(idle, service.sessionCount(), *options.idleTimeout)) {
                 return;
             }
             coord.tick();
@@ -1309,19 +1326,53 @@ auto lookupCache() -> std::unique_ptr<nix::AutoDelete>
     return temporary;
 }
 
+// Session roots: a directory of ours in the gcroots of the store's state
+// directory, which Nix's GC searches. Made here where we may (a store we
+// own); a deployment makes it for us otherwise. Without it, and for a store
+// elsewhere (ssh-ng), a daemon still starts, and writers' holds fail.
+auto sessionsDir(const std::string & storeUri) -> std::optional<std::filesystem::path>
+{
+    // Opening it connects to nothing yet.
+    auto const store = nix::openStore(storeUri);
+    auto const * const local = dynamic_cast<nix::LocalFSStore *>(&*store);
+    if (local == nullptr) {
+        nix::warn("the store is not on this machine: writers' holds fail");
+        return std::nullopt;
+    }
+    auto dir = std::filesystem::path(local->config.stateDir.get()) / "gcroots" / "nix-grpc-daemon";
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    // NOLINTNEXTLINE(misc-include-cleaner): W_OK comes from <unistd.h>; darwin declares it in <sys/unistd.h>.
+    if (error || ::access(dir.c_str(), W_OK) != 0) {
+        nix::warn(
+            "cannot write session roots in '%s': writers' holds fail until it exists, writable by this user",
+            dir.string());
+    }
+    return dir;
+}
+
 // What the daemon may write, execute, connect to and listen on after startup.
-auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty) -> nixgrpc::sandbox::Policy
+auto sandboxPolicy(
+    const nixgrpc::Options & options, bool listenFdsEmpty, const std::optional<std::filesystem::path> & sessions)
+    -> nixgrpc::sandbox::Policy
 {
     using nixgrpc::sandbox::CanonicalPath;
     namespace fs = std::filesystem;
     nixgrpc::sandbox::Policy policy;
     policy.execPaths.push_back(CanonicalPath::from(options.storeDir));
-    policy.writePaths.push_back(CanonicalPath::from(fs::temp_directory_path()));
+    policy.writePaths.push_back({.path = CanonicalPath::from(fs::temp_directory_path())});
+    // Only the sessions directory, not the gcroots it goes in: one missing
+    // now stays unwritable.
+    if (sessions && fs::is_directory(*sessions)) {
+        policy.writePaths.push_back({.path = CanonicalPath::from(*sessions), .links = true});
+    } else if (sessions) {
+        nix::warn("sandbox: '%s' does not exist: holds fail until a restart", sessions->string());
+    }
     if (auto const lookups = nix::getCacheDir(); fs::exists(lookups)) {
-        policy.writePaths.push_back(CanonicalPath::from(lookups));
+        policy.writePaths.push_back({.path = CanonicalPath::from(lookups)});
     }
     for (auto const & path : options.sandboxWrite) {
-        policy.writePaths.push_back(CanonicalPath::from(path));
+        policy.writePaths.push_back({.path = CanonicalPath::from(path)});
     }
     policy.connectSockets.push_back(CanonicalPath::from(options.socketPath));
 
@@ -1401,8 +1452,9 @@ try {
     const std::span args(argv, static_cast<size_t>(argc));
     auto options = nixgrpc::parseOptions({args.begin(), args.end()});
     auto const listenFds = nixgrpc::systemdListenFds();
+    auto const sessions = sessionsDir(options.storeUri.empty() ? "unix://" + options.socketPath : options.storeUri);
     if (options.sandbox) {
-        nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty()));
+        nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty(), sessions));
     }
     if (listenFds.empty() && options.idleTimeout) {
         // Nobody would restart us on the next connection.
@@ -1443,7 +1495,8 @@ try {
          {"niks3", options.niks3.url},
          {"max_jobs", std::to_string(options.maxJobs)}});
     NixRemoteService service(
-        options.socketPath, options.storeUri, options.workerName, metrics, idle, options.logLevel, auth, coord);
+        options.socketPath, options.storeUri, options.workerName, metrics, idle, options.logLevel, auth, coord,
+        sessions);
 
     grpc::EnableDefaultHealthCheckService(true);
     grpc::ServerBuilder builder;
