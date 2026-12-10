@@ -913,9 +913,9 @@ impl Drop for LowDisk {
 }
 
 /// Worker2's store takes no new file while it has bytes to spare, so the
-/// free space that `minFree` looks at does not show it. Nor does the
-/// directory of its substituter lookups, which shares the store's disk where
-/// the store is not a tmpfs.
+/// free space that `minFree` looks at does not show it. Nor do its temp
+/// roots and the directory of its substituter lookups, which share the
+/// store's disk where the store is not a tmpfs.
 struct NoInodes(String);
 
 const LOOKUPS: &str = "/var/cache/nix-grpc-daemon/nix";
@@ -929,7 +929,9 @@ impl NoInodes {
         succeed(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"]);
         let guard = NoInodes(total);
         succeed(WORKER2, &["mount", "-t", "tmpfs", "-o", "nr_inodes=1", "nolookups", LOOKUPS]);
-        for probe in ["/nix/.rw-store/probe".to_string(), format!("{LOOKUPS}/probe")] {
+        let roots = "/nix/var/nix/temproots";
+        succeed(WORKER2, &["mount", "-t", "tmpfs", "-o", "nr_inodes=1", "noroots", roots]);
+        for probe in ["/nix/.rw-store/probe".to_string(), format!("{LOOKUPS}/probe"), format!("{roots}/probe")] {
             let out = fail(WORKER2, &["touch", &probe]);
             assert!(out.contains("No space left on device"), "{out}");
         }
@@ -939,6 +941,7 @@ impl NoInodes {
 
 impl Drop for NoInodes {
     fn drop(&mut self) {
+        run_t(WORKER2, &["umount", "-l", "/nix/var/nix/temproots"], 60);
         run_t(WORKER2, &["umount", "-l", LOOKUPS], 60);
         let opts = format!("remount,nr_inodes={}", self.0);
         run_t(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"], 60);
