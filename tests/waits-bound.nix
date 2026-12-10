@@ -128,6 +128,41 @@ pkgs.runCommand "waits-bound"
       assert capped < clock.interval, f"the clock was starved too little: {capped:.2f} s at most {RunningBound.most} s a look"
       assert clock.fired is not None, f"the clock counted under {clock.interval:.0f} s in {wall:.2f} s, {starved:.2f} s of it starved"
     '';
+    # split: 8 s of waiting for a CPU that the clock reads at one look and
+    # whose wall time shows only in the next look's gap (the wait fell
+    # between its two reads); a clock of 6 s still ends at that look.
+    split = test "waits-bound-split" ''
+      looks = [0]
+
+      class Late(threading.Event):
+          def wait(self, timeout=None):
+              looks[0] += 1
+              if looks[0] == 2:
+                  time.sleep(8)
+              return super().wait(timeout)
+
+      class Clock(RunningBound):
+          def __init__(self, bound):
+              super().__init__(bound)
+              self.finished = Late()
+              self.fired: float | None = None
+
+          @staticmethod
+          def waited():
+              return 8.0 if looks[0] >= 1 else 0.0
+
+          def report(self):
+              self.fired = time.monotonic()
+
+          def end(self):
+              pass
+
+      clock = Clock(6)
+      start = time.monotonic()
+      clock.start()
+      clock.join(30)
+      assert clock.fired is not None and clock.fired - start < 9, f"a CPU wait split across two looks counted late: {clock.fired and clock.fired - start}"
+    '';
   }
   ''
     set -x # each check names itself, so a miss says what it missed
@@ -137,5 +172,5 @@ pkgs.runCommand "waits-bound"
     grep -F "timeout reached; test terminating" $hangReport/testBuildFailure.log
     grep -F "the test ran 20 s" $hangRelease/testBuildFailure.log
     [ "$(cat $hangRelease/testBuildFailure.exit)" = 143 ]
-    echo $stopped $flap $starved > $out
+    echo $stopped $flap $starved $split > $out
   ''

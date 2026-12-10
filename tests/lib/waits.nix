@@ -46,12 +46,18 @@
               return 0.0
 
       def run(self):
-          ran, last, waited = 0.0, time.monotonic(), self.waited()
+          # owed: time waited for a CPU that no gap has covered yet. A wait
+          # that falls between reading the clock and reading the wait shows
+          # in this look's wait and the next look's gap.
+          ran, last, waited, owed = 0.0, time.monotonic(), self.waited(), 0.0
           while ran < self.interval:
               if self.finished.wait(self.tick):
                   return
               now, w = time.monotonic(), self.waited()
-              ran, last, waited = ran + min(now - last, self.most + w - waited), now, w
+              owed += w - waited
+              ran += min(now - last, self.most + owed)
+              owed -= min(owed, max(0.0, now - last - self.tick))
+              last, waited = now, w
           # The finally ends the test however the report goes;
           # log_test_error keeps the report itself free of log.error's
           # sys.exit.
