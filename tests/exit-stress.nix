@@ -34,7 +34,7 @@ pkgs.stdenv.mkDerivation {
       [ -e "$NIX_DAEMON_SOCKET_PATH" ] && break
       sleep 0.2
     done
-    nix-grpc-daemon --listen 127.0.0.1:$port \
+    STATE_DIRECTORY=$TMPDIR/state nix-grpc-daemon --listen 127.0.0.1:$port \
       --proxy-socket "$NIX_DAEMON_SOCKET_PATH" \
       --proxy-store "unix://$NIX_DAEMON_SOCKET_PATH?root=$TMPDIR/remote" \
       --tls-cert server.pem --tls-key server.key 2> daemon.log &

@@ -117,6 +117,8 @@ spec:
           env:
             - name: POD_NAME
               valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            # The scheduler holds no session roots; any writable directory will do.
+            - {name: STATE_DIRECTORY, value: /tmp/nix-grpc-daemon}
           securityContext:
             runAsUser: 990
             runAsGroup: 990

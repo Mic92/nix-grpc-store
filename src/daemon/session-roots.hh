@@ -1,23 +1,42 @@
 #pragma once
-// Temp roots per client session (x-nix-session), on a nix-daemon connection
-// per session that is closed after `ttl` without calls.
+// GC roots per client session (x-nix-session), kept until `ttl` after the
+// session's last hold. A held path is a symlink in the session's directory
+// that the nix-daemon knows as an indirect root, so no connection stays open
+// per session and a restart keeps the roots. The directory's mtime is the
+// last hold, so a session's age survives restarts too.
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <filesystem>
+#include <iterator>
 #include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
+#include <sys/socket.h>
+#include <sys/un.h>
+
 #include <absl/base/thread_annotations.h>
 #include <absl/synchronization/mutex.h>
+#include <nix/store/indirect-root-store.hh>
 #include <nix/store/path.hh>
 #include <nix/store/store-api.hh>
-#include <nix/util/error.hh>
+#include <nix/util/error.hh> // NOLINT(misc-include-cleaner): which header has SysError differs per Nix version.
+#include <nix/util/environment-variables.hh>
+#include <nix/util/file-descriptor.hh>
+#include <nix/util/hash.hh>
+#include <nix/util/logging.hh>
 #include <nix/util/ref.hh>
+#include <nix/util/serialise.hh>
+#include <nix/util/unix-domain-socket.hh>
 
 namespace nixgrpc {
 
@@ -25,92 +44,161 @@ class SessionRoots
 {
 public:
     using Clock = std::chrono::steady_clock;
+    using WallClock = std::chrono::file_clock;
+    // The store to register roots with: the shared pool.
     using Open = std::function<nix::ref<nix::Store>()>;
 
     static constexpr std::chrono::seconds defaultTtl{3600};
     static constexpr size_t defaultCap = 256;
 
-    explicit SessionRoots(Open open, std::chrono::seconds ttl = defaultTtl, size_t cap = defaultCap)
+    // Where the nix-daemon's GC takes new roots while it runs.
+    static auto nixGcSocket() -> std::filesystem::path
+    {
+        return std::filesystem::path(nix::getEnv("NIX_STATE_DIR").value_or("/nix/var/nix")) / "gc-socket" / "socket";
+    }
+
+    // Takes over the sessions an earlier run left in `dir`, at the age their
+    // directory's mtime gives, ends those past `ttl` and evicts the least
+    // recently used down to `cap`. A wall clock that went
+    // back counts as no time passed; one that jumped ahead while we were down
+    // ends sessions early. `gcSocket` is where a running GC takes new roots.
+    // NOLINTBEGIN(bugprone-easily-swappable-parameters): named at every call.
+    SessionRoots(
+        Open open,
+        std::filesystem::path gcSocket,
+        std::filesystem::path dir,
+        std::chrono::seconds ttl = defaultTtl,
+        size_t cap = defaultCap,
+        Clock::time_point now = Clock::now(),
+        WallClock::time_point wallNow = WallClock::now())
+        // NOLINTEND(bugprone-easily-swappable-parameters)
         : open_(std::move(open))
+        , dir_(std::move(dir))
+        , gcSocket_(std::move(gcSocket))
         , ttl_(ttl)
         , cap_(cap)
     {
+        std::filesystem::create_directories(dir_);
+        try {
+            if (dynamic_cast<nix::IndirectRootStore *>(open_().get_ptr().get()) == nullptr) {
+                nix::warn("the store takes no indirect roots (not on this machine?): sessions will hold no paths");
+            }
+        } catch (nix::Error & err) {
+            // It fails its first call too; that is where it matters.
+            nix::warn("cannot open the store to check it: %s", err.what());
+        }
+        absl::MutexLock const lock(mutex_);
+        for (const auto & entry : std::filesystem::directory_iterator(dir_)) {
+            auto const age = std::clamp<WallClock::duration>(wallNow - entry.last_write_time(), {}, ttl_);
+            held_.emplace(
+                entry.path().filename().string(), Held{.last = now - std::chrono::duration_cast<Clock::duration>(age)});
+        }
+        expireLocked(now);
+        while (held_.size() > cap_) {
+            evictOldest();
+        }
     }
 
+    // Returns once every path is a root, for a GC that starts later and for one
+    // that is running, on a store of this machine. Not for a GC that deleted a
+    // path before this hold, between the caller's validity check and the hold.
     // Also refreshes the session. No-op without a session.
     void hold(std::string_view session, const std::vector<nix::StorePath> & paths, Clock::time_point now = Clock::now())
     {
         if (session.empty()) {
             return;
         }
-        auto const add = [&](nix::Store & store) -> void {
-            for (const auto & path : paths) {
-                store.addTempRoot(path);
-            }
-        };
-        try {
-            add(*roots(session, now));
-        } catch (nix::Error &) {
-            // Its nix-daemon connection is gone, and the roots with it.
-            drop(session);
-            add(*roots(session, now));
-        }
-    }
-
-private:
-    auto roots(std::string_view session, Clock::time_point now) -> std::shared_ptr<nix::Store>
-    {
+        // Client-chosen, so not a file name as it is.
+        auto const name = nix::hashString(nix::HashAlgorithm::SHA256, session).to_string(nix::HashFormat::Nix32, false);
         std::shared_ptr<nix::Store> store;
-        std::shared_ptr<nix::Store> evicted; // closed outside the lock
+        if (!paths.empty()) {
+            store = open_().get_ptr();
+        }
+        std::vector<std::filesystem::path> links;
         {
             absl::MutexLock const lock(mutex_);
-            auto found = held_.find(session);
+            auto found = held_.find(name);
             if (found == held_.end()) {
                 if (held_.size() >= cap_) {
-                    auto oldest = held_.begin();
-                    for (auto it = held_.begin(); it != held_.end(); ++it) {
-                        if (it->second.last < oldest->second.last) {
-                            oldest = it;
-                        }
-                    }
-                    evicted = std::move(oldest->second.store);
-                    held_.erase(oldest);
+                    evictOldest();
                 }
-                found = held_.emplace(std::string(session), Held{.store = open_().get_ptr(), .last = now}).first;
+                found = held_.emplace(name, Held{.last = now}).first;
             }
             found->second.last = now;
-            store = found->second.store;
+            auto const dir = dir_ / name;
+            std::filesystem::create_directory(dir);
+            for (const auto & path : paths) {
+                auto link = dir / path.to_string();
+                if (!std::filesystem::is_symlink(link)) {
+                    std::filesystem::create_symlink(store->printStorePath(path), link);
+                }
+                links.push_back(std::move(link));
+            }
+            std::filesystem::last_write_time(dir, WallClock::now());
         }
-        return store;
+        // A store elsewhere (ssh-ng) cannot see our links: nothing is held there.
+        auto * const roots = dynamic_cast<nix::IndirectRootStore *>(store.get());
+        if (roots == nullptr) {
+            return;
+        }
+        // On every hold, so a link whose registration failed gets it later.
+        // The nix-daemon's GC drops the registration once the link is gone.
+        for (const auto & link : links) {
+            roots->addIndirectRoot(link);
+        }
+        tellRunningGc(paths, *store);
     }
 
-    void drop(std::string_view session)
+    // A running GC read the indirect roots when it started (nix 7dc6d7f2
+    // gc.cc:544-551, "the set of permanent roots cannot increase now"), but
+    // keeps every root sent to its socket for the whole run (:505). We speak
+    // its clients' protocol (:131-140: a line per path, '1' back) without
+    // their probe of the GC lock (:103-107), which we cannot open: gc.lock is
+    // root's, mode 0600 (pathlocks.cc:20). The probe is not needed: a GC takes
+    // its lock (:410), binds this socket (:420) and only then reads the roots
+    // (:544-551), and hold() registers the indirect roots before connecting.
+    // So a GC whose socket is missing or refuses us has not read the roots
+    // yet and will see ours. A socket left by a crashed GC refuses the
+    // connection too (ECONNREFUSED) and counts as no GC; the next GC unlinks
+    // it before binding (unix-domain-socket.cc:186). A GC that hangs up is
+    // done. A GC that starts and finishes before this hold can still collect
+    // the path; that race is older than this code.
+    void tellRunningGc(const std::vector<nix::StorePath> & paths, const nix::Store & store) const
     {
-        std::shared_ptr<nix::Store> store;
-        absl::MutexLock const lock(mutex_);
-        if (auto const found = held_.find(session); found != held_.end()) {
-            store = std::move(found->second.store);
-            held_.erase(found);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        auto const socket = gcSocket_.string();
+        if (socket.size() >= sizeof(addr.sun_path)) {
+            throw nix::Error("GC socket path '%s' is too long", socket);
+        }
+        std::ranges::copy(socket, std::begin(addr.sun_path));
+        nix::AutoCloseFD const conn = nix::createUnixDomainSocket();
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr API.
+        if (::connect(conn.get(), reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0) {
+            if (errno == ENOENT || errno == ECONNREFUSED) {
+                return; // no GC running
+            }
+            throw nix::SysError("connecting to the GC at '%s'", socket);
+        }
+        try {
+            for (const auto & path : paths) {
+                nix::writeFull(conn.get(), store.printStorePath(path) + "\n", false);
+                std::array<char, 1> ack{};
+                nix::readFull(conn.get(), ack.data(), ack.size());
+            }
+        } catch (nix::EndOfFile &) {
+            return; // the GC ended
+        } catch (nix::SysError & err) {
+            if (err.errNo != EPIPE && err.errNo != ECONNRESET) {
+                throw;
+            }
         }
     }
-
-public:
 
     auto expire(Clock::time_point now = Clock::now()) -> size_t
     {
-        std::vector<std::shared_ptr<nix::Store>> ended;
-        {
-            absl::MutexLock const lock(mutex_);
-            for (auto it = held_.begin(); it != held_.end();) {
-                if (now - it->second.last >= ttl_) {
-                    ended.push_back(std::move(it->second.store));
-                    it = held_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-        return ended.size();
+        absl::MutexLock const lock(mutex_);
+        return expireLocked(now);
     }
 
     [[nodiscard]] auto size() -> size_t
@@ -122,11 +210,51 @@ public:
 private:
     struct Held
     {
-        std::shared_ptr<nix::Store> store;
         Clock::time_point last;
     };
 
+    // The least recently used.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void evictOldest()
+    {
+        auto oldest = held_.begin();
+        for (auto it = held_.begin(); it != held_.end(); ++it) {
+            if (it->second.last < oldest->second.last) {
+                oldest = it;
+            }
+        }
+        remove(oldest->first);
+        held_.erase(oldest);
+    }
+
+    // A directory we cannot remove keeps its roots, but must not stop expiry.
+    // It is forgotten here and tried again at the next start.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void remove(const std::string & name)
+    {
+        std::error_code error;
+        std::filesystem::remove_all(dir_ / name, error);
+        if (error) {
+            nix::warn("cannot remove session roots '%s': %s", (dir_ / name).string(), error.message());
+        }
+    }
+
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto expireLocked(Clock::time_point now) -> size_t
+    {
+        size_t ended = 0;
+        for (auto it = held_.begin(); it != held_.end();) {
+            if (now - it->second.last >= ttl_) {
+                remove(it->first);
+                it = held_.erase(it);
+                ++ended;
+            } else {
+                ++it;
+            }
+        }
+        return ended;
+    }
+
     Open open_;
+    std::filesystem::path dir_;
+    std::filesystem::path gcSocket_;
     std::chrono::seconds ttl_;
     size_t cap_;
     absl::Mutex mutex_;

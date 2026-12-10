@@ -43,6 +43,8 @@ in
     environment.TMPDIR = "/var/cache/${name}";
     serviceConfig = {
       CacheDirectory = name;
+      # Session roots, kept across restarts.
+      StateDirectory = name;
       Type = "notify";
       WatchdogSec = 30;
       User = "nix-grpc-daemon";

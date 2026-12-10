@@ -124,10 +124,11 @@ fn repeat_is_answered_from_the_cache_without_building() {
     farm_ready();
     let top = build(&envoy(), "cached1", &[]);
     for w in WORKERS {
-        // The client's session still roots it on the builder: end that
-        // nix-daemon connection, as its expiry would.
+        // The client's session still roots it on the builder: drop its
+        // link and end the nix-daemon connections, as its expiry would.
         let script = format!(
-            "nix-store -q --roots {top} | grep -o 'temp:[0-9]*' | cut -d: -f2 | xargs -r kill -9; \
+            "nix-store -q --roots {top} | grep -o '^/var/lib/nix-grpc-daemon/sessions/[^ ]*' | xargs -r rm; \
+             nix-store -q --roots {top} | grep -o 'temp:[0-9]*' | cut -d: -f2 | xargs -r kill -9; \
              for _ in $(seq 50); do nix-store --delete {top} && exit; sleep 0.2; done; exit 1"
         );
         succeed(w, &["sh", "-c", &script]);
@@ -953,4 +954,85 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
         missed(WORKER1) > missed1 && missed(WORKER2) > missed2,
         "not both users missed {input}"
     );
+}
+
+/// A writer's session holds its paths without a nix-daemon connection of its
+/// own: after 40 sessions, worker1's nix-daemon serves no more than
+/// nix-grpc-daemon's shared pool (16) plus a few calls in flight.
+#[test]
+fn sessions_hold_paths_without_a_nix_daemon_connection_each() {
+    farm_ready();
+    let sessions = 40;
+    // Without references, so publishing it once is all a session costs.
+    let added = succeed(
+        WORKER1,
+        &["sh", "-c", "echo session-roots > /tmp/held && nix-store --add /tmp/held"],
+    );
+    let held = added.trim().trim_start_matches("/nix/store/");
+    assert!(held.len() < 128, "{held}");
+    // A gRPC frame holding QueryValidPathsRequest { paths: [held] }.
+    let frame = format!(
+        r"\000\000\000\000\{:03o}\012\{:03o}",
+        held.len() + 2,
+        held.len()
+    );
+    succeed(CLIENT, &["sh", "-c", r#"printf "$1%s" "$2" > /tmp/query"#, "sh", &frame, held]);
+    let send = r#"curl -sf --http2 -o /dev/null -w '%{time_total}' --cacert "$1/ca.pem" --cert "$1/ci.pem" --key "$1/ci.key" \
+        -H 'content-type: application/grpc' -H 'te: trailers' -H "$2" \
+        --data-binary @/tmp/query https://worker1:50051/nix.remote.NixRemote/QueryValidPaths"#;
+    // Ends the sessions, their roots and any connections they hold, also when
+    // an assertion fails: a restart alone would keep the roots.
+    struct Restart;
+    impl Drop for Restart {
+        fn drop(&mut self) {
+            succeed(
+                WORKER1,
+                &["sh", "-c", "rm -rf /var/lib/nix-grpc-daemon/sessions/*; systemctl restart nix-grpc-daemon"],
+            );
+        }
+    }
+    let _restart = Restart;
+    let measure = || {
+        query(
+            WORKER1,
+            &[
+                "sh",
+                "-c",
+                r#"d=$(systemctl show -P MainPID nix-daemon.service)
+                   echo "connections=$(pgrep -c -P "$d")" \
+                        "children_rss_kib=$(ps -o rss= --ppid "$d" | awk '{s += $1} END {print s + 0}')" \
+                        "$(grep VmRSS /proc/$(systemctl show -P MainPID nix-grpc-daemon.service)/status)""#,
+            ],
+        )
+        .trim()
+        .to_string()
+    };
+    let connections = |line: &str| -> usize {
+        line.split_whitespace()
+            .find_map(|f| f.strip_prefix("connections="))
+            .and_then(|n| n.parse().ok())
+            .unwrap()
+    };
+    // Publishes it, outside any session.
+    succeed(CLIENT, &["sh", "-c", send, "sh", &certs(), "x-no-session: 1"]);
+    let before = measure();
+    // One at a time: without the fix this stops long before worker1 runs
+    // out of memory.
+    for k in 1..=sessions {
+        let session = format!("x-nix-session: hold-{k}");
+        // What a hold costs, against main's in the same test there: the first
+        // opens main's session connection, the second reuses it.
+        let first = succeed(CLIENT, &["sh", "-c", send, "sh", &certs(), &session]);
+        let second = succeed(CLIENT, &["sh", "-c", send, "sh", &certs(), &session]);
+        let now = measure();
+        eprintln!("QueryValidPaths of session {k}: first {first} s, second {second} s; worker1 {now}");
+        assert!(connections(&now) <= 16 + 8, "worker1 after {k} sessions: {now}");
+    }
+    let after = measure();
+    eprintln!("worker1 before {sessions} sessions: {before}; after: {after}");
+    let dirs = query(
+        WORKER1,
+        &["sh", "-c", "ls /var/lib/nix-grpc-daemon/sessions | wc -l"],
+    );
+    assert!(dirs.trim().parse::<usize>().unwrap() >= sessions, "{dirs}");
 }
