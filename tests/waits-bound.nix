@@ -9,7 +9,11 @@
 # - stopped: stopped (SIGSTOP, as a cgroup freezer stops every thread)
 #   for 60 s, three times its bound, running for little of it; passes;
 # - flap: stopped 1.8 s and continued 0.2 s for 60 s, about 6 s running;
-#   passes.
+#   passes;
+# - starved: a clock of 6 s on one CPU at SCHED_IDLE while 128 busy
+#   processes hold that CPU for 8 s, runnable but not running (not
+#   stopped); its looks counted at 0.1 s each would stay under 6 s, and
+#   it must still reach its bound.
 # A hang test that its bound does not end is ended by SIGALRM after 300 s
 # of wall time, without terminate_test's line, and the check fails.
 { pkgs }:
@@ -58,6 +62,72 @@ pkgs.runCommand "waits-bound"
     flap = test "waits-bound-flap" (
       stopper ''end = time.monotonic() + 60\nwhile time.monotonic() < end:\n    os.kill({me}, signal.SIGSTOP); time.sleep(1.8)\n    os.kill({me}, signal.SIGCONT); time.sleep(0.2)''
     );
+    starved = test "waits-bound-starved" ''
+      import os, subprocess
+      cpu = min(os.sched_getaffinity(0))
+
+      def delay():
+          # this thread's time runnable but not running
+          with open("/proc/thread-self/schedstat") as f:
+              return int(f.read().split()[1]) / 1e9
+
+      class Looks(threading.Event):
+          def __init__(self, at):
+              super().__init__()
+              self.at = at
+
+          def wait(self, timeout=None):
+              done = super().wait(timeout)
+              self.at.append((time.monotonic(), delay()))
+              return done
+
+      class Clock(RunningBound):
+          def __init__(self, bound):
+              super().__init__(bound)
+              self.at: list[tuple[float, float]] = []
+              self.fired: float | None = None
+              self.finished = Looks(self.at)
+
+          def run(self):
+              os.sched_setaffinity(0, {cpu})
+              os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+              self.at.append((time.monotonic(), delay()))
+              super().run()
+
+          def report(self):
+              self.fired = self.at[-1][0]
+
+          def end(self):
+              pass
+
+      clock = Clock(6)
+      clock.start()
+      # Its first look: it has its start, and the CPU is starved only after.
+      for _ in range(100):
+          if len(clock.at) > 1:
+              break
+          time.sleep(0.05)
+      spin = "import os, sys, time\nfor _ in range(127):\n    if os.fork() == 0:\n        break\nos.sched_setaffinity(0, {int(sys.argv[1])})\nend = time.monotonic() + 60\nwhile time.monotonic() < end:\n    pass"
+      hogs = subprocess.Popen([sys.executable, "-c", spin, str(cpu)], start_new_session=True)
+      time.sleep(8)
+      os.killpg(hogs.pid, signal.SIGKILL)
+      hogs.wait()
+      killed = time.monotonic()
+      for _ in range(100):
+          if clock.fired is not None or clock.at[-1][0] > killed:
+              break
+          time.sleep(0.05)
+      clock.cancel()
+      clock.join(10)
+      at = clock.at
+      at = at[: next((i for i, (t, _) in enumerate(at) if t > killed), len(at) - 1) + 1]
+      wall, starved = at[-1][0] - at[0][0], at[-1][1] - at[0][1]
+      capped = sum(min(b[0] - a[0], RunningBound.most) for a, b in zip(at, at[1:]))
+      log.info(f"{len(at) - 1} looks in {wall:.2f} s, {starved:.2f} s of it waiting for a CPU; at most {RunningBound.most} s a look: {capped:.2f} s")
+      assert starved > wall / 2, f"the clock was not starved: {starved:.2f} s of {wall:.2f} s"
+      assert capped < clock.interval, f"the clock was starved too little: {capped:.2f} s at most {RunningBound.most} s a look"
+      assert clock.fired is not None, f"the clock counted under {clock.interval:.0f} s in {wall:.2f} s, {starved:.2f} s of it starved"
+    '';
   }
   ''
     set -x # each check names itself, so a miss says what it missed
@@ -67,5 +137,5 @@ pkgs.runCommand "waits-bound"
     grep -F "timeout reached; test terminating" $hangReport/testBuildFailure.log
     grep -F "the test ran 20 s" $hangRelease/testBuildFailure.log
     [ "$(cat $hangRelease/testBuildFailure.exit)" = 143 ]
-    echo $stopped $flap > $out
+    echo $stopped $flap $starved > $out
   ''
