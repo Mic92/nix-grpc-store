@@ -6,7 +6,8 @@
 #
 # The driver's own timer counts wall time, which a test spends without
 # running while its builder is stopped (frozen). Here a clock ticks every
-# 0.05 s, and a tick that comes more than 0.1 s after the last counts 0.1 s:
+# 0.05 s, and a tick that comes more than 0.1 s after the last counts 0.1 s,
+# plus the time the clock waited for a CPU, which a stopped thread does not:
 # each stop adds at most 0.1 s to the count. Time the test is not stopped
 # but starved of CPU counts in full. At the bound the test fails with where
 # its script is.
@@ -24,7 +25,8 @@
       # would its own once the test script is over (join_all, cleanup).
       # tick: how often the clock looks, so how late past the bound the test
       # ends (0.05 s) and how often it wakes the driver (20 times a second).
-      # most: what one gap between looks may add; twice the tick, so a look
+      # most: what one gap between looks may add beyond the time the clock
+      # waited for a CPU; twice the tick, so a look
       # that is merely late still counts in full while a stop of any length
       # counts 0.1 s.
       tick = 0.05
@@ -33,13 +35,23 @@
       def __init__(self, bound):
           super().__init__(bound, lambda: None)
 
+      @staticmethod
+      def waited():
+          # This thread's time runnable but not running (run_delay); 0 where
+          # the kernel does not report it.
+          try:
+              with open("/proc/thread-self/schedstat") as f:
+                  return int(f.read().split()[1]) / 1e9
+          except (OSError, ValueError, IndexError):
+              return 0.0
+
       def run(self):
-          ran, last = 0.0, time.monotonic()
+          ran, last, waited = 0.0, time.monotonic(), self.waited()
           while ran < self.interval:
               if self.finished.wait(self.tick):
                   return
-              now = time.monotonic()
-              ran, last = ran + min(now - last, self.most), now
+              now, w = time.monotonic(), self.waited()
+              ran, last, waited = ran + min(now - last, self.most + w - waited), now, w
           # The finally ends the test however the report goes;
           # log_test_error keeps the report itself free of log.error's
           # sys.exit.
@@ -85,6 +97,8 @@
           while not cond():
               for m, unit in clients:
                   if ended(m, unit):
+                      # Once journald has taken what the client wrote.
+                      m.execute("journalctl --sync", timeout=None)
                       if cond():
                           return
                       journal = m.execute(f"journalctl -a --no-pager -u {unit}", timeout=None)[1]
