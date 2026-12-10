@@ -958,7 +958,14 @@ public:
         }
         if (!localStore.isValidPath(drvPath)) {
             try {
-                nixcompat::ensurePath(localStore, drvPath);
+                try {
+                    nixcompat::ensurePath(localStore, drvPath);
+                } catch (nix::Error &) {
+                    // A pooled nix-daemon that could not open its narinfo
+                    // cache finds no substituter until it exits.
+                    nixcompat::ensurePath(*local.scoped(), drvPath);
+                    metrics.event("drv_fetched_afresh");
+                }
             } catch (nix::Error &) {
                 return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
             }
