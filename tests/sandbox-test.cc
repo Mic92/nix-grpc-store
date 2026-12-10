@@ -174,7 +174,7 @@ try {
     }
 
     Policy policy;
-    policy.writePaths = {CanonicalPath::from(writable)};
+    policy.writePaths = {{.path = CanonicalPath::from(writable)}};
 
     int const code = sandboxed(policy, [&] -> bool {
         // Reading works everywhere, writing only where the policy says.
