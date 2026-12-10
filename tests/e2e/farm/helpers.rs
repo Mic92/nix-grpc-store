@@ -10,7 +10,10 @@ pub const WORKERS: [Node; 2] = [WORKER1, WORKER2];
 
 pub const UNIT: &str = "nix-grpc-daemon";
 
-pub const BUILDER: &[&str] = &["pgrep", "-f", "read -t [9]0 x"];
+// A slow build: the fixture's timed read, or a hold without a timer.
+const SLOW: &str = "read -t [9]0 x|slow-[h]old";
+
+pub const BUILDER: &[&str] = &["pgrep", "-f", SLOW];
 
 pub fn system() -> String {
     env("NGS_SYSTEM")
@@ -248,7 +251,7 @@ pub fn building() -> Vec<Node> {
 
 pub fn release_slow() {
     for w in WORKERS {
-        run_t(w, &["pkill", "-f", "read -t [9]0 x"], 60);
+        run_t(w, &["pkill", "-f", SLOW], 60);
     }
 }
 

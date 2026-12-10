@@ -1016,6 +1016,14 @@ fn a_root_niks3_dropped_after_planning_is_given_back_not_rebuilt() {
         ],
     );
     let slow = "dropped-slow";
+    // Frees worker1 on a failure too.
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            release_slow();
+        }
+    }
+    let release = Release;
     succeed(
         CLIENT,
         &[
@@ -1030,10 +1038,11 @@ fn a_root_niks3_dropped_after_planning_is_given_back_not_rebuilt() {
             "auto",
             "--impure",
             "--expr",
-            // The slow fixture, held for three of its 90 s rounds: past both
-            // waits below and the deletions. release_slow() still ends it.
-            // No `$` or `%`: systemd-run expands both in the command line.
-            r#"derivation { name = "slow-dropped-slow"; system = builtins.currentSystem; requiredSystemFeatures = [ "vip" ]; builder = "/bin/sh"; args = [ "-c" ("/bin/sh -c 'read -t 90 x < /dev/zero; read -t 90 x < /dev/zero; read -t 90 x < /dev/zero'; echo dropped-slow > " + builtins.placeholder "out") ]; }"#,
+            // A slow build without a timer: the inner sh, named slow-hold,
+            // reads a pipe it holds open itself until release_slow() ends
+            // it. No `$` or `%`: systemd-run expands both in the command
+            // line.
+            r#"derivation { name = "slow-dropped-slow"; system = builtins.currentSystem; requiredSystemFeatures = [ "vip" ]; builder = "/bin/sh"; args = [ "-c" ("/bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' slow-hold; echo dropped-slow > " + builtins.placeholder "out") ]; }"#,
         ],
     );
     retry(60, "worker1 runs the slow build", || {
@@ -1104,7 +1113,7 @@ fn a_root_niks3_dropped_after_planning_is_given_back_not_rebuilt() {
     );
     let count = |kind| events(WORKER1, kind);
     let (lost0, missed0) = (count("input_lost"), count("input_not_substitutable"));
-    release_slow();
+    drop(release);
     wait_unit_done(&format!("{slow} {job}"), 240);
     let out = query(CLIENT, &["journalctl", "-u", job, "-o", "cat", "--no-pager"]);
     assert_ne!(unit_result(CLIENT, job), "success", "{out}");
