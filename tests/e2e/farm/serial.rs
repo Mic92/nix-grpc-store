@@ -877,7 +877,8 @@ impl Drop for NoLogDir {
 }
 
 /// Worker2's store takes no new file while it has bytes to spare, so the
-/// free space that `minFree` looks at does not show it.
+/// free space that `minFree` looks at does not show it. Nor do its temp
+/// roots, which share the store's disk where the store is not a tmpfs.
 struct NoInodes(String);
 
 impl NoInodes {
@@ -888,14 +889,19 @@ impl NoInodes {
         let opts = format!("remount,nr_inodes={used}");
         succeed(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"]);
         let guard = NoInodes(total);
-        let out = fail(WORKER2, &["touch", "/nix/.rw-store/probe"]);
-        assert!(out.contains("No space left on device"), "{out}");
+        let roots = "/nix/var/nix/temproots";
+        succeed(WORKER2, &["mount", "-t", "tmpfs", "-o", "nr_inodes=1", "noroots", roots]);
+        for probe in ["/nix/.rw-store/probe", "/nix/var/nix/temproots/probe"] {
+            let out = fail(WORKER2, &["touch", probe]);
+            assert!(out.contains("No space left on device"), "{out}");
+        }
         guard
     }
 }
 
 impl Drop for NoInodes {
     fn drop(&mut self) {
+        run_t(WORKER2, &["umount", "-l", "/nix/var/nix/temproots"], 60);
         let opts = format!("remount,nr_inodes={}", self.0);
         run_t(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"], 60);
     }

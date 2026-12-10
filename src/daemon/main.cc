@@ -987,6 +987,19 @@ public:
         return grpc::Status::OK;
     }
 
+    // This node's disk failed before build() took the drv: give it back, so
+    // another builder may take it. A drv already running here is its owner's.
+    void giveBackForDisk(const nix::StorePath & drvPath, uint64_t assignId) const
+    {
+        auto const drvName = std::string(drvPath.to_string());
+        if (!coord.builder || !coord.builder->claim(drvName, assignId)) {
+            return;
+        }
+        if (auto const adm = coord.builder->admit(drvName); adm && !adm->attach) {
+            coord.builder->finished(drvName, nix::remote::Done::GIVEN_BACK, {}, {}, nix::remote::Done::TRANSIENT_FAILURE);
+        }
+    }
+
     // gRPC errors mean "ask the scheduler again", build outcomes travel as BuildResult.
     auto build(
         Caller & caller,
@@ -1206,7 +1219,14 @@ public:
             for (auto & [name, path] : staticOutputs(*localStore, drv)) {
                 held.push_back(std::move(path));
             }
-            holdForSession(rpc, held);
+            try {
+                holdForSession(rpc, held);
+            } catch (nix::Error & err) {
+                if (full(err)) {
+                    giveBackForDisk(drvPath, request->assign_id());
+                }
+                throw;
+            }
 
             nix::remote::BuildDerivationChunk chunk;
             nixgrpc::Metrics::Inputs inputs;
