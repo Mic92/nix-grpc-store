@@ -824,6 +824,44 @@ fn required_system_features_are_placed_or_refused() {
     });
 }
 
+/// A store that takes no new file drains the worker like one without bytes,
+/// though the bytes `minFree` asks for are free.
+#[test]
+fn no_free_inode_drains_a_worker_and_builds_go_to_the_other() {
+    /// Worker1's store takes no new file while it has bytes to spare.
+    struct NoInodes(String);
+    impl Drop for NoInodes {
+        fn drop(&mut self) {
+            let opts = format!("remount,nr_inodes={}", self.0);
+            run_t(WORKER1, &["mount", "-o", &opts, "/nix/.rw-store"], 60);
+        }
+    }
+    farm_ready();
+    let count = |p: &str| journal_count(WORKER1, UNIT, p);
+    let (down, up) = (
+        "event=unhealthy reason=low_disk",
+        "event=healthy reason=low_disk",
+    );
+    let (down0, up0) = (count(down), count(up));
+    let slots = || gauge_sum(leader(), r#"kind="slots""#);
+    let slots0 = slots();
+    let df = succeed(WORKER1, &["df", "--output=itotal,iused", "/nix/.rw-store"]);
+    let mut cols = df.lines().last().unwrap().split_whitespace().map(String::from);
+    let (total, used) = (cols.next().unwrap(), cols.next().unwrap());
+    let opts = format!("remount,nr_inodes={used}");
+    succeed(WORKER1, &["mount", "-o", &opts, "/nix/.rw-store"]);
+    let lack = NoInodes(total);
+    let out = fail(WORKER1, &["touch", "/nix/.rw-store/probe"]);
+    assert!(out.contains("No space left on device"), "{out}");
+    wait_journal_above(WORKER1, UNIT, down, down0, 30);
+    let top = build(&envoy(), "noinode", &[]);
+    assert_eq!(holders(&top), [WORKER2]);
+    drop(lack);
+    wait_journal_above(WORKER1, UNIT, up, up0, 30);
+    // The scheduler hears of it a moment after the worker logs it.
+    retry(30, "the scheduler counts the worker's slots again", || slots() == slots0);
+}
+
 #[test]
 fn low_disk_drains_a_worker_and_builds_go_to_the_other() {
     farm_ready();
@@ -912,10 +950,31 @@ impl Drop for LowDisk {
     }
 }
 
-/// Worker2's store takes no new file while it has bytes to spare, so the
-/// free space that `minFree` looks at does not show it. Nor do its temp
-/// roots and the directory of its substituter lookups, which share the
-/// store's disk where the store is not a tmpfs.
+/// Worker2's temp roots take no new file, while its store has inodes and
+/// bytes to spare: a disk that the worker's own check does not watch.
+struct NoRoots;
+
+impl NoRoots {
+    const ROOTS: &'static str = "/nix/var/nix/temproots";
+
+    fn new() -> Self {
+        succeed(WORKER2, &["mount", "-t", "tmpfs", "-o", "nr_inodes=1", "noroots", Self::ROOTS]);
+        let guard = NoRoots;
+        let out = fail(WORKER2, &["touch", &format!("{}/probe", Self::ROOTS)]);
+        assert!(out.contains("No space left on device"), "{out}");
+        guard
+    }
+}
+
+impl Drop for NoRoots {
+    fn drop(&mut self) {
+        run_t(WORKER2, &["umount", "-l", Self::ROOTS], 60);
+    }
+}
+
+/// Worker2's store takes no new file while it has bytes to spare, which
+/// drains it. Nor does the directory of its substituter lookups, which shares
+/// the store's disk where the store is not a tmpfs.
 struct NoInodes(String);
 
 const LOOKUPS: &str = "/var/cache/nix-grpc-daemon/nix";
@@ -929,9 +988,7 @@ impl NoInodes {
         succeed(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"]);
         let guard = NoInodes(total);
         succeed(WORKER2, &["mount", "-t", "tmpfs", "-o", "nr_inodes=1", "nolookups", LOOKUPS]);
-        let roots = "/nix/var/nix/temproots";
-        succeed(WORKER2, &["mount", "-t", "tmpfs", "-o", "nr_inodes=1", "noroots", roots]);
-        for probe in ["/nix/.rw-store/probe".to_string(), format!("{LOOKUPS}/probe"), format!("{roots}/probe")] {
+        for probe in ["/nix/.rw-store/probe".to_string(), format!("{LOOKUPS}/probe")] {
             let out = fail(WORKER2, &["touch", &probe]);
             assert!(out.contains("No space left on device"), "{out}");
         }
@@ -941,7 +998,6 @@ impl NoInodes {
 
 impl Drop for NoInodes {
     fn drop(&mut self) {
-        run_t(WORKER2, &["umount", "-l", "/nix/var/nix/temproots"], 60);
         run_t(WORKER2, &["umount", "-l", LOOKUPS], 60);
         let opts = format!("remount,nr_inodes={}", self.0);
         run_t(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"], 60);
@@ -1047,13 +1103,13 @@ fn a_drv_whose_log_its_worker_cannot_create_is_built_by_the_other() {
     built_by_worker1_once_worker2_gave_it_back("nolog", &drv, NoLogDir::new);
 }
 
-/// Worker2 cannot fetch the drv, and the client's upload would find no room
-/// there either: the other worker gets the drv and the upload.
+/// Worker2 has no room for the drv's temp roots: the other worker gets the
+/// drv. A store without inodes would drain worker2 before it took the drv.
 #[test]
-fn a_drv_its_worker_has_no_disk_to_fetch_is_built_by_the_other() {
+fn a_drv_its_worker_has_no_room_for_temp_roots_is_built_by_the_other() {
     farm_ready();
     let drv = instantiate("input", "nodisk", &[]);
-    built_by_worker1_once_worker2_gave_it_back("nodisk", &drv, NoInodes::new);
+    built_by_worker1_once_worker2_gave_it_back("nodisk", &drv, NoRoots::new);
 }
 
 /// An input in the cache that worker2 has no disk to fetch is not missing
@@ -1072,7 +1128,7 @@ fn an_input_its_worker_has_no_disk_for_is_not_rebuilt() {
     );
     let drv = instantiate("job", "nodiskin", &vip);
     succeed(CLIENT, &["nix", "copy", "--to", &direct(WORKER2), &drv]);
-    let log = built_by_worker1_once_worker2_gave_it_back("nodiskin", &drv, NoInodes::new);
+    let log = built_by_worker1_once_worker2_gave_it_back("nodiskin", &drv, NoRoots::new);
     assert!(!log.contains("farm lacks"), "{log}");
 }
 
@@ -1090,7 +1146,7 @@ fn an_upload_its_worker_has_no_disk_for_is_retried() {
     let src = succeed(CLIENT, &["sh", "-c", src]).trim().to_string();
     succeed(CLIENT, &["nix", "copy", "--to", &direct(WORKER1), &src]);
     let store = format!("{}&restart-grace=1", direct(WORKER2));
-    let _lack = NoInodes::new();
+    let _lack = (NoRoots::new(), NoInodes::new());
     let o = run_t(CLIENT, &["nix", "copy", "--to", &store, &drv], 60);
     let out = o.combined();
     assert!(
