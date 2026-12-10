@@ -954,3 +954,42 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
         "not both users missed {input}"
     );
 }
+
+/// The cache lists the derivation, so the client uploads nothing, but its
+/// NAR is gone, so worker2 cannot get it: the client is told why.
+#[test]
+fn a_derivation_the_builder_cannot_get_fails_with_the_reason() {
+    farm_ready();
+    let dep = expr("DEP");
+    let args = [
+        &dep[..],
+        "--argstr",
+        "tag",
+        "nodrv",
+        "--arg",
+        "jobFeatures",
+        r#"["w2"]"#,
+    ];
+    let mut inst = vec!["nix-instantiate", "-A", "job"];
+    inst.extend_from_slice(&args);
+    let drv = succeed(CLIENT, &inst).trim().to_string();
+    // Copying it to worker1 publishes it to niks3.
+    succeed(CLIENT, &["nix", "copy", "--no-check-sigs", "--to", &direct(WORKER1), &drv]);
+    lose_nar(&drv);
+    let store = envoy();
+    let mut build = vec![
+        "nix",
+        "build",
+        "--no-link",
+        "--store",
+        &store,
+        "--eval-store",
+        "auto",
+        "-f",
+    ];
+    build.extend_from_slice(&args);
+    build.push("job");
+    let out = fail(CLIENT, &build);
+    let why = format!("missing: {drv}: path '{drv}' is required, but there is no substituter");
+    assert!(out.contains(&why), "{out}");
+}

@@ -74,6 +74,7 @@
 #include <nix/util/users.hh>
 #include <nix/util/serialise.hh>
 #include <nix/util/strings.hh>
+#include <nix/util/terminal.hh>
 #include <nix/util/unix-domain-socket.hh>
 #include <nix/util/util.hh>
 
@@ -959,8 +960,11 @@ public:
         if (!localStore.isValidPath(drvPath)) {
             try {
                 nixcompat::ensurePath(localStore, drvPath);
-            } catch (nix::Error &) {
-                return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
+            } catch (nix::Error & err) {
+                return {
+                    grpc::StatusCode::NOT_FOUND,
+                    "missing: " + localStore.printStorePath(drvPath) + ": " +
+                        nix::filterANSIEscapes(err.info().msg.str(), true)};
             }
         }
         auto adm = builder.admit(drvName);
