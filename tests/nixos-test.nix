@@ -273,8 +273,9 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     ${import ./lib/e2e.nix { inherit e2eTests; }}
-    machine.wait_for_unit("nix-daemon.socket")
-    machine.wait_for_unit("nix-grpc-daemon.socket")
+    ${import ./lib/waits.nix}
+    wait_unit(machine, "nix-daemon.socket")
+    wait_unit(machine, "nix-grpc-daemon.socket")
 
     env = {
         "NGS_CERT_DIR": "${certDir}",
