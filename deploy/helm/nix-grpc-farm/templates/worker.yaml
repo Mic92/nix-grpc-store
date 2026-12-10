@@ -165,6 +165,8 @@ spec:
               mkdir -p /vol/nix
               cp -a /nix/store /nix/var /vol/nix/
               mkdir -p /vol/nix/var/nix/daemon-socket /vol/nix/var/nix/gcroots /vol/nix/var/nix/profiles
+              # nix-grpc-daemon's session roots, where nix-daemon and gc see them.
+              install -d -o 990 -g 990 /vol/nix/var/nix-grpc-daemon
           volumeMounts:
             - {name: nix, mountPath: /vol}
             - {name: build, mountPath: /build}
@@ -293,6 +295,7 @@ spec:
             - name: HOST_IP
               valueFrom: {fieldRef: {fieldPath: status.hostIP}}
             - {name: TMPDIR, value: /spool}
+            - {name: STATE_DIRECTORY, value: /nix/var/nix-grpc-daemon}
             {{- include "farm.niks3KeysEnv" $root | nindent 12 }}
           securityContext:
             runAsUser: 990

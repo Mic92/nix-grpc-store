@@ -69,6 +69,7 @@
 #include <nix/util/error.hh>
 #include <nix/util/file-descriptor.hh>
 #include <nix/util/file-system.hh>
+#include <nix/util/logging.hh>
 #include <nix/util/ref.hh>
 #include <nix/util/repair-flag.hh>
 #include <nix/util/users.hh>
@@ -136,7 +137,7 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
 
     nixgrpc::LocalStore local;
     nixgrpc::UploadClaims uploads;
-    nixgrpc::SessionRoots sessions{[this] -> nix::ref<nix::Store> { return local.scoped(); }};
+    nixgrpc::SessionRoots sessions;
 
     // Retryable on another worker or later: guarded() maps it to UNAVAILABLE.
     struct Unavailable : nix::Error
@@ -321,6 +322,11 @@ public:
         sessions.expire();
     }
 
+    [[nodiscard]] auto sessionCount() -> size_t
+    {
+        return sessions.size();
+    }
+
     NixRemoteService(
         std::string socketPath,
         std::string storeUri,
@@ -329,7 +335,8 @@ public:
         nixgrpc::IdleTracker & idle,
         nixgrpc::LogLevel logLevel,
         nixgrpc::Auth & auth,
-        nixgrpc::Coordinator & coord)
+        nixgrpc::Coordinator & coord,
+        std::filesystem::path sessionsDir)
         : workerName(std::move(workerName))
         , metrics(metrics)
         , idle(idle)
@@ -338,6 +345,10 @@ public:
         , backends{.socketPath = std::move(socketPath)}
         , coord(coord)
         , local(std::move(storeUri))
+        , sessions(
+              [this] -> nix::ref<nix::Store> { return local.shared(); },
+              nixgrpc::SessionRoots::nixGcSocket(),
+              std::move(sessionsDir))
     {
     }
 
@@ -1258,7 +1269,7 @@ void serve(
     bool draining = false;
     for (;;) {
         if (stopSignal == 0) {
-            if (options.idleTimeout && idle.idleFor() >= *options.idleTimeout) {
+            if (options.idleTimeout && nixgrpc::idleExit(idle, service.sessionCount(), *options.idleTimeout)) {
                 return;
             }
             coord.tick();
@@ -1309,14 +1320,45 @@ auto lookupCache() -> std::unique_ptr<nix::AutoDelete>
     return temporary;
 }
 
+// Session roots, where the next start finds and expires them: systemd's state
+// directory, else our XDG state directory (a manual run), else the fixed
+// /var/lib/nix-grpc-daemon that darwin's module sets too. Not TMPDIR, which can
+// be per run (PrivateTmp). We do not start without a writable one.
+auto sessionsDir() -> std::filesystem::path
+{
+    std::vector<std::filesystem::path> bases;
+    if (auto const kept = nix::getEnv("STATE_DIRECTORY")) {
+        bases.emplace_back(kept->substr(0, kept->find(':')));
+    } else {
+        try {
+            bases.push_back(nix::getStateDir() / "nix-grpc-daemon");
+        } catch (nix::Error & err) {
+            nix::warn("no XDG state directory: %s", err.what());
+        }
+        bases.emplace_back("/var/lib/nix-grpc-daemon");
+    }
+    for (auto const & base : bases) {
+        auto dir = base / "sessions";
+        std::error_code error;
+        std::filesystem::create_directories(dir, error);
+        if (!error && ::access(dir.c_str(), W_OK) == 0) {
+            return dir;
+        }
+    }
+    throw nix::Error(
+        "cannot write session roots under '%s'; set STATE_DIRECTORY to a writable directory", bases.back().string());
+}
+
 // What the daemon may write, execute, connect to and listen on after startup.
-auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty) -> nixgrpc::sandbox::Policy
+auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty, const std::filesystem::path & sessions)
+    -> nixgrpc::sandbox::Policy
 {
     using nixgrpc::sandbox::CanonicalPath;
     namespace fs = std::filesystem;
     nixgrpc::sandbox::Policy policy;
     policy.execPaths.push_back(CanonicalPath::from(options.storeDir));
     policy.writePaths.push_back(CanonicalPath::from(fs::temp_directory_path()));
+    policy.writePaths.push_back(CanonicalPath::from(sessions));
     if (auto const lookups = nix::getCacheDir(); fs::exists(lookups)) {
         policy.writePaths.push_back(CanonicalPath::from(lookups));
     }
@@ -1324,6 +1366,8 @@ auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty) -> nix
         policy.writePaths.push_back(CanonicalPath::from(path));
     }
     policy.connectSockets.push_back(CanonicalPath::from(options.socketPath));
+    // A running GC is told of new session roots.
+    policy.connectSockets.push_back(CanonicalPath::from(nixgrpc::SessionRoots::nixGcSocket()));
 
     // Only what the daemon binds itself: systemd hands over the main listener.
     // An address we cannot read a TCP port from leaves binding unrestricted.
@@ -1401,8 +1445,9 @@ try {
     const std::span args(argv, static_cast<size_t>(argc));
     auto options = nixgrpc::parseOptions({args.begin(), args.end()});
     auto const listenFds = nixgrpc::systemdListenFds();
+    auto sessions = sessionsDir();
     if (options.sandbox) {
-        nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty()));
+        nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty(), sessions));
     }
     if (listenFds.empty() && options.idleTimeout) {
         // Nobody would restart us on the next connection.
@@ -1443,7 +1488,8 @@ try {
          {"niks3", options.niks3.url},
          {"max_jobs", std::to_string(options.maxJobs)}});
     NixRemoteService service(
-        options.socketPath, options.storeUri, options.workerName, metrics, idle, options.logLevel, auth, coord);
+        options.socketPath, options.storeUri, options.workerName, metrics, idle, options.logLevel, auth, coord,
+        std::move(sessions));
 
     grpc::EnableDefaultHealthCheckService(true);
     grpc::ServerBuilder builder;

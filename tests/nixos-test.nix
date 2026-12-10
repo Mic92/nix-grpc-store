@@ -222,6 +222,7 @@ pkgs.testers.runNixOSTest {
           "nix-grpc-certs.service"
         ];
         requires = [ "nix-grpc-certs.service" ];
+        serviceConfig.StateDirectory = "nix-grpc-daemon-mtls";
         serviceConfig.ExecStart = ''
           ${lib.getExe config.services.nix-grpc-daemon.package} --sandbox --listen 127.0.0.1:50052 \
             --proxy-socket /nix/var/nix/daemon-socket/socket \
@@ -243,6 +244,7 @@ pkgs.testers.runNixOSTest {
           "nix-grpc-certs.service"
         ];
         requires = [ "nix-grpc-certs.service" ];
+        serviceConfig.StateDirectory = "nix-grpc-daemon-strict";
         serviceConfig.ExecStart = ''
           ${lib.getExe config.services.nix-grpc-daemon.package} --sandbox --listen 127.0.0.1:50053 \
             --proxy-socket /nix/var/nix/daemon-socket/socket \
@@ -259,6 +261,7 @@ pkgs.testers.runNixOSTest {
           "nix-grpc-certs.service"
         ];
         requires = [ "nix-grpc-certs.service" ];
+        serviceConfig.StateDirectory = "nix-grpc-daemon-spiffe";
         serviceConfig.ExecStart = ''
           ${lib.getExe config.services.nix-grpc-daemon.package} --sandbox --listen 127.0.0.1:50054 \
             --proxy-socket /nix/var/nix/daemon-socket/socket \

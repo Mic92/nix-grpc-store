@@ -199,9 +199,10 @@ auto orThrow(std::expected<T, std::error_code> result, const std::string & what)
 
 constexpr Fs readRights = Fs::readFile | Fs::readDir;
 constexpr Fs execRights = Fs::execute | readRights;
-// Spool files are created and unlinked, the cache dir may need subdirectories.
-constexpr Fs writeRights =
-    readRights | Fs::writeFile | Fs::removeFile | Fs::removeDir | Fs::makeReg | Fs::makeDir | Fs::truncate | Fs::refer;
+// Spool files are created and unlinked, the cache dir may need subdirectories,
+// session roots are symlinks.
+constexpr Fs writeRights = readRights | Fs::writeFile | Fs::removeFile | Fs::removeDir | Fs::makeReg | Fs::makeDir
+                           | Fs::makeSym | Fs::truncate | Fs::refer;
 // The kernel rejects these on anything but a directory.
 constexpr Fs dirOnlyRights = Fs::readDir | Fs::removeDir | Fs::removeFile | Fs::makeChar | Fs::makeDir | Fs::makeReg
                              | Fs::makeSock | Fs::makeFifo | Fs::makeBlock | Fs::makeSym | Fs::refer;
@@ -332,9 +333,14 @@ void apply(const Policy & policy)
     for (auto const & path : policy.listenSockets) {
         ruleset.allow(path.parent(), Fs::makeSock | Fs::removeFile);
     }
-    // The peer may not be up yet (socket activation), its directory is.
+    // The peer may not be up yet (socket activation), nor its directory (the
+    // GC's socket appears with the first GC): allow the nearest that exists.
     for (auto const & path : policy.connectSockets) {
-        ruleset.allow(path.parent(), Fs::resolveUnix);
+        auto dir = path.parent().path();
+        while (!std::filesystem::exists(dir) && dir.has_relative_path()) {
+            dir = dir.parent_path();
+        }
+        ruleset.allow(dir, Fs::resolveUnix);
     }
     for (auto const * dir : baseSocketDirs) {
         ruleset.allow(std::filesystem::path(dir), Fs::resolveUnix, Presence::optional);
