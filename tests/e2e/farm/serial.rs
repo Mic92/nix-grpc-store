@@ -954,3 +954,94 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
         "not both users missed {input}"
     );
 }
+
+const NARINFO_CACHE: &str = "/root/.cache/nix";
+
+/// Worker2's narinfo cache dir takes no new file, and its nix-grpc-daemon
+/// starts again so that its pooled nix-daemons start under it.
+struct NoNarinfoCache;
+
+impl NoNarinfoCache {
+    fn new() -> Self {
+        succeed(WORKER2, &["mkdir", "-p", NARINFO_CACHE]);
+        succeed(WORKER2, &["mount", "-t", "tmpfs", "-o", "nr_inodes=1", "drvfresh", NARINFO_CACHE]);
+        let guard = NoNarinfoCache;
+        fail(WORKER2, &["touch", &format!("{NARINFO_CACHE}/probe")]);
+        succeed(WORKER2, &["systemctl", "restart", "nix-grpc-daemon.service"]);
+        farm_ready();
+        guard
+    }
+
+    // Room again, for nix-daemons that start from now on.
+    fn room(&self) {
+        succeed(WORKER2, &["umount", NARINFO_CACHE]);
+    }
+}
+
+impl Drop for NoNarinfoCache {
+    // Later tests get a pool that can substitute, also after a panic.
+    fn drop(&mut self) {
+        run_t(WORKER2, &["umount", "-l", NARINFO_CACHE], 60);
+        run_t(WORKER2, &["systemctl", "restart", "nix-grpc-daemon.service"], 60);
+    }
+}
+
+/// A nix-daemon that could not open its narinfo cache keeps no substituter
+/// for its lifetime. Worker2's pooled one is such a process after a build
+/// there, yet the next build's drv, only in niks3, is fetched once the
+/// cache dir has room again.
+#[test]
+fn a_drv_the_pooled_nix_daemon_cannot_substitute_is_fetched_afresh() {
+    farm_ready();
+    let dep = expr("DEP");
+    let args = [
+        &dep[..],
+        "--argstr",
+        "tag",
+        "drvfresh",
+        "--arg",
+        "features",
+        r#"["w2"]"#,
+    ];
+    let store = envoy();
+    let nix_build = |attr: &str| {
+        let mut cmd = vec![
+            "nix",
+            "build",
+            "--no-link",
+            "--store",
+            &store,
+            "--eval-store",
+            "auto",
+            "-f",
+        ];
+        cmd.extend_from_slice(&args);
+        cmd.push(attr);
+        run_t(CLIENT, &cmd, 300)
+    };
+    let drv = |attr: &str| {
+        let mut inst = vec!["nix-instantiate", "-A", attr];
+        inst.extend_from_slice(&args);
+        succeed(CLIENT, &inst).trim().to_string()
+    };
+    // On worker2 already, so the build under the mount needs no fetch.
+    let input = drv("input");
+    succeed(CLIENT, &["nix", "copy", "--no-check-sigs", "--to", &direct(WORKER2), &input]);
+    let lack = NoNarinfoCache::new();
+    let built = nix_build("input");
+    assert_eq!(built.code, 0, "{}", built.combined());
+    // A query that may substitute makes the pooled nix-daemon build its
+    // substituter list now, under the mount; the pool hands it out next.
+    let add = r#"d=$(mktemp -d) && echo drvfresh > "$d/drvfresh" && nix-store --add "$d/drvfresh"; r=$?; rm -r "$d"; exit $r"#;
+    let probe = succeed(CLIENT, &["sh", "-c", add]);
+    succeed(CLIENT, &["nix", "copy", "-s", "--no-check-sigs", "--to", &direct(WORKER2), probe.trim()]);
+    lack.room();
+    // Copying it to worker1 publishes it to niks3.
+    let job = drv("job");
+    succeed(CLIENT, &["nix", "copy", "--no-check-sigs", "--to", &direct(WORKER1), &job]);
+    let afresh = events(WORKER2, "drv_fetched_afresh");
+    let out = nix_build("job");
+    assert_eq!(out.code, 0, "{}", out.combined());
+    // The pooled nix-daemon failed, not one the pool opened after room().
+    assert!(events(WORKER2, "drv_fetched_afresh") > afresh, "worker2 fetched {job} on its pool");
+}
