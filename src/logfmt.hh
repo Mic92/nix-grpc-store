@@ -17,11 +17,16 @@
 #include <grpc/grpc_security_constants.h>
 #include <grpcpp/grpcpp.h>
 
+#include <nix/util/terminal.hh>
+
 namespace nixgrpc {
 
 // Quote a value if it contains characters that would break key=value parsing.
-inline auto logfmtValue(std::string_view value) -> std::string
+// Values are plain text: nix colours its messages, the journal wants none.
+inline auto logfmtValue(std::string_view raw) -> std::string
 {
+    auto const plain = nix::filterANSIEscapes(raw, true);
+    std::string_view const value = plain;
     bool needsQuotes = value.empty();
     for (char const chr : value) {
         if (chr == ' ' || chr == '"' || chr == '=' || chr == '\\' || chr == '\n') {
