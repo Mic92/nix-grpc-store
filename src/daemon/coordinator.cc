@@ -392,7 +392,11 @@ void Coordinator::tick()
     if (options.minFree == 0 || statvfs(options.storeDir.c_str(), &vfs) != 0) {
         return;
     }
-    const bool healthy = static_cast<uint64_t>(vfs.f_bavail) * vfs.f_frsize >= options.minFree;
+    // A store that takes no new file is full whatever bytes it has left. A
+    // filesystem that counts no files (btrfs, a tmpfs without a limit)
+    // reports none free and has no limit on them.
+    const bool inodes = vfs.f_files == 0 || vfs.f_favail > 0;
+    const bool healthy = inodes && static_cast<uint64_t>(vfs.f_bavail) * vfs.f_frsize >= options.minFree;
     if (lastHealthy.exchange(healthy) != healthy) {
         logLine(LogLevel::info, {{"event", healthy ? "healthy" : "unhealthy"}, {"reason", std::string(Builder::name(Builder::Unavailable::lowDisk))}});
         builder->setUnavailable(Builder::Unavailable::lowDisk, !healthy);

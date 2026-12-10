@@ -824,6 +824,44 @@ fn required_system_features_are_placed_or_refused() {
     });
 }
 
+/// A store that takes no new file drains the worker like one without bytes,
+/// though the bytes `minFree` asks for are free.
+#[test]
+fn no_free_inode_drains_a_worker_and_builds_go_to_the_other() {
+    /// Worker1's store takes no new file while it has bytes to spare.
+    struct NoInodes(String);
+    impl Drop for NoInodes {
+        fn drop(&mut self) {
+            let opts = format!("remount,nr_inodes={}", self.0);
+            run_t(WORKER1, &["mount", "-o", &opts, "/nix/.rw-store"], 60);
+        }
+    }
+    farm_ready();
+    let count = |p: &str| journal_count(WORKER1, UNIT, p);
+    let (down, up) = (
+        "event=unhealthy reason=low_disk",
+        "event=healthy reason=low_disk",
+    );
+    let (down0, up0) = (count(down), count(up));
+    let slots = || gauge_sum(leader(), r#"kind="slots""#);
+    let slots0 = slots();
+    let df = succeed(WORKER1, &["df", "--output=itotal,iused", "/nix/.rw-store"]);
+    let mut cols = df.lines().last().unwrap().split_whitespace().map(String::from);
+    let (total, used) = (cols.next().unwrap(), cols.next().unwrap());
+    let opts = format!("remount,nr_inodes={used}");
+    succeed(WORKER1, &["mount", "-o", &opts, "/nix/.rw-store"]);
+    let lack = NoInodes(total);
+    let out = fail(WORKER1, &["touch", "/nix/.rw-store/probe"]);
+    assert!(out.contains("No space left on device"), "{out}");
+    wait_journal_above(WORKER1, UNIT, down, down0, 30);
+    let top = build(&envoy(), "noinode", &[]);
+    assert_eq!(holders(&top), [WORKER2]);
+    drop(lack);
+    wait_journal_above(WORKER1, UNIT, up, up0, 30);
+    // The scheduler hears of it a moment after the worker logs it.
+    retry(30, "the scheduler counts the worker's slots again", || slots() == slots0);
+}
+
 #[test]
 fn low_disk_drains_a_worker_and_builds_go_to_the_other() {
     farm_ready();
