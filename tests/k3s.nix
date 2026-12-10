@@ -364,15 +364,17 @@ pkgs.testers.runNixOSTest {
         def complete() -> bool:
             status, out = machine.execute(f"kubectl -n farm get deployment {deployment} -o jsonpath='{fields}'", timeout=None)
             f = out.split()
-            if status == 0 and len(f) == 6 and f[0] == f[1] and f[2] == f[3] == f[4] == f[5]:
-                return True
+            done = status == 0 and len(f) == 6 and f[0] == f[1] and f[2] == f[3] == f[4] == f[5]
+            # Read after the status, so a restart before it is seen.
             status, sel = machine.execute(f"kubectl -n farm get deployment {deployment} -o go-template='{labels}'", timeout=None)
             if status == 0 and sel.strip(","):
                 out = machine.execute(f"kubectl -n farm get pods -l {sel.strip(',')} -o jsonpath='{restarts}'", timeout=None)[1]
                 if any(int(n) > 0 for n in out.split()):
                     dump()
                     raise RequestedAssertionFailed(f"a container of deployment {deployment} exited before it rolled out: restarts {out}")
-            return False
+            elif done:
+                return False
+            return done
         wait_until(f"deployment {deployment} rolled out", complete)
     def dump() -> None:
         machine.execute(
