@@ -95,6 +95,8 @@ pkgs.testers.runNixOSTest {
       # Bulk-upload subtest needs the daemon to be a trusted user so
       # nix copy --to can add unsigned paths.
       services.nix-grpc-daemon.trustClients = true;
+      # A second group with members, for the build-users subtest.
+      users.groups.fewbld.members = [ "nixbld1" "nixbld2" ];
 
 
       environment.systemPackages = [
@@ -271,7 +273,7 @@ pkgs.testers.runNixOSTest {
       };
     };
 
-  testScript = ''
+  testScript = { nodes, ... }: ''
     ${import ./lib/e2e.nix { inherit e2eTests; }}
     machine.wait_for_unit("nix-daemon.socket")
     machine.wait_for_unit("nix-grpc-daemon.socket")
@@ -282,6 +284,20 @@ pkgs.testers.runNixOSTest {
         "NGS_SIGNING_KEY": "${signingSecretKey}",
     }
   '' + pkgs.lib.optionalString (phase == "main") ''
+    # A builder without --scheduler is refused once its flags are read.
+    with subtest("no more slots than nix-daemon has build users"):
+        daemon = "${pkgs.lib.getExe nodes.machine.services.nix-grpc-daemon.package} --role builder --max-jobs 100 2>&1 || true"
+        bound = "grep 'max_jobs=100 build_users=${toString nodes.machine.nix.nrBuildUsers}'"
+        # nixbld is root's default, and the unit's user is not root.
+        unit = "runuser -u ${nodes.machine.systemd.services.nix-grpc-daemon.serviceConfig.User} --"
+        machine.succeed(f"({daemon}) | {bound}")
+        machine.succeed(f"({unit} {daemon}) | {bound}")
+        # The group the system nix.conf names, by its members.
+        machine.succeed(f"(NIX_CONF_DIR=${pkgs.writeTextDir "nix.conf" "build-users-group = fewbld\n"} {unit} {daemon}) | grep -w 'max_jobs=100 build_users=2'")
+        machine.fail(f"(NIX_CONFIG='build-users-group =' {unit} {daemon}) | grep max_jobs_build_users")
+        # A group nobody has counts no users.
+        machine.succeed(f"(NIX_CONFIG='build-users-group = nobody-has-this' {unit} {daemon}) | grep 'nobody to take work from'")
+
     with subtest("daemon lifecycle"):
         run_e2e({"machine": machine}, env, "lifecycle::", "--test-threads=1")
 
