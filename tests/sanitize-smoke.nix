@@ -30,7 +30,7 @@ package.stdenv.mkDerivation {
 
     # The native RPCs read NARs from the filesystem, so they need the
     # chroot store's real root.
-    nix-grpc-daemon --listen 127.0.0.1:50051 \
+    STATE_DIRECTORY=$TMPDIR/state nix-grpc-daemon --listen 127.0.0.1:50051 \
       --proxy-socket "$NIX_DAEMON_SOCKET_PATH" \
       --proxy-store "unix://$NIX_DAEMON_SOCKET_PATH?root=$TMPDIR/remote" \
       --log-level debug 2> daemon.log &

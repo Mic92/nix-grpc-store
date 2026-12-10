@@ -75,6 +75,7 @@ stdenv.mkDerivation {
         ../../tests/local-store-test.cc
         ../../tests/plugin-loader-test.cc
         ../../tests/upload-claims-test.cc
+        ../../tests/session-roots-test.cc
         ../../tests/top-down-test.cc
         ../../tests/upload-spool-test.cc
         ../../tests/call-test.cc

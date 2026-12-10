@@ -404,6 +404,13 @@ if build_server
     cpp_args : ['-UNDEBUG'],
   ))
 
+  test('session-roots', executable('session-roots-test',
+    sources : ['tests/session-roots-test.cc'],
+    include_directories : [src_inc, include_directories('src/daemon')],
+    dependencies : absl_dep + [nix_store_dep, nix_util_dep, threads_dep],
+    cpp_args : ['-UNDEBUG'],
+  ))
+
   test('upload-claims', executable('upload-claims-test',
     sources : ['tests/upload-claims-test.cc'],
     include_directories : [src_inc, include_directories('src/daemon')],
