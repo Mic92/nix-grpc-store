@@ -23,7 +23,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v31
+      - uses: NixOS/nix-installer-action@main
       - run: |
           nix build -L .#packages.${{ matrix.system }}.docker -o worker
           nix build -L .#packages.${{ matrix.system }}.docker-lb -o lb
@@ -44,7 +44,7 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v31
+      - uses: NixOS/nix-installer-action@main
       - uses: actions/download-artifact@v4
         with: {path: images, merge-multiple: true}
       - id: meta
@@ -108,7 +108,7 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v31
+      - uses: NixOS/nix-installer-action@main
       - name: Publish chart
         run: |
           version="${GITHUB_REF_NAME#v}"

@@ -25,7 +25,8 @@ spec:
   commonName: {{ $name }}-ca
   secretName: {{ $name }}-ca
   duration: {{ .caDuration }}
-  privateKey: {algorithm: ECDSA, size: 256}
+  {{- /* Never: a re-issued CA must keep its key so already signed leaves still verify. */}}
+  privateKey: {algorithm: ECDSA, size: 256, rotationPolicy: Never}
   issuerRef: {name: {{ $name }}-selfsigned, kind: Issuer}
 ---
 apiVersion: cert-manager.io/v1
