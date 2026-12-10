@@ -13,7 +13,9 @@
 # - starved: a clock of 6 s on one CPU at SCHED_IDLE while 128 busy
 #   processes hold that CPU for 8 s, runnable but not running (not
 #   stopped); its looks counted at 0.1 s each would stay under 6 s, and
-#   it must still reach its bound.
+#   it must still reach its bound;
+# - split: 8 s of waiting for a CPU that falls between the clock's two
+#   reads; a clock of 6 s must still end at the next look.
 # A hang test that its bound does not end is ended by SIGALRM after 300 s
 # of wall time, without terminate_test's line, and the check fails.
 { pkgs }:
@@ -128,6 +130,43 @@ pkgs.runCommand "waits-bound"
       assert capped < clock.interval, f"the clock was starved too little: {capped:.2f} s at most {RunningBound.most} s a look"
       assert clock.fired is not None, f"the clock counted under {clock.interval:.0f} s in {wall:.2f} s, {starved:.2f} s of it starved"
     '';
+    # split: 8 s of waiting for a CPU that the clock reads at one look and
+    # whose wall time shows only in the next look's gap (the wait fell
+    # between its two reads); a clock of 6 s still ends at that look.
+    split = test "waits-bound-split" ''
+      looks = [0]
+
+      class Late(threading.Event):
+          def wait(self, timeout=None):
+              looks[0] += 1
+              if looks[0] == 2:
+                  time.sleep(8)
+              return super().wait(timeout)
+
+      class Clock(RunningBound):
+          def __init__(self, bound):
+              super().__init__(bound)
+              self.finished = Late()
+              self.fired: float | None = None
+
+          @staticmethod
+          def waited():
+              return 8.0 if looks[0] >= 1 else 0.0
+
+          def report(self):
+              self.fired = time.monotonic()
+
+          def end(self):
+              pass
+
+      clock = Clock(6)
+      start = time.monotonic()
+      clock.start()
+      clock.join(30)
+      # Counted, it ends at the 8 s look (about 8.1 s); lost, about 5.9 s of
+      # looks later (about 14 s). 11 s is between the two.
+      assert clock.fired is not None and clock.fired - start < 11, f"a CPU wait split across two looks counted late: {clock.fired and clock.fired - start}"
+    '';
   }
   ''
     set -x # each check names itself, so a miss says what it missed
@@ -137,5 +176,5 @@ pkgs.runCommand "waits-bound"
     grep -F "timeout reached; test terminating" $hangReport/testBuildFailure.log
     grep -F "the test ran 20 s" $hangRelease/testBuildFailure.log
     [ "$(cat $hangRelease/testBuildFailure.exit)" = 143 ]
-    echo $stopped $flap $starved > $out
+    echo $stopped $flap $starved $split > $out
   ''
