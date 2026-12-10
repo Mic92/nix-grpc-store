@@ -264,8 +264,12 @@ pub fn release_slow() {
 pub fn release_until_done(unit: &str, secs: u64) {
     retry(secs, &format!("{unit} finished"), || {
         release_slow();
-        run_t(CLIENT, &["systemctl", "is-active", "-q", unit], 60).code != 0
+        unit_ended(unit)
     });
+}
+
+pub fn unit_ended(unit: &str) -> bool {
+    run_t(CLIENT, &["systemctl", "is-active", "-q", unit], 60).code != 0
 }
 
 pub fn spawn_build(unit: &str, tag: &str) {
