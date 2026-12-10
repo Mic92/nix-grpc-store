@@ -68,6 +68,67 @@ package.stdenv.mkDerivation {
       cmp "$TMPDIR/src/$p" "$TMPDIR/dst/$p"
     done
 
+    # A path whose info the client holds is sorted by it even when the
+    # daemon that answers the sort has no info for it: the copy still starts
+    # with the path it refers to. The destination's program holds the copy,
+    # once the client has walked the closure, until a daemon that has only
+    # the reference has taken the address.
+    drv=$(nix-instantiate --store "local?root=$TMPDIR/remote" \
+      --expr 'derivation { name = "referrer"; system = "none"; builder = ./small/f1; }')
+    ref=$(nix-store --store "local?root=$TMPDIR/remote" --query --references "$drv")
+    nix-store --store "local?root=$TMPDIR/other" --add small/f1
+    NIX_DAEMON_SOCKET_PATH=$TMPDIR/other.sock nix daemon --store "local?root=$TMPDIR/other" 2>> nixd.log &
+    for _ in $(seq 50); do
+      [ -e "$TMPDIR/other.sock" ] && break
+      sleep 0.2
+    done
+    mkfifo walked go
+    exec 3<> walked 4<> go
+    printf '#!%s\necho > %s\nread -r _ < %s\nexec nix daemon --stdio --store "local?root=%s"\n' \
+      "$SHELL" "$PWD/walked" "$PWD/go" "$TMPDIR/dst2" > gate
+    chmod +x gate
+    # Copies "$@" from the grpc store; while the copy is held, a daemon in
+    # front of the nix daemon at socket $1 (store root $2) takes the
+    # address. Sets $first to the first path the copy then sends.
+    held_copy() {
+      local socket=$1 root=$2
+      shift 2
+      client copy --no-check-sigs --from "$store" \
+        --to "ssh-ng://localhost?remote-program=$PWD/gate" "$@" 2> copy.log &
+      copy_pid=$!
+      read -r -t 120 _ <&3
+      kill "$daemon_pid"
+      wait "$daemon_pid" || [ $? = 143 ]
+      nix-grpc-daemon --listen 127.0.0.1:50051 \
+        --proxy-socket "$socket" --proxy-store "unix://$socket?root=$root" \
+        --log-level debug 2>> daemon.log &
+      daemon_pid=$!
+      for _ in $(seq 50); do
+        client store info --store "$store" > /dev/null 2>&1 && break
+        sleep 0.2
+      done
+      echo >&4
+      wait "$copy_pid" || true
+      cat copy.log
+      first=$(grep -o "copying path '[^']*' from" copy.log | head -n 1 | cut -d "'" -f 2)
+      echo "first copied: $first"
+    }
+    held_copy "$TMPDIR/other.sock" "$TMPDIR/other" "$drv"
+    [ "$first" = "$ref" ]
+
+    # So is an output this process has just built, by the info its build
+    # returned: the builder makes the smaller of two output paths refer to
+    # the larger, the daemon that answers the sort has neither, and the copy
+    # still starts with the one that refers to nothing.
+    printf '%s\n' '(derivation {' \
+      '  name = "built"; system = builtins.currentSystem; builder = "/bin/sh"; outputs = [ "a" "b" ];' \
+      '  args = [ "-c" "if [ $a \\< $b ]; then echo > $b; echo $b > $a; else echo > $a; echo $a > $b; fi" ];' \
+      '}).all' > built.nix
+    held_copy "$NIX_DAEMON_SOCKET_PATH" "$TMPDIR/remote" --no-recursive \
+      --eval-store "local?root=$TMPDIR/eval" -f built.nix
+    refs=$(nix-store --store "local?root=$TMPDIR/other" --query --references "$first")
+    [ -z "$refs" ]
+
     kill "$daemon_pid"
     wait "$daemon_pid" || [ $? = 143 ] # SIGTERM is the expected exit
     if grep -E 'AddressSanitizer|runtime error' daemon.log; then
