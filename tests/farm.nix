@@ -157,14 +157,16 @@ let
     mk' top "farm-top" [ a b ]
   '';
   depExpr = pkgs.writeText "dep.nix" ''
-    { tag, salt ? "", inputPath ? null, features ? [ ], jobFeatures ? features }:
+    { tag, salt ? "", inputPath ? null, features ? [ ], jobFeatures ? features, hold ? false }:
     rec {
       input = if inputPath != null then builtins.storePath inputPath else derivation {
         name = "local-input-''${tag}";
         system = builtins.currentSystem;
         requiredSystemFeatures = features;
         builder = "/bin/sh";
-        args = [ "-c" "echo ''${tag} > $out" ];
+        # With hold, the inner sh, named slow-hold, reads a pipe it holds
+        # open itself, with no timer, until a test pkills it.
+        args = [ "-c" "''${if hold then "/bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' slow-hold; " else ""}echo ''${tag} > $out" ];
       };
       referrer = derivation {
         name = "refers-to-input-''${tag}";
