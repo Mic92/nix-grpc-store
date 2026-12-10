@@ -884,32 +884,43 @@ fn x_nix_worker_picks_the_worker_on_every_system() {
 }
 
 /// An input whose NAR the bucket lost is rebuilt and re-published, and both
-/// of its users (one per worker) wait for that build. Both workers must be
-/// free, or one user starts after the rebuild.
+/// of its users (one per worker) wait for that build. Its build holds until
+/// both users have missed it, or the later one would fetch the new copy.
+/// Both workers must be free, so that each user starts at once.
 #[test]
 fn an_input_whose_nar_the_cache_lost_is_built_again() {
     farm_ready();
     let (tag, dep) = ("lostnar", expr("DEP"));
     // vip pins it to worker1; copying it there publishes it to niks3.
-    let input = succeed(
-        CLIENT,
-        &[
-            "nix-build",
-            "--no-out-link",
-            "--option",
-            "extra-system-features",
-            "vip",
-            &dep,
-            "-A",
-            "input",
-            "--argstr",
-            "tag",
-            tag,
-            "--arg",
-            "features",
-            r#"["vip"]"#,
-        ],
-    )
+    let input = std::thread::scope(|s| {
+        let built = s.spawn(|| {
+            succeed(
+                CLIENT,
+                &[
+                    "nix-build",
+                    "--no-out-link",
+                    "--option",
+                    "extra-system-features",
+                    "vip",
+                    &dep,
+                    "-A",
+                    "input",
+                    "--argstr",
+                    "tag",
+                    tag,
+                    "--arg",
+                    "features",
+                    r#"["vip"]"#,
+                    "--arg",
+                    "hold",
+                    "true",
+                ],
+            )
+        });
+        wait_until_succeeds(CLIENT, BUILDER, 60);
+        succeed(CLIENT, &["pkill", "-f", SLOW_BUILD]);
+        built.join().unwrap()
+    })
     .trim()
     .to_string();
     succeed(
@@ -929,11 +940,14 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
     let missed = |w| events(w, "input_not_substitutable");
     let (missed1, missed2) = (missed(WORKER1), missed(WORKER2));
     let users = format!(
-        r#"map (f: (import {dep} {{ tag = "{tag}"; salt = f; features = [ "vip" ]; jobFeatures = [ f ]; }}).job) [ "vip" "w2" ]"#
+        r#"map (f: (import {dep} {{ tag = "{tag}"; salt = f; features = [ "vip" ]; jobFeatures = [ f ]; hold = true; }}).job) [ "vip" "w2" ]"#
     );
-    let o = run_t(
+    succeed(
         CLIENT,
         &[
+            "systemd-run",
+            "--unit",
+            "lostnar",
             "nix",
             "build",
             "-L",
@@ -946,11 +960,12 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
             "--expr",
             &users,
         ],
-        300,
     );
-    assert_eq!(o.code, 0, "{}", o.combined());
-    assert!(
-        missed(WORKER1) > missed1 && missed(WORKER2) > missed2,
-        "not both users missed {input}"
-    );
+    let both = || missed(WORKER1) > missed1 && missed(WORKER2) > missed2;
+    retry(120, "both users missed or the build ended", || {
+        both() || unit_ended("lostnar")
+    });
+    release_until_done("lostnar", 120);
+    assert_unit_success("lostnar");
+    assert!(both(), "not both users missed {input}");
 }
