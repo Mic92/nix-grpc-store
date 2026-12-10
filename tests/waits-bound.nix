@@ -13,7 +13,9 @@
 # - starved: a clock of 6 s on one CPU at SCHED_IDLE while 128 busy
 #   processes hold that CPU for 8 s, runnable but not running (not
 #   stopped); its looks counted at 0.1 s each would stay under 6 s, and
-#   it must still reach its bound.
+#   it must still reach its bound;
+# - split: 8 s of waiting for a CPU that falls between the clock's two
+#   reads; a clock of 6 s must still end at the next look.
 # A hang test that its bound does not end is ended by SIGALRM after 300 s
 # of wall time, without terminate_test's line, and the check fails.
 { pkgs }:
@@ -161,7 +163,9 @@ pkgs.runCommand "waits-bound"
       start = time.monotonic()
       clock.start()
       clock.join(30)
-      assert clock.fired is not None and clock.fired - start < 9, f"a CPU wait split across two looks counted late: {clock.fired and clock.fired - start}"
+      # Counted, it ends at the 8 s look (about 8.1 s); lost, about 5.9 s of
+      # looks later (about 14 s). 11 s is between the two.
+      assert clock.fired is not None and clock.fired - start < 11, f"a CPU wait split across two looks counted late: {clock.fired and clock.fired - start}"
     '';
   }
   ''
