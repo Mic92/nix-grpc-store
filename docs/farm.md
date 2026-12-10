@@ -169,7 +169,7 @@ services.nix-grpc-daemon = {
 | `advertise` | The address the balancer reaches this node at. For a builder it must be `IP:port`, since the scheduler passes it to envoy as an endpoint. The address is only used for routing and grants no access. Only peers with the `trusted` role can open a session. For a scheduler node it must match its entry in the balancer's `scheduler`. |
 | `maxJobs` | Concurrent builds. Defaults to the local nix-daemon's `max-jobs`. |
 | `lookupThreads` | Cache lookups a scheduler runs at once for incoming build requests, 32 by default. Raise it when requests wait on a slow cache while the scheduler is idle. |
-| `minFree` | When less disk space than this is free, the node stops accepting builds until space is free again. |
+| `minFree` | When less disk space than this is free, or no inode is, the node stops accepting builds until space is free again. |
 | `buildLogRetention` | How long a builder keeps Nix's build logs, `"30d"` by default. `null` keeps them forever, as Nix does. |
 | `trustedProxies` | Peers with a matching client cert are balancers. The node takes the real client identity from the `x-forwarded-client-cert` header they set. The node ignores the header from other peers. |
 | `accessRules` | Maps CNs to roles. CI needs `trusted`, and so do the other nodes for their connection to the scheduler. |
