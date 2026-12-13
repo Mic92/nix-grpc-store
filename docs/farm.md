@@ -183,6 +183,9 @@ config. `nix.settings.system-features` decides which
 `kvm` only goes to builders that list it. A builder also accepts the
 systems in `nix.settings.extra-platforms` (binfmt, Rosetta) and in
 `extraSystems` (e.g. ones the nix-daemon hands to `external-builders`).
+Builds normally run without nix-daemon's `builders`; set `buildHook` when
+an extra system is built by the daemon's own machines, such as
+nix-darwin's `nix.linux-builder`.
 Add each of them to the balancer's `systems`. A scheduler-only node uses
 the same config with `roles = [ "scheduler" ]` and without `scheduler`,
 `maxJobs` and `minFree`.

@@ -70,6 +70,7 @@
   "--extra-system"
   s
 ]) cfg.extraSystems
+++ lib.optionals cfg.buildHook [ "--build-hook" ]
 ++ lib.optionals (cfg.maxJobs != null) [
   "--max-jobs"
   (toString cfg.maxJobs)

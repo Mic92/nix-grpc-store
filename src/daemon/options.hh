@@ -59,6 +59,9 @@ struct Options
     // Systems the local nix-daemon builds without them being in extra-platforms,
     // e.g. through external-builders.
     std::vector<std::string> extraSystems;
+    // Leave the local nix-daemon its `builders`, so it can hand builds for
+    // such systems to its own machines (nix-darwin's linux-builder).
+    bool buildHook = false;
     unsigned maxJobs = 0; // 0 = take nix's max-jobs
     unsigned lookupThreads = 0; // scheduler: concurrent cache lookups for Wants, 0 = default
     uint64_t minFree = 0;
