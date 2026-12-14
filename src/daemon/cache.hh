@@ -219,20 +219,9 @@ public:
     }
 
 private:
-    auto cachixPush(const CachixBackend & backend, const std::vector<std::string> & paths)
-        -> PushProcess::Signatures
+    // Runs a one-shot command with lines on stdin, waits for exit 0.
+    static void runWithStdin(const PushProcess::Argv & argv, const std::vector<std::string> & lines)
     {
-        if (paths.empty()) {
-            return {};
-        }
-
-        auto const argv = backend.pushArgv();
-        if (argv.empty()) {
-            throw nix::Error("cachix push: no command configured");
-        }
-
-        logLine(LogLevel::debug, {{"event", "cachix_push_start"}, {"paths", std::to_string(paths.size())}});
-
         nix::Pipe toChild;
         toChild.create();
 
@@ -249,24 +238,41 @@ private:
 
         {
             auto stdinFd = std::move(toChild.writeSide);
-            for (const auto & path : paths) {
-                nix::writeFull(stdinFd.get(), path + "\n", false);
+            for (const auto & line : lines) {
+                nix::writeFull(stdinFd.get(), line + "\n", false);
             }
         }
 
         int status;
         if (waitpid(pid, &status, 0) < 0) {
-            throw nix::SysError("cachix push: waitpid failed");
+            throw nix::SysError("waitpid failed");
         }
 
         if (!WIFEXITED(status)) {
-            throw nix::Error("cachix push: child terminated abnormally");
+            throw nix::Error("child terminated abnormally");
         }
 
         auto const exitCode = WEXITSTATUS(status);
         if (exitCode != 0) {
-            throw nix::Error("cachix push: exit code %d", exitCode);
+            throw nix::Error("exit code %d", exitCode);
         }
+    }
+
+    auto cachixPush(const CachixBackend & backend, const std::vector<std::string> & paths)
+        -> PushProcess::Signatures
+    {
+        if (paths.empty()) {
+            return {};
+        }
+
+        auto const argv = backend.pushArgv();
+        if (argv.empty()) {
+            throw nix::Error("cachix push: no command configured");
+        }
+
+        logLine(LogLevel::debug, {{"event", "cachix_push_start"}, {"paths", std::to_string(paths.size())}});
+
+        runWithStdin(argv, paths);
 
         logLine(LogLevel::debug, {{"event", "cachix_push_done"}, {"paths", std::to_string(paths.size())}});
 
