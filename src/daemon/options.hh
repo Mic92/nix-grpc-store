@@ -12,6 +12,7 @@
 #include <grpcpp/security/server_credentials.h>
 
 #include "acl.hh"
+#include "cachix-client.hh"
 #include "niks3-client.hh"
 #include "logfmt.hh"
 #include "xfcc.hh"
@@ -43,6 +44,7 @@ struct Options
     xfcc::TrustedProxies proxies;
     std::string oidcConfig;
     Niks3Config niks3;
+    CachixConfig cachix;
 
     bool builder = true;
     bool scheduler = true;
