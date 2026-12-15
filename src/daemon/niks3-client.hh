@@ -17,6 +17,9 @@ namespace nixgrpc {
 struct Niks3Config
 {
     std::string url;
+    // URL nodes substitute from, optional. Used to check whether the
+    // cache lost an input or its fetch just failed.
+    std::string cacheUrl;
     std::string tokenFile;  // bearer, optional
     std::string clientCert; // mTLS, optional
     std::string clientKey;

@@ -774,7 +774,25 @@ public:
         return targets;
     }
 
-    // Inputs may have been uploaded to, or built on, another worker.
+    // nix reports a missing substitute the same way whether the NAR is gone
+    // or its download failed, so ask the cache which it was.
+    [[nodiscard]] auto cacheLost(const nix::StorePath & path, const nix::Error & err) -> bool
+    {
+        auto const what = std::string_view(err.what());
+        if (!what.contains("there is no substituter that can build it")
+            && !what.contains("does not exist and cannot be created")) {
+            return false;
+        }
+        try {
+            return coord.cache.lost(path.hashPart());
+        } catch (std::exception & lookup) {
+            nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "cache_lookup_failed"}, {"error", lookup.what()}});
+            return false;
+        }
+    }
+
+    // Inputs may have been uploaded to, or built on, another worker. On
+    // failure, `missing` is the input the client should rebuild, if any.
     auto gatherInputs(
         nix::Store & localStore,
         const nix::BasicDerivation & drv,
@@ -782,6 +800,7 @@ public:
         nixgrpc::Metrics::Inputs & counted,
         std::string & missing) -> grpc::Status
     {
+        std::optional<nix::StorePath> fetching;
         try {
             const auto & inputs = nixcompat::drvInputs(drv);
             counted.wanted = inputs.size();
@@ -793,16 +812,26 @@ public:
                 if (local.contains(input)) {
                     continue;
                 }
-                missing = localStore.printStorePath(input);
+                fetching = input;
                 nixcompat::ensurePath(localStore, input);
-                missing.clear();
+                fetching.reset();
                 counted.bytes += localStore.queryPathInfo(input)->narSize;
             }
             counted.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - before).count();
             metrics.inputs(counted);
         } catch (nix::Error & err) {
-            // Another worker may still hold it locally. UNAVAILABLE makes the client retry elsewhere.
             metrics.event("input_not_substitutable");
+            // Only ask for a rebuild if the cache lost the input; another
+            // worker may still fetch it after a transient failure. Without
+            // a cache to ask, always rebuild, or an input the GC took after
+            // planning would never come back.
+            bool const lost = fetching && cacheLost(*fetching, err);
+            if (lost) {
+                metrics.event("input_lost");
+            }
+            if (fetching && (lost || !coord.cache.tellsLost())) {
+                missing = localStore.printStorePath(*fetching);
+            }
             return {grpc::StatusCode::FAILED_PRECONDITION, workerName + ": input not substitutable: " + err.what()};
         }
         return grpc::Status::OK;
