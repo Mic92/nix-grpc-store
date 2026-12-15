@@ -1,7 +1,7 @@
 {
   "owner": "NixOS",
   "repo": "nix",
-  "rev": "7dc6d7f2144c509b70c08c011d0adf76d2153927",
-  "hash": "sha256-tjmLYyAQoTyCBbgcUCKBY5i81jtodZAT1H729UI4TJM=",
-  "version": "2.37.0pre20261122_7dc6d7f2"
+  "rev": "e94274a20fd970ada528193fac6e89151a5da759",
+  "hash": "sha256-6/jXFxMh91Utt0TklAh/P+y/M+Ds2eu0A547S36PpcE=",
+  "version": "2.37.0pre20261213_e94274a2"
 }
