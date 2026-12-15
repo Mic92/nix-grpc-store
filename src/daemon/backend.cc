@@ -40,8 +40,9 @@
 namespace nixgrpc {
 
 namespace {
-// No build hook: it would bypass the scheduler.
-void buildLocally(Backend::Conn & conn, Backends::Limits limits)
+// No build hook by default: it would bypass the scheduler. With buildHook
+// the operator vouches that nix-daemon's `builders` are its own machines.
+void buildLocally(Backend::Conn & conn, Backends::Limits limits, bool buildHook)
 {
     constexpr uint64_t off = 0;
     constexpr uint64_t yes = 1;
@@ -49,8 +50,10 @@ void buildLocally(Backend::Conn & conn, Backends::Limits limits)
             << off /* tryFallback */ << off /* verbosity */ << yes /* maxBuildJobs */
             << limits.maxSilentTime << yes << off /* verbosity */ << off << off
             << uint64_t{nixcompat::buildCores()} << yes /* useSubstitutes */;
-    std::map<std::string, std::string> const overrides{
-        {"builders", ""}, {"timeout", std::to_string(limits.buildTimeout)}};
+    std::map<std::string, std::string> overrides{{"timeout", std::to_string(limits.buildTimeout)}};
+    if (!buildHook) {
+        overrides.emplace("builders", "");
+    }
     conn.to << overrides.size();
     for (const auto & [name, value] : overrides) {
         conn.to << name << value;
@@ -126,7 +129,7 @@ auto Backends::storedBuild(
     const BuildEventSink & sendLogLine) const -> nix::BuildResult
 {
     auto backend = forBuild(std::move(cancelled), localStore);
-    buildLocally(backend->conn, limits);
+    buildLocally(backend->conn, limits, buildHook);
     std::vector<nix::DerivedPath> const targets{nix::DerivedPath::Built{
         .drvPath = nix::makeConstantStorePathRef(drvPath), .outputs = nix::OutputsSpec::All{}}};
     auto results = buildPathsVia(*backend, localStore, targets, mode, sendLogLine);

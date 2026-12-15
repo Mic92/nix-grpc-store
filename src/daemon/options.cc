@@ -230,6 +230,8 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
             options.tunnelCount = *count;
         } else if (arg == "--extra-system") {
             options.extraSystems.emplace_back(next());
+        } else if (arg == "--build-hook") {
+            options.buildHook = true;
         } else if (arg == "--max-jobs") {
             auto jobs = parseInt<unsigned>(next());
             if (!jobs || *jobs < 1 || *jobs > static_cast<unsigned>(sched::FreeIndex::maxSlots)) {
