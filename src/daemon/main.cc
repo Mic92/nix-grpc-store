@@ -347,7 +347,6 @@ public:
         , local(std::move(storeUri))
         , sessions(
               [this] -> nix::ref<nix::Store> { return local.shared(); },
-              nixgrpc::SessionRoots::nixGcSocket(),
               std::move(sessionsDir))
     {
     }
@@ -1367,8 +1366,11 @@ auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty, const 
         policy.writePaths.push_back(CanonicalPath::from(path));
     }
     policy.connectSockets.push_back(CanonicalPath::from(options.socketPath));
-    // A running GC is told of new session roots.
-    policy.connectSockets.push_back(CanonicalPath::from(nixgrpc::SessionRoots::nixGcSocket()));
+    // A running GC is told of new session roots: the store's, in its state
+    // directory (a chroot store's own).
+    if (auto const gcSocket = nixgrpc::SessionRoots::gcSocketOf(options.storeUri)) {
+        policy.connectSockets.push_back(CanonicalPath::from(*gcSocket));
+    }
 
     // Only what the daemon binds itself: systemd hands over the main listener.
     // An address we cannot read a TCP port from leaves binding unrestricted.
@@ -1447,6 +1449,10 @@ try {
     auto options = nixgrpc::parseOptions({args.begin(), args.end()});
     auto const listenFds = nixgrpc::systemdListenFds();
     auto sessions = sessionsDir();
+    // Before the sandbox: its policy allows the GC socket of this store.
+    if (options.storeUri.empty()) {
+        options.storeUri = "unix://" + options.socketPath;
+    }
     if (options.sandbox) {
         nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty(), sessions));
     }
@@ -1462,9 +1468,6 @@ try {
         nix::settings.thisSystem.get(),
         nix::concatStringsSep(",", nix::settings.systemFeatures.get()));
     nixgrpc::IdleTracker idle;
-    if (options.storeUri.empty()) {
-        options.storeUri = "unix://" + options.socketPath;
-    }
     std::optional<nixgrpc::oidc::Verifier> oidc;
     if (!options.oidcConfig.empty()) {
         auto cfg = nixgrpc::oidc::loadConfig(options.oidcConfig);

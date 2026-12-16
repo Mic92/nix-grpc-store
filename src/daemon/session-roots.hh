@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -27,10 +28,12 @@
 #include <absl/base/thread_annotations.h>
 #include <absl/synchronization/mutex.h>
 #include <nix/store/indirect-root-store.hh>
+#include <nix/store/local-fs-store.hh>
 #include <nix/store/path.hh>
 #include <nix/store/store-api.hh>
+#include <nix/store/store-open.hh>
+#include <nix/store/store-reference.hh>
 #include <nix/util/error.hh> // NOLINT(misc-include-cleaner): which header has SysError differs per Nix version.
-#include <nix/util/environment-variables.hh>
 #include <nix/util/file-descriptor.hh>
 #include <nix/util/hash.hh>
 #include <nix/util/logging.hh>
@@ -53,21 +56,31 @@ public:
     static constexpr std::chrono::seconds defaultTtl{3600};
     static constexpr size_t defaultCap = 256;
 
-    // Where the nix-daemon's GC takes new roots while it runs.
-    static auto nixGcSocket() -> std::filesystem::path
+    // Where the GC of a store with this config takes new roots while it runs:
+    // in its state directory, which a chroot store (?root=) has of its own.
+    static auto gcSocketOf(const nix::LocalFSStoreConfig & config) -> std::filesystem::path
     {
-        return std::filesystem::path(nix::getEnv("NIX_STATE_DIR").value_or("/nix/var/nix")) / "gc-socket" / "socket";
+        return std::filesystem::path(config.stateDir.get()) / "gc-socket" / "socket";
+    }
+
+    // The same for the store `uri` names, unopened; none for a store elsewhere.
+    static auto gcSocketOf(const std::string & uri) -> std::optional<std::filesystem::path>
+    {
+        auto const config = nix::resolveStoreConfig(nix::StoreReference::parse(uri));
+        if (auto const * const local = dynamic_cast<const nix::LocalFSStoreConfig *>(&*config)) {
+            return gcSocketOf(*local);
+        }
+        return std::nullopt;
     }
 
     // Takes over the sessions an earlier run left in `dir`, at the age their
     // directory's mtime gives, ends those past `ttl` and evicts the least
     // recently used down to `cap`. A wall clock that went
     // back counts as no time passed; one that jumped ahead while we were down
-    // ends sessions early. `gcSocket` is where a running GC takes new roots.
+    // ends sessions early.
     // NOLINTBEGIN(bugprone-easily-swappable-parameters): named at every call.
     SessionRoots(
         Open open,
-        std::filesystem::path gcSocket,
         std::filesystem::path dir,
         std::chrono::seconds ttl = defaultTtl,
         size_t cap = defaultCap,
@@ -76,7 +89,6 @@ public:
         // NOLINTEND(bugprone-easily-swappable-parameters)
         : open_(std::move(open))
         , dir_(std::move(dir))
-        , gcSocket_(std::move(gcSocket))
         , ttl_(ttl)
         , cap_(cap)
     {
@@ -166,7 +178,7 @@ public:
             for (const auto & link : links) {
                 roots->addIndirectRoot(link);
             }
-            tellRunningGc(paths, *store);
+            tellRunningGc(paths, *roots);
         } catch (...) {
             done();
             throw;
@@ -188,11 +200,11 @@ public:
     // it before binding (unix-domain-socket.cc:186). A GC that hangs up is
     // done. A GC that starts and finishes before this hold can still collect
     // the path; that race is older than this code.
-    void tellRunningGc(const std::vector<nix::StorePath> & paths, const nix::Store & store) const
+    static void tellRunningGc(const std::vector<nix::StorePath> & paths, const nix::LocalFSStore & store)
     {
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
-        auto const socket = gcSocket_.string();
+        auto const socket = gcSocketOf(store.config).string();
         if (socket.size() >= sizeof(addr.sun_path)) {
             throw nix::Error("GC socket path '%s' is too long", socket);
         }
@@ -285,7 +297,6 @@ private:
 
     Open open_;
     std::filesystem::path dir_;
-    std::filesystem::path gcSocket_;
     std::chrono::seconds ttl_;
     size_t cap_;
     absl::Mutex mutex_;

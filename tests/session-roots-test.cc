@@ -80,7 +80,7 @@ void aHeldPathSurvivesTheGc(const Fixture & fixture)
 {
     auto const held = fixture.add("held");
     auto const unheld = fixture.add("unheld");
-    SessionRoots roots(fixture.open(), fixture.gcSocket(), fixture.dir / "held");
+    SessionRoots roots(fixture.open(), fixture.dir / "held");
     roots.hold("session", {held});
     fixture.collect();
     assert(fixture.kept(held));
@@ -88,11 +88,14 @@ void aHeldPathSurvivesTheGc(const Fixture & fixture)
 }
 
 // Plays a GC that has already read its roots: it holds the GC lock and takes
-// new roots on its socket, as nix's collectGarbage does.
+// new roots on its socket, as nix's collectGarbage does. The store is a chroot
+// one (?root=): that socket is in its own state directory, which the sandbox
+// policy names too, not in NIX_STATE_DIR's.
 void aRunningGcIsToldOfAHeldPath(const Fixture & fixture)
 {
     auto const path = fixture.add("running");
     auto const state = fixture.dir / "root" / "nix" / "var" / "nix";
+    assert(SessionRoots::gcSocketOf(fixture.uri) == state / "gc-socket" / "socket");
     auto const gcLock = nix::openLockFile(state / "gc.lock", true);
     bool const running = nix::lockFile(gcLock.get(), nix::ltWrite, false);
     assert(running);
@@ -115,7 +118,7 @@ void aRunningGcIsToldOfAHeldPath(const Fixture & fixture)
             return;
         }
     });
-    SessionRoots roots(fixture.open(), fixture.gcSocket(), fixture.dir / "running");
+    SessionRoots roots(fixture.open(), fixture.dir / "running");
     roots.hold("session", {path});
     // Linux wakes the accept on shutdown, macOS on close.
     ::shutdown(server.get(), SHUT_RDWR);
@@ -131,7 +134,7 @@ void anExpiredOrEvictedSessionsPathsAreCollected(const Fixture & fixture)
     auto const expired = fixture.add("expired");
     auto const evicted = fixture.add("evicted");
     auto const live = fixture.add("live");
-    SessionRoots roots(fixture.open(), fixture.gcSocket(), fixture.dir / "ended", ttl, 1, now);
+    SessionRoots roots(fixture.open(), fixture.dir / "ended", ttl, 1, now);
     roots.hold("expired", {expired}, now);
     auto const ended = roots.expire(now + ttl);
     assert(ended == 1);
@@ -149,17 +152,17 @@ void aRestartKeepsLiveSessionsAndEndsExpiredOnes(const Fixture & fixture)
     auto const expired = fixture.add("restart-expired");
     auto const dir = fixture.dir / "restart";
     {
-        SessionRoots first(fixture.open(), fixture.gcSocket(), dir);
+        SessionRoots first(fixture.open(), dir);
         first.hold("expired", {expired});
     }
     for (const auto & entry : std::filesystem::directory_iterator(dir)) {
         std::filesystem::last_write_time(entry.path(), SessionRoots::WallClock::now() - ttl);
     }
     {
-        SessionRoots second(fixture.open(), fixture.gcSocket(), dir);
+        SessionRoots second(fixture.open(), dir);
         second.hold("live", {live});
     }
-    SessionRoots third(fixture.open(), fixture.gcSocket(), dir);
+    SessionRoots third(fixture.open(), dir);
     fixture.collect();
     assert(fixture.kept(live));
     assert(!fixture.kept(expired));
@@ -177,7 +180,7 @@ void anUnremovableSessionDoesNotStopExpiry(const Fixture & fixture)
     auto const stuck = fixture.add("stuck");
     auto const ended = fixture.add("ended");
     auto const dir = fixture.dir / "stuck";
-    SessionRoots roots(fixture.open(), fixture.gcSocket(), dir, ttl, SessionRoots::defaultCap, now);
+    SessionRoots roots(fixture.open(), dir, ttl, SessionRoots::defaultCap, now);
     roots.hold("stuck", {stuck}, now);
     roots.hold("ended", {ended}, now);
     auto const locked = dir / nix::hashString(nix::HashAlgorithm::SHA256, "stuck").to_string(nix::HashFormat::Nix32, false);
@@ -203,7 +206,7 @@ void aLiveSessionKeepsTheDaemonUp(const Fixture & fixture)
     auto const now = SessionRoots::Clock::now();
     auto const none = std::chrono::seconds(0);
     nixgrpc::IdleTracker const idle;
-    SessionRoots roots(fixture.open(), fixture.gcSocket(), fixture.dir / "idle", ttl, SessionRoots::defaultCap, now);
+    SessionRoots roots(fixture.open(), fixture.dir / "idle", ttl, SessionRoots::defaultCap, now);
     assert(nixgrpc::idleExit(idle, roots.size(), none));
     roots.hold("session", {}, now);
     assert(!nixgrpc::idleExit(idle, roots.size(), none));
@@ -219,7 +222,7 @@ void aRestartEvictsDownToTheCap(const Fixture & fixture)
     auto const dir = fixture.dir / "cap";
     std::vector<nix::StorePath> paths;
     {
-        SessionRoots first(fixture.open(), fixture.gcSocket(), dir);
+        SessionRoots first(fixture.open(), dir);
         for (int i = 0; i < sessions; ++i) {
             auto const session = "cap-" + std::to_string(i);
             paths.push_back(fixture.add(session));
@@ -230,7 +233,7 @@ void aRestartEvictsDownToTheCap(const Fixture & fixture)
                 dir / name, SessionRoots::WallClock::now() - std::chrono::minutes(sessions - i));
         }
     }
-    SessionRoots after(fixture.open(), fixture.gcSocket(), dir, ttl, 2);
+    SessionRoots after(fixture.open(), dir, ttl, 2);
     assert(after.size() == 2);
     fixture.collect();
     assert(!fixture.kept(paths.at(0)));
@@ -253,7 +256,7 @@ void aSessionWhoseHoldIsUnderWayStays(const Fixture & fixture)
     std::filesystem::remove(socket);
     // NOLINTNEXTLINE(misc-include-cleaner)
     auto server = nix::createUnixDomainSocket(socket, S_IRWXU);
-    SessionRoots roots(fixture.open(), socket, fixture.dir / "under-way", ttl, 1, now);
+    SessionRoots roots(fixture.open(), fixture.dir / "under-way", ttl, 1, now);
     std::thread holder([&] -> void { roots.hold("under-way", {path}, now); });
     nix::AutoCloseFD const told(::accept(server.get(), nullptr, nullptr));
     assert(told);
@@ -300,16 +303,16 @@ void aSessionsAgeSurvivesRestarts(const Fixture & fixture)
     auto const dir = fixture.dir / "restarts";
     auto const wall = SessionRoots::WallClock::now();
     {
-        SessionRoots first(fixture.open(), fixture.gcSocket(), dir);
+        SessionRoots first(fixture.open(), dir);
         first.hold("session", {path});
     }
     for (auto const later : {ttl / 3, 2 * ttl / 3}) {
-        SessionRoots const next(fixture.open(), fixture.gcSocket(), dir, ttl, SessionRoots::defaultCap, SessionRoots::Clock::now(), wall + later);
+        SessionRoots const next(fixture.open(), dir, ttl, SessionRoots::defaultCap, SessionRoots::Clock::now(), wall + later);
         fixture.collect();
         assert(fixture.kept(path));
     }
     auto const now = SessionRoots::Clock::now();
-    SessionRoots last(fixture.open(), fixture.gcSocket(), dir, ttl, SessionRoots::defaultCap, now, wall + (2 * ttl / 3));
+    SessionRoots last(fixture.open(), dir, ttl, SessionRoots::defaultCap, now, wall + (2 * ttl / 3));
     auto const ended = last.expire(now + (ttl / 3) + std::chrono::seconds(1));
     assert(ended == 1);
     fixture.collect();
