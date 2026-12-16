@@ -2,6 +2,7 @@
 // stop being roots once it ended. Against a local store in a temporary
 // directory, collected by Nix's own GC.
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -12,9 +13,11 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include <sys/stat.h> // NOLINT(misc-include-cleaner): which header has S_IRWXU differs per platform.
 
@@ -332,6 +335,36 @@ void aSessionWhoseHoldIsUnderWayStays(const Fixture & fixture)
     assert(roots.size() == 1);
 }
 
+// Holding what a session holds already makes no file: on a disk without
+// free inodes, it still succeeds. Nix registers an indirect root by a new
+// symlink renamed over the old, so a registration made again shows as a new
+// inode of its gcroots/auto entry.
+void aRepeatedHoldMakesNoNewFile(const Fixture & fixture)
+{
+    auto const path = fixture.add("repeated");
+    auto const dir = fixture.dir / "repeated";
+    SessionRoots roots(fixture.open(), dir);
+    roots.hold("repeated", {path});
+    auto const autoDir = fixture.dir / "root" / "nix" / "var" / "nix" / "gcroots" / "auto";
+    auto const session = dir / nix::hashString(nix::HashAlgorithm::SHA256, "repeated").to_string(nix::HashFormat::Nix32, false);
+    auto const files = [&] -> std::vector<std::pair<std::string, ino_t>> {
+        std::vector<std::pair<std::string, ino_t>> found;
+        for (const auto & where : {autoDir, session}) {
+            for (const auto & entry : std::filesystem::directory_iterator(where)) {
+                struct stat info{};
+                int const status = ::lstat(entry.path().c_str(), &info);
+                assert(status == 0);
+                found.emplace_back(entry.path().string(), info.st_ino);
+            }
+        }
+        std::ranges::sort(found);
+        return found;
+    };
+    auto const before = files();
+    roots.hold("repeated", {path});
+    assert(files() == before);
+}
+
 // However often the daemon restarts, a session ends one ttl after its last hold.
 void aSessionsAgeSurvivesRestarts(const Fixture & fixture)
 {
@@ -372,6 +405,7 @@ auto run() -> int
     aLiveSessionKeepsTheDaemonUp(fixture);
     aSessionWhoseHoldIsUnderWayStays(fixture);
     aMissingStateDirectoryFailsOnlyHolds(fixture);
+    aRepeatedHoldMakesNoNewFile(fixture);
     return EXIT_SUCCESS;
 }
 

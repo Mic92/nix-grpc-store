@@ -74,6 +74,15 @@ public:
         return std::nullopt;
     }
 
+    // `dir` as the nix-daemon spells a link in it: it registers the absPath
+    // of a link (nix daemon.cc AddIndirectRoot), without '//', '.' or '..',
+    // and the entry's name is that string's hash.
+    static auto normalOf(const std::filesystem::path & dir) -> std::filesystem::path
+    {
+        auto normal = std::filesystem::absolute(dir).lexically_normal();
+        return normal.has_filename() ? normal : normal.parent_path();
+    }
+
     // Takes over the sessions an earlier run left in `dir`, at the age their
     // directory's mtime gives, ends those past `ttl` and evicts the least
     // recently used down to `cap`. A wall clock that went
@@ -82,14 +91,14 @@ public:
     // NOLINTBEGIN(bugprone-easily-swappable-parameters): named at every call.
     SessionRoots(
         Open open,
-        std::filesystem::path dir,
+        const std::filesystem::path & dir,
         std::chrono::seconds ttl = defaultTtl,
         size_t cap = defaultCap,
         Clock::time_point now = Clock::now(),
         WallClock::time_point wallNow = WallClock::now())
         // NOLINTEND(bugprone-easily-swappable-parameters)
         : open_(std::move(open))
-        , dir_(std::move(dir))
+        , dir_(normalOf(dir))
         , ttl_(ttl)
         , cap_(cap)
     {
@@ -192,10 +201,15 @@ public:
             }
         };
         try {
-            // On every hold, so a link whose registration failed gets it later.
+            // Unless registered already: each registration makes a new symlink
+            // and renames it over the old (nix indirect-root-store.cc makeSymlink),
+            // so it needs a free inode even then. A link whose registration
+            // failed, or whose entry names another link, is registered again.
             // The nix-daemon's GC drops the registration once the link is gone.
             for (const auto & link : links) {
-                roots->addIndirectRoot(link);
+                if (!registered(link, *roots)) {
+                    registerLink(link, *roots);
+                }
             }
             tellRunningGc(paths, *roots);
         } catch (...) {
@@ -269,6 +283,55 @@ public:
     }
 
 private:
+    // The gcroots/auto entry for `link` in the state directory of `store`
+    // (nix gc.cc addIndirectRoot).
+    [[nodiscard]] static auto entryOf(const std::filesystem::path & link, const nix::LocalFSStore & store)
+        -> std::filesystem::path
+    {
+        auto const hash = nix::hashString(nix::HashAlgorithm::SHA1, link.string());
+        return std::filesystem::path(store.config.stateDir.get()) / "gcroots" / "auto"
+               / hash.to_string(nix::HashFormat::Nix32, false);
+    }
+
+    // Registers `link` with the nix-daemon, which puts the entry in its own
+    // state directory. The GC socket and registered() take that directory
+    // from the store's config: an entry not there went to another, whose
+    // running GC is not told, so the hold fails. A findRoots (a GC,
+    // --print-roots) that found the link missing before we made it may
+    // unlink the new entry once: registering again finds it then.
+    static void registerLink(const std::filesystem::path & link, nix::IndirectRootStore & roots)
+    {
+        auto const entry = entryOf(link, roots);
+        auto const there = [&] -> bool {
+            std::error_code error;
+            return std::filesystem::symlink_status(entry, error).type() != std::filesystem::file_type::not_found;
+        };
+        roots.addIndirectRoot(link);
+        if (!there()) {
+            roots.addIndirectRoot(link);
+        }
+        if (!there()) {
+            throw nix::Error(
+                "the nix-daemon's registration of '%s' is not at '%s': the store's state directory (?state=) is "
+                "not the nix-daemon's, or this process does not see it (another mount namespace)",
+                link.string(),
+                entry.string());
+        }
+    }
+
+    // Whether that entry names `link`. Not safe against a findRoots that
+    // found the entry's link missing (the session's directory moved away)
+    // and unlinks the entry after this finds it naming the new link: that
+    // link is then no root until held again. Registering anyway has the same
+    // window, as nix renames a new entry over the old; only a link name of
+    // its own for each directory of a session would close it.
+    [[nodiscard]] static auto registered(const std::filesystem::path & link, const nix::LocalFSStore & store) -> bool
+    {
+        std::error_code error;
+        auto const target = std::filesystem::read_symlink(entryOf(link, store), error);
+        return !error && target == link;
+    }
+
     struct Held
     {
         Clock::time_point last;

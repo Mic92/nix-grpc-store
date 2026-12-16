@@ -274,7 +274,7 @@ pkgs.testers.runNixOSTest {
       };
     };
 
-  testScript = ''
+  testScript = { nodes, ... }: ''
     ${import ./lib/e2e.nix { inherit e2eTests; }}
     machine.wait_for_unit("nix-daemon.socket")
     machine.wait_for_unit("nix-grpc-daemon.socket")
@@ -285,6 +285,39 @@ pkgs.testers.runNixOSTest {
         "NGS_SIGNING_KEY": "${signingSecretKey}",
     }
   '' + pkgs.lib.optionalString (phase == "main") ''
+    # The nix-daemon registers a session's link under its own state
+    # directory, named by the hash of the link as it spells it (without '//',
+    # '.' or '..'). A store whose state directory is not the nix-daemon's
+    # looks for that entry elsewhere, and its GC socket is the wrong one: the
+    # hold fails. A sessions directory spelled otherwise still holds.
+    with subtest("a hold registers where the store's state directory says"):
+        exe = "${pkgs.lib.getExe nodes.machine.services.nix-grpc-daemon.package}"
+        path = machine.succeed("echo other-state > /tmp/other-state-input && nix-store --add /tmp/other-state-input").strip()
+        name = path.removeprefix("/nix/store/")
+        # A session's QueryValidPaths of it holds the path (the plugin sends a
+        # session with builds only); the status is in the trailers, the
+        # message percent-encoded with its colours.
+        machine.succeed(f"printf '\\000\\000\\000\\000\\{len(name) + 2:03o}\\012\\{len(name):03o}%s' {name} > /tmp/other-state-query")
+        hold = (
+            "curl -sS --http2-prior-knowledge -D - -o /dev/null -H 'content-type: application/grpc' -H 'te: trailers'"
+            " -H 'x-nix-session: 0123456789abcdef0123456789abcdef' --data-binary @/tmp/other-state-query"
+            " http://127.0.0.1:50059/nix.remote.NixRemote/QueryValidPaths"
+        )
+        store = "unix:///nix/var/nix/daemon-socket/socket?state=/tmp/other-state"
+        machine.succeed(
+            f"systemd-run --unit other-state -p Type=notify -p StateDirectory=other-state -- {exe} --listen 127.0.0.1:50059 --proxy-store '{store}'"
+        )
+        out = machine.succeed(hold)
+        assert "grpc-status: 13" in out and "/tmp/other-state/gcroots/auto/" in out, out
+        machine.succeed(
+            "systemctl stop other-state",
+            "mkdir -p /var/lib/other-spelling",
+            f"systemd-run --unit other-spelling -p Type=notify -E STATE_DIRECTORY=/var/lib//other-spelling/./ -- {exe} --listen 127.0.0.1:50059",
+        )
+        out = machine.succeed(hold)
+        assert "grpc-status: 0" in out, out
+        machine.succeed("systemctl stop other-spelling")
+
     with subtest("daemon lifecycle"):
         run_e2e({"machine": machine}, env, "lifecycle::", "--test-threads=1")
 

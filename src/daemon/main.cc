@@ -336,7 +336,7 @@ public:
         nixgrpc::LogLevel logLevel,
         nixgrpc::Auth & auth,
         nixgrpc::Coordinator & coord,
-        std::filesystem::path sessionsDir)
+        const std::filesystem::path & sessionsDir)
         : workerName(std::move(workerName))
         , metrics(metrics)
         , idle(idle)
@@ -347,7 +347,7 @@ public:
         , local(std::move(storeUri))
         , sessions(
               [this] -> nix::ref<nix::Store> { return local.shared(); },
-              std::move(sessionsDir))
+              sessionsDir)
     {
     }
 
@@ -1498,7 +1498,7 @@ try {
          {"max_jobs", std::to_string(options.maxJobs)}});
     NixRemoteService service(
         options.socketPath, options.storeUri, options.workerName, metrics, idle, options.logLevel, auth, coord,
-        std::move(sessions));
+        sessions);
 
     grpc::EnableDefaultHealthCheckService(true);
     grpc::ServerBuilder builder;
