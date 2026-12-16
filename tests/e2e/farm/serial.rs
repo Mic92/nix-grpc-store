@@ -1206,7 +1206,6 @@ fn an_input_fetch_that_fails_is_given_back_not_rebuilt() {
         let _refused = NarRefused::new(&nar_of(&inp));
         build_dep_job(&store, tag, r#"["vip"]"#, 240)
     };
-    let failed_at = Instant::now();
     assert!(
         failed.code != 0 && failed.stderr.contains("gave up after 3 reschedules"),
         "{}",
@@ -1232,18 +1231,19 @@ fn an_input_fetch_that_fails_is_given_back_not_rebuilt() {
     let missed = count("input_not_substitutable") - missed0;
     assert!((3..=4).contains(&missed), "{missed} placements missed the input");
     assert!(holders(&inp).is_empty(), "{:?}", holders(&inp));
-    // Without the reset worker1 gets the input, no build of it needed: on a
-    // connection of its own while the ones that failed still shun the cache.
-    let mut last = String::new();
-    retry(150, "the build gets the input again", || {
-        let o = build_dep_job(&store, tag, r#"["vip"]"#, 120);
-        last += &o.stderr;
-        o.code == 0
-    });
-    assert!(!last.contains("farm lacks"), "{last}");
-    assert_eq!(holders(&inp), [WORKER1]);
     // nix shuns a cache for 60 s on a connection a download from it failed
-    // on, and worker1's daemon keeps those connections: their queries fail
-    // until then. Leave the farm as the next tests expect it.
-    std::thread::sleep(std::time::Duration::from_secs(65).saturating_sub(failed_at.elapsed()));
+    // on, and worker1's daemon keeps those connections, and one per session
+    // for an hour: a build retried until the shun ends leaves a connection
+    // per attempt. A restart drops them all.
+    succeed(WORKER1, &["systemctl", "restart", "nix-grpc-daemon.service"]);
+    wait_members(&system(), &WORKERS);
+    retry(60, "scheduler settled", settled);
+    // Without the reset worker1 gets the input, no build of it needed.
+    let again = build_dep_job(&store, tag, r#"["vip"]"#, 120);
+    assert!(
+        again.code == 0 && !again.stderr.contains("farm lacks"),
+        "{}",
+        again.combined()
+    );
+    assert_eq!(holders(&inp), [WORKER1]);
 }
