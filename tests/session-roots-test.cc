@@ -242,6 +242,31 @@ void aRestartEvictsDownToTheCap(const Fixture & fixture)
     assert(fixture.kept(paths.at(3)));
 }
 
+// Without a writable state directory the daemon still starts: a hold fails
+// until the directory can be made, then holds. Root could write anyway.
+void aMissingStateDirectoryFailsOnlyHolds(const Fixture & fixture)
+{
+    if (::geteuid() == 0) {
+        return;
+    }
+    auto const path = fixture.add("unwritable");
+    auto const parent = fixture.dir / "unwritable";
+    std::filesystem::create_directory(parent);
+    std::filesystem::permissions(parent, std::filesystem::perms::owner_write, std::filesystem::perm_options::remove);
+    SessionRoots roots(fixture.open(), parent / "sessions");
+    bool threw = false;
+    try {
+        roots.hold("session", {path});
+    } catch (const std::filesystem::filesystem_error &) {
+        threw = true;
+    }
+    std::filesystem::permissions(parent, std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
+    assert(threw);
+    roots.hold("session", {path});
+    fixture.collect();
+    assert(fixture.kept(path));
+}
+
 // A session whose hold is under way is neither evicted nor expired: the hold
 // is about to say its paths are roots. Here the hold waits for a running GC's
 // answer, its link made and registered, while a new session comes in at the
@@ -335,6 +360,7 @@ auto run() -> int
     anUnremovableSessionDoesNotStopExpiry(fixture);
     aLiveSessionKeepsTheDaemonUp(fixture);
     aSessionWhoseHoldIsUnderWayStays(fixture);
+    aMissingStateDirectoryFailsOnlyHolds(fixture);
     return EXIT_SUCCESS;
 }
 

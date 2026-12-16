@@ -92,7 +92,13 @@ public:
         , ttl_(ttl)
         , cap_(cap)
     {
-        std::filesystem::create_directories(dir_);
+        // A daemon that holds nothing (a scheduler, a read-only proxy) needs
+        // no writable `dir`: a hold makes it, and fails while it cannot.
+        std::error_code made;
+        std::filesystem::create_directories(dir_, made);
+        if (made) {
+            nix::warn("cannot make '%s' (%s): holding session roots fails until it can", dir_.string(), made.message());
+        }
         try {
             if (dynamic_cast<nix::IndirectRootStore *>(open_().get_ptr().get()) == nullptr) {
                 nix::warn("the store takes no indirect roots (not on this machine?): sessions will hold no paths");
@@ -102,7 +108,8 @@ public:
             nix::warn("cannot open the store to check it: %s", err.what());
         }
         absl::MutexLock const lock(mutex_);
-        for (const auto & entry : std::filesystem::directory_iterator(dir_)) {
+        std::error_code missing;
+        for (const auto & entry : std::filesystem::directory_iterator(dir_, missing)) {
             auto const age = std::clamp<WallClock::duration>(wallNow - entry.last_write_time(), {}, ttl_);
             held_.emplace(
                 entry.path().filename().string(), Held{.last = now - std::chrono::duration_cast<Clock::duration>(age)});
@@ -152,7 +159,7 @@ public:
             }
             found->second.last = now;
             auto const dir = dir_ / name;
-            std::filesystem::create_directory(dir);
+            std::filesystem::create_directories(dir);
             for (const auto & path : paths) {
                 auto link = dir / path.to_string();
                 if (!std::filesystem::is_symlink(link)) {

@@ -1322,7 +1322,8 @@ auto lookupCache() -> std::unique_ptr<nix::AutoDelete>
 // Session roots, where the next start finds and expires them: systemd's state
 // directory, else our XDG state directory (a manual run), else the fixed
 // /var/lib/nix-grpc-daemon that darwin's module sets too. Not TMPDIR, which can
-// be per run (PrivateTmp). We do not start without a writable one.
+// be per run (PrivateTmp). Without a writable one the first is used, and holds
+// fail until it is writable: a daemon that holds nothing still starts.
 auto sessionsDir() -> std::filesystem::path
 {
     std::vector<std::filesystem::path> bases;
@@ -1345,8 +1346,10 @@ auto sessionsDir() -> std::filesystem::path
             return dir;
         }
     }
-    throw nix::Error(
-        "cannot write session roots under '%s'; set STATE_DIRECTORY to a writable directory", bases.back().string());
+    nix::warn(
+        "cannot write session roots under '%s': writers' holds fail until it is writable (set STATE_DIRECTORY)",
+        bases.front().string());
+    return bases.front() / "sessions";
 }
 
 // What the daemon may write, execute, connect to and listen on after startup.
@@ -1358,7 +1361,9 @@ auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty, const 
     nixgrpc::sandbox::Policy policy;
     policy.execPaths.push_back(CanonicalPath::from(options.storeDir));
     policy.writePaths.push_back(CanonicalPath::from(fs::temp_directory_path()));
-    policy.writePaths.push_back(CanonicalPath::from(sessions));
+    if (fs::is_directory(sessions)) {
+        policy.writePaths.push_back(CanonicalPath::from(sessions));
+    }
     if (auto const lookups = nix::getCacheDir(); fs::exists(lookups)) {
         policy.writePaths.push_back(CanonicalPath::from(lookups));
     }
