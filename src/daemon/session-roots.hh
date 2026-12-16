@@ -38,6 +38,8 @@
 #include <nix/util/serialise.hh>
 #include <nix/util/unix-domain-socket.hh>
 
+#include "logfmt.hh"
+
 namespace nixgrpc {
 
 class SessionRoots
@@ -95,7 +97,9 @@ public:
         }
         expireLocked(now);
         while (held_.size() > cap_) {
-            evictOldest();
+            if (!evictOldest()) {
+                break;
+            }
         }
     }
 
@@ -114,13 +118,23 @@ public:
         if (!paths.empty()) {
             store = open_().get_ptr();
         }
+        // A store elsewhere (ssh-ng) cannot see our links: nothing is held there.
+        auto * const roots = dynamic_cast<nix::IndirectRootStore *>(store.get());
         std::vector<std::filesystem::path> links;
         {
             absl::MutexLock const lock(mutex_);
             auto found = held_.find(name);
             if (found == held_.end()) {
-                if (held_.size() >= cap_) {
-                    evictOldest();
+                // A session whose hold is under way is not evicted
+                // (evictOldest): with only such sessions left, this one comes
+                // in over the cap, and the next new session evicts back down.
+                while (held_.size() >= cap_) {
+                    if (!evictOldest()) {
+                        logLine(
+                            LogLevel::info,
+                            {{"event", "sessions_over_cap"}, {"sessions", std::to_string(held_.size() + 1)}});
+                        break;
+                    }
                 }
                 found = held_.emplace(name, Held{.last = now}).first;
             }
@@ -135,18 +149,29 @@ public:
                 links.push_back(std::move(link));
             }
             std::filesystem::last_write_time(dir, WallClock::now());
+            if (roots == nullptr) {
+                return;
+            }
+            ++found->second.holding;
         }
-        // A store elsewhere (ssh-ng) cannot see our links: nothing is held there.
-        auto * const roots = dynamic_cast<nix::IndirectRootStore *>(store.get());
-        if (roots == nullptr) {
-            return;
+        auto const done = [&] -> void {
+            absl::MutexLock const lock(mutex_);
+            if (auto const found = held_.find(name); found != held_.end()) {
+                --found->second.holding;
+            }
+        };
+        try {
+            // On every hold, so a link whose registration failed gets it later.
+            // The nix-daemon's GC drops the registration once the link is gone.
+            for (const auto & link : links) {
+                roots->addIndirectRoot(link);
+            }
+            tellRunningGc(paths, *store);
+        } catch (...) {
+            done();
+            throw;
         }
-        // On every hold, so a link whose registration failed gets it later.
-        // The nix-daemon's GC drops the registration once the link is gone.
-        for (const auto & link : links) {
-            roots->addIndirectRoot(link);
-        }
-        tellRunningGc(paths, *store);
+        done();
     }
 
     // A running GC read the indirect roots when it started (nix 7dc6d7f2
@@ -211,19 +236,25 @@ private:
     struct Held
     {
         Clock::time_point last;
+        unsigned holding = 0; // holds registering: while any is, neither evicted nor expired
     };
 
-    // The least recently used.
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void evictOldest()
+    // The least recently used, of those whose hold is not under way: that
+    // hold is about to say its paths are roots. False if every one's is.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto evictOldest() -> bool
     {
-        auto oldest = held_.begin();
+        auto oldest = held_.end();
         for (auto it = held_.begin(); it != held_.end(); ++it) {
-            if (it->second.last < oldest->second.last) {
+            if (it->second.holding == 0 && (oldest == held_.end() || it->second.last < oldest->second.last)) {
                 oldest = it;
             }
         }
+        if (oldest == held_.end()) {
+            return false;
+        }
         remove(oldest->first);
         held_.erase(oldest);
+        return true;
     }
 
     // A directory we cannot remove keeps its roots, but must not stop expiry.
@@ -241,7 +272,7 @@ private:
     {
         size_t ended = 0;
         for (auto it = held_.begin(); it != held_.end();) {
-            if (now - it->second.last >= ttl_) {
+            if (it->second.holding == 0 && now - it->second.last >= ttl_) {
                 remove(it->first);
                 it = held_.erase(it);
                 ++ended;

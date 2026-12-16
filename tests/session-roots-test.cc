@@ -239,6 +239,60 @@ void aRestartEvictsDownToTheCap(const Fixture & fixture)
     assert(fixture.kept(paths.at(3)));
 }
 
+// A session whose hold is under way is neither evicted nor expired: the hold
+// is about to say its paths are roots. Here the hold waits for a running GC's
+// answer, its link made and registered, while a new session comes in at the
+// cap (1) and expiry runs past the TTL. The new session comes in over the
+// cap, and the next new one evicts back down to it.
+void aSessionWhoseHoldIsUnderWayStays(const Fixture & fixture)
+{
+    auto const path = fixture.add("under-way");
+    auto const now = SessionRoots::Clock::now();
+    auto const socket = fixture.gcSocket();
+    std::filesystem::create_directories(socket.parent_path());
+    std::filesystem::remove(socket);
+    // NOLINTNEXTLINE(misc-include-cleaner)
+    auto server = nix::createUnixDomainSocket(socket, S_IRWXU);
+    SessionRoots roots(fixture.open(), socket, fixture.dir / "under-way", ttl, 1, now);
+    std::thread holder([&] -> void { roots.hold("under-way", {path}, now); });
+    nix::AutoCloseFD const told(::accept(server.get(), nullptr, nullptr));
+    assert(told);
+    nix::FdSource source(told.get());
+    static_cast<void>(source.readLine());
+    // Every later hold is answered at once.
+    std::thread collector([listener = server.get()] -> void {
+        for (;;) {
+            nix::AutoCloseFD const client(::accept(listener, nullptr, nullptr));
+            if (!client) {
+                return;
+            }
+            nix::FdSource lines(client.get());
+            try {
+                for (;;) {
+                    static_cast<void>(lines.readLine());
+                    nix::writeFull(client.get(), "1");
+                }
+            } catch (const nix::Error &) {
+                continue;
+            }
+        }
+    });
+    roots.hold("other", {fixture.add("under-way-other")}, now + (ttl / 2));
+    auto const over = roots.size();
+    auto const ended = roots.expire(now + ttl);
+    nix::writeFull(told.get(), "1");
+    holder.join();
+    ::shutdown(server.get(), SHUT_RDWR);
+    server.close();
+    collector.join();
+    std::filesystem::remove(socket);
+    fixture.collect();
+    assert(fixture.kept(path));
+    assert(over == 2 && ended == 0);
+    roots.hold("next", {fixture.add("under-way-next")}, now + ttl);
+    assert(roots.size() == 1);
+}
+
 // However often the daemon restarts, a session ends one ttl after its last hold.
 void aSessionsAgeSurvivesRestarts(const Fixture & fixture)
 {
@@ -277,6 +331,7 @@ auto run() -> int
     aRestartEvictsDownToTheCap(fixture);
     anUnremovableSessionDoesNotStopExpiry(fixture);
     aLiveSessionKeepsTheDaemonUp(fixture);
+    aSessionWhoseHoldIsUnderWayStays(fixture);
     return EXIT_SUCCESS;
 }
 
