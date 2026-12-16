@@ -163,6 +163,17 @@ try {
     }
     assert(rejected);
 
+    // A connect rule names the socket's directory, or the one above it while
+    // that is not there yet, never anything higher.
+    std::string stateTmpl = (fs::temp_directory_path() / "state-XXXXXX").string();
+    auto const state = fs::canonical(fs::path(::mkdtemp(stateTmpl.data())));
+    auto const gcSocket = CanonicalPath::from(state / "gc-socket" / "socket");
+    assert(nixgrpc::sandbox::connectDir(gcSocket) == state);
+    fs::create_directory(state / "gc-socket");
+    assert(nixgrpc::sandbox::connectDir(gcSocket) == state / "gc-socket");
+    assert(!nixgrpc::sandbox::connectDir(CanonicalPath::from(state / "missing" / "gc-socket" / "socket")));
+    fs::remove_all(state);
+
     std::string tmpl = (fs::temp_directory_path() / "sandbox-XXXXXX").string();
     auto const base = fs::path(::mkdtemp(tmpl.data()));
     auto const readable = base / "ro";

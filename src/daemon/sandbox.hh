@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -46,6 +47,22 @@ private:
 
     std::filesystem::path path_;
 };
+
+// The directory a rule for connecting to `socket` names: the socket's own, or,
+// for one that does not exist yet (a GC's socket directory appears with the
+// first GC), the one above it, which opens every socket below it too (for
+// the GC's, those of the store's state directory, such as daemon-socket's,
+// which the daemon may connect to anyway). Never higher; none if neither
+// exists.
+[[nodiscard]] inline auto connectDir(const CanonicalPath & socket) -> std::optional<std::filesystem::path>
+{
+    for (auto const & dir : {socket.path().parent_path(), socket.path().parent_path().parent_path()}) {
+        if (std::filesystem::is_directory(dir)) {
+            return dir;
+        }
+    }
+    return std::nullopt;
+}
 
 struct AnyPort
 {};

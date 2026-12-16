@@ -26,6 +26,7 @@
 #include <nix/util/environment-variables.hh>
 #include <nix/util/error.hh>
 #include <nix/util/file-descriptor.hh>
+#include <nix/util/logging.hh>
 
 // The syscalls and constants are declared here instead of <linux/landlock.h>
 // because distro headers lag behind the kernel, and the ABI is stable.
@@ -334,13 +335,14 @@ void apply(const Policy & policy)
         ruleset.allow(path.parent(), Fs::makeSock | Fs::removeFile);
     }
     // The peer may not be up yet (socket activation), nor its directory (the
-    // GC's socket appears with the first GC): allow the nearest that exists.
+    // GC's socket appears with the first GC). Connecting to one with no
+    // directory to name fails, as for any socket not allowed.
     for (auto const & path : policy.connectSockets) {
-        auto dir = path.parent().path();
-        while (!std::filesystem::exists(dir) && dir.has_relative_path()) {
-            dir = dir.parent_path();
+        if (auto const dir = connectDir(path)) {
+            ruleset.allow(*dir, Fs::resolveUnix);
+        } else {
+            nix::warn("sandbox: no directory of '%s' exists: connecting to it is refused", path.string());
         }
-        ruleset.allow(dir, Fs::resolveUnix);
     }
     for (auto const * dir : baseSocketDirs) {
         ruleset.allow(std::filesystem::path(dir), Fs::resolveUnix, Presence::optional);
