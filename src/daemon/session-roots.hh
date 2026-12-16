@@ -24,6 +24,7 @@
 
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <unistd.h>
 
 #include <absl/base/thread_annotations.h>
 #include <absl/synchronization/mutex.h>
@@ -107,19 +108,27 @@ public:
             // It fails its first call too; that is where it matters.
             nix::warn("cannot open the store to check it: %s", err.what());
         }
-        absl::MutexLock const lock(mutex_);
-        std::error_code missing;
-        for (const auto & entry : std::filesystem::directory_iterator(dir_, missing)) {
-            auto const age = std::clamp<WallClock::duration>(wallNow - entry.last_write_time(), {}, ttl_);
-            held_.emplace(
-                entry.path().filename().string(), Held{.last = now - std::chrono::duration_cast<Clock::duration>(age)});
-        }
-        expireLocked(now);
-        while (held_.size() > cap_) {
-            if (!evictOldest()) {
-                break;
+        {
+            absl::MutexLock const lock(mutex_);
+            std::error_code missing;
+            for (const auto & entry : std::filesystem::directory_iterator(dir_, missing)) {
+                auto name = entry.path().filename().string();
+                // Moved away (remove()) by a run that ended before removing it.
+                if (name.starts_with('.')) {
+                    doomed_.push_back(entry.path());
+                    continue;
+                }
+                auto const age = std::clamp<WallClock::duration>(wallNow - entry.last_write_time(), {}, ttl_);
+                held_.emplace(std::move(name), Held{.last = now - std::chrono::duration_cast<Clock::duration>(age)});
+            }
+            expireLocked(now);
+            while (held_.size() > cap_) {
+                if (!evictOldest()) {
+                    break;
+                }
             }
         }
+        removeDoomed();
     }
 
     // Returns once every path is a root, for a GC that starts later and for one
@@ -168,10 +177,13 @@ public:
                 links.push_back(std::move(link));
             }
             std::filesystem::last_write_time(dir, WallClock::now());
-            if (roots == nullptr) {
-                return;
+            if (roots != nullptr) {
+                ++found->second.holding;
             }
-            ++found->second.holding;
+        }
+        removeDoomed();
+        if (roots == nullptr) {
+            return;
         }
         auto const done = [&] -> void {
             absl::MutexLock const lock(mutex_);
@@ -241,8 +253,13 @@ public:
 
     auto expire(Clock::time_point now = Clock::now()) -> size_t
     {
-        absl::MutexLock const lock(mutex_);
-        return expireLocked(now);
+        size_t ended = 0;
+        {
+            absl::MutexLock const lock(mutex_);
+            ended = expireLocked(now);
+        }
+        removeDoomed();
+        return ended;
     }
 
     [[nodiscard]] auto size() -> size_t
@@ -276,14 +293,41 @@ private:
         return true;
     }
 
-    // A directory we cannot remove keeps its roots, but must not stop expiry.
-    // It is forgotten here and tried again at the next start.
+    // Moves `name`'s directory out of the way: its links stop being roots at
+    // once, and a later hold of the session makes a new one. Its files go in
+    // removeDoomed(), outside mutex_, which every writer's hold takes. A
+    // directory we cannot move keeps its roots, but must not stop expiry: it
+    // is forgotten here and tried again at the next start.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void remove(const std::string & name)
     {
+        auto doomed = dir_ / ("." + name + "." + std::to_string(::getpid()) + "." + std::to_string(doomedCount_++));
         std::error_code error;
-        std::filesystem::remove_all(dir_ / name, error);
+        std::filesystem::rename(dir_ / name, doomed, error);
+        if (error == std::errc::no_such_file_or_directory) {
+            return;
+        }
         if (error) {
             nix::warn("cannot remove session roots '%s': %s", (dir_ / name).string(), error.message());
+            return;
+        }
+        doomed_.push_back(std::move(doomed));
+    }
+
+    // What remove() moved away, and what an earlier run left so. One that
+    // cannot be removed holds no root; the next start tries again.
+    void removeDoomed() ABSL_LOCKS_EXCLUDED(mutex_)
+    {
+        std::vector<std::filesystem::path> doomed;
+        {
+            absl::MutexLock const lock(mutex_);
+            doomed.swap(doomed_);
+        }
+        for (const auto & path : doomed) {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+            if (error) {
+                nix::warn("cannot remove ended session roots '%s': %s", path.string(), error.message());
+            }
         }
     }
 
@@ -308,6 +352,8 @@ private:
     size_t cap_;
     absl::Mutex mutex_;
     std::map<std::string, Held, std::less<>> held_ ABSL_GUARDED_BY(mutex_);
+    std::vector<std::filesystem::path> doomed_ ABSL_GUARDED_BY(mutex_);
+    size_t doomedCount_ ABSL_GUARDED_BY(mutex_) = 0;
 };
 
 } // namespace nixgrpc

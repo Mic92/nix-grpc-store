@@ -169,8 +169,10 @@ void aRestartKeepsLiveSessionsAndEndsExpiredOnes(const Fixture & fixture)
     assert(third.size() == 1);
 }
 
-// A session directory that cannot be removed keeps its roots, but neither
-// throws nor stops the others from expiring. Root could remove it anyway.
+// A session directory whose files cannot be removed neither throws nor stops
+// the others from expiring, and its roots end with it: it is moved out of the
+// way first, under the lock, and its files are removed outside it. Root could
+// remove them anyway.
 void anUnremovableSessionDoesNotStopExpiry(const Fixture & fixture)
 {
     if (::geteuid() == 0) {
@@ -192,12 +194,21 @@ void anUnremovableSessionDoesNotStopExpiry(const Fixture & fixture)
     } catch (const std::filesystem::filesystem_error &) {
         threw = true;
     }
-    std::filesystem::permissions(locked, std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
     assert(!threw);
     assert(count == 2);
+    // Moved out of the way, so its roots ended; its files stay.
+    std::vector<std::filesystem::path> left;
+    for (const auto & entry : std::filesystem::directory_iterator(dir)) {
+        left.push_back(entry.path());
+    }
+    assert(left.size() == 1 && left.front().filename().string().starts_with('.'));
     fixture.collect();
-    assert(fixture.kept(stuck));
+    assert(!fixture.kept(stuck));
     assert(!fixture.kept(ended));
+    // The next start removes them.
+    std::filesystem::permissions(left.front(), std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
+    SessionRoots const next(fixture.open(), dir);
+    assert(std::filesystem::is_empty(dir));
 }
 
 // A daemon with a live session does not idle out: only it expires the roots.
