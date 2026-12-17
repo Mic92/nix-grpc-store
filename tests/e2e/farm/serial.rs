@@ -1002,6 +1002,24 @@ fn a_builder_killed_mid_build_sends_the_build_elsewhere() {
     restart_daemon(busy);
 }
 
+/// Resumes what a test stopped when dropped, also when the test fails, so
+/// that later tests do not find it stopped.
+struct Resume<'a>(Vec<Node>, &'a [&'a str]);
+
+impl Drop for Resume<'_> {
+    fn drop(&mut self) {
+        for &w in &self.0 {
+            let out = run_t(w, self.1, 60);
+            assert!(
+                out.code == 0 || std::thread::panicking(),
+                "[{}] {}",
+                w.0,
+                out.combined()
+            );
+        }
+    }
+}
+
 #[test]
 fn a_store_query_cut_off_by_a_builder_shutting_down_is_retried() {
     farm_ready();
@@ -1014,6 +1032,8 @@ fn a_store_query_cut_off_by_a_builder_shutting_down_is_retried() {
     succeed(gone, &["systemctl", "start", "nix-daemon.service"]);
     // Every process of the unit: a worker of a newer nix-daemon is a fresh
     // exec, not named nix-daemon, which `pkill -x` passes over.
+    let cont = ["systemctl", "kill", "--signal=CONT", "nix-daemon.service"];
+    let resume = Resume(vec![gone], &cont);
     succeed(gone, &["systemctl", "kill", "--signal=STOP", "nix-daemon.service"]);
     // QueryMissing, or QueryValidPaths where Nix hands queryMissing its
     // evaluation store: then the client walks the graph itself and sends no
@@ -1058,7 +1078,7 @@ fn a_store_query_cut_off_by_a_builder_shutting_down_is_retried() {
         ],
         60,
     );
-    succeed(gone, &["systemctl", "kill", "--signal=CONT", "nix-daemon.service"]);
+    drop(resume);
     wait_unit_done("qm", 120);
     assert_unit_success("qm");
     // The server cancelled the query when it stopped, and the client asked
@@ -1075,6 +1095,8 @@ fn an_upload_cut_off_after_longer_than_the_restart_grace_is_retried() {
     // between `push` and `--stdin`; the daemon's own command line names
     // `niks3 push` but not `--stdin`.
     let push = "push .*--[s]tdin";
+    let cont = ["pkill", "-CONT", "-f", push];
+    let resume = Resume(WORKERS.to_vec(), &cont);
     for w in WORKERS {
         let path = succeed(
             CLIENT,
@@ -1124,9 +1146,7 @@ fn an_upload_cut_off_after_longer_than_the_restart_grace_is_retried() {
     // Like the builder's tunnel going away: "reset reason: connection termination".
     let ip = env(&format!("NGS_{}_IP", busy.0.to_uppercase()));
     succeed(LB, &["ss", "-tK", "dst", &ip, "dport", "=", ":50051"]);
-    for w in WORKERS {
-        succeed(w, &["pkill", "-CONT", "-f", push]);
-    }
+    drop(resume);
     wait_unit_done("held", 180);
     assert_unit_success("held");
     // Cut off after the builder took the paths: a reset, no envoy reply.
