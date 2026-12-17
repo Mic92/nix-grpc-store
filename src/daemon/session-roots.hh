@@ -160,6 +160,11 @@ public:
         std::vector<std::filesystem::path> links;
         {
             absl::MutexLock const lock(mutex_);
+            // Before the session is added: one whose directory cannot be made
+            // holds nothing, and would take a place under the cap and keep
+            // the daemon up until it expired.
+            auto const dir = dir_ / name;
+            std::filesystem::create_directories(dir);
             auto found = held_.find(name);
             if (found == held_.end()) {
                 // A session whose hold is under way is not evicted
@@ -176,8 +181,6 @@ public:
                 found = held_.emplace(name, Held{.last = now}).first;
             }
             found->second.last = now;
-            auto const dir = dir_ / name;
-            std::filesystem::create_directories(dir);
             for (const auto & path : paths) {
                 auto link = dir / path.to_string();
                 if (!std::filesystem::is_symlink(link)) {
