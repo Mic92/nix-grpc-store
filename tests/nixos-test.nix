@@ -330,7 +330,7 @@ pkgs.testers.runNixOSTest {
             f"systemd-run --unit locked-state -p Type=notify -p User=nix-grpc-daemon -p StateDirectory=locked-state -- {exe} --listen 127.0.0.1:50059 --proxy-store 'unix:///nix/var/nix/daemon-socket/socket?state=/tmp/locked-state'",
         )
         out = machine.succeed(hold)
-        assert "grpc-status: 13" in out and "/tmp/locked-state/gcroots/auto/" in out, out
+        assert "grpc-status: 13" in out and "cannot look for" in out and "/tmp/locked-state/gcroots/auto/" in out, out
         machine.succeed("systemctl stop locked-state")
 
     with subtest("daemon lifecycle"):
