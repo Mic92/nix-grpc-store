@@ -437,15 +437,15 @@ pkgs.testers.runNixOSTest {
         # whole test, failed now and then with EBADF. The end first: once
         # it is there, the other two are complete.
         status, out = machine.execute(
-            "if [ -e /run/probe-kills.end ]; then cp /run/probe-kills.end /tmp/shared/; fi; cp /run/probe-kills /run/probe-kills.err /tmp/shared/",
+            "{ if [ -e /run/probe-kills.end ]; then cp /run/probe-kills.end /tmp/shared/; fi; cp /run/probe-kills /run/probe-kills.err /tmp/shared/; } 2>&1",
             timeout=None,
         )
         if status != 0:
             raise RequestedAssertionFailed(f"copying rollout()'s record of probe kills into the shared directory failed with status {status}: {out!r}")
-    def probe_kills() -> dict[tuple[str, str], set[str]]:
+    def probe_kills() -> dict[tuple[str, str], list[str]]:
         # The containers kubelet killed for a probe, by ID, per (pod,
-        # container), from its lines in probe-kills (below). Fails once
-        # the follower that writes them has ended.
+        # container), in the order of its lines in probe-kills (below).
+        # Fails once the follower that writes them has ended.
         copy_probe_kills()
         end = machine.shared_dir / "probe-kills.end"
         if end.exists():
@@ -453,11 +453,11 @@ pkgs.testers.runNixOSTest {
             said = err.read_text(errors="replace").strip() if err.exists() else ""
             raise RequestedAssertionFailed(f"the follower of k3s.service's journal, rollout()'s record of probe kills, ended with status {end.read_text().strip()}: {said!r}")
         kills = machine.shared_dir / "probe-kills"
-        killed: dict[tuple[str, str], set[str]] = {}
+        killed: dict[tuple[str, str], list[str]] = {}
         for line in (kills.read_text(errors="replace") if kills.exists() else "").splitlines():
             m = re.search(r'containerName="([^"]*)" containerStatusID=\{"Type":"[^"]*","ID":"([^"]*)"\} pod="farm/([^"]*)" containerMessage="Container [^"]* failed (liveness|startup) probe', line)
-            if m:
-                killed.setdefault((m[3], m[1]), set()).add(m[2])
+            if m and m[2] not in killed.setdefault((m[3], m[1]), []):
+                killed[(m[3], m[1])].append(m[2])
         return killed
     def rollout(deployment: str) -> None:
         # Complete as `rollout status` judges it (its spec seen, every
@@ -512,18 +512,19 @@ pkgs.testers.runNixOSTest {
             if restarts:
                 # Each restart leaves one stopped container, so the
                 # restarts are all kills once as many of the stopped ones
-                # have a line, the last stopped one among them; a running
-                # one may have its line already, before it stops.
+                # have a line, the last stopped one among them. kubelet
+                # logs a line before its kill and the follower keeps their
+                # order, so only the lines up to the last stopped one's
+                # count: any after it are for containers killed later (the
+                # running one, which may have its line before it stops, or
+                # one after it), and explain none of these restarts.
                 killed = probe_kills()
-                def cid(c) -> str:
-                    return (c.get("containerID") or "").partition("://")[2]
                 def last(c) -> str:
-                    return cid((c.get("lastState") or {}).get("terminated") or {})
-                unexplained = [
-                    k for k, c in restarts.items()
-                    if last(c) not in killed.get(k, set())
-                    or len(killed.get(k, set()) - ({cid(c)} if "running" in c.get("state", {}) else set())) < c["restartCount"]
-                ]
+                    return (((c.get("lastState") or {}).get("terminated") or {}).get("containerID") or "").partition("://")[2]
+                def explained(k, c) -> int:
+                    ids = killed.get(k, [])
+                    return ids.index(last(c)) + 1 if last(c) in ids else 0
+                unexplained = [k for k, c in restarts.items() if explained(k, c) < c["restartCount"]]
                 # Fails at once when the last stopped container has no line
                 # and its exit cannot be a probe kill, or is an init
                 # container's: kubelet logs no line when it kills a sidecar
@@ -534,7 +535,7 @@ pkgs.testers.runNixOSTest {
                 # one with no line by now was no probe kill.
                 exited = {
                     k: restarts[k]["restartCount"] for k in unexplained
-                    if last(restarts[k]) in killed.get(k, set()) or k in inits or not killable(specs[k], restarts[k])
+                    if last(restarts[k]) in killed.get(k, []) or k in inits or not killable(specs[k], restarts[k])
                 }
                 if exited:
                     dump()

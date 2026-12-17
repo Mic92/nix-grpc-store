@@ -15,7 +15,8 @@
 #   given look: 8 s of CPU wait in a gap ends it at that look, as does 8 s
 #   right after the clock reads its start; 8 s that falls between a look's
 #   two reads, at the next; a read of the CPU wait that fails changes
-#   nothing; 16 gaps of 0.5 s, 0.45 s of each waiting for a CPU (starved,
+#   nothing, nor does CPU wait in gaps whose reads fail when a stop
+#   follows; 16 gaps of 0.5 s, 0.45 s of each waiting for a CPU (starved,
 #   not stopped), end it at look 12, where looks counted at 0.1 s each
 #   would stay under 6 s; and the real kernel's CPU wait reads as a number.
 # A hang test that its bound does not end is ended by SIGALRM after 300 s
@@ -74,15 +75,15 @@ pkgs.runCommand "waits-bound"
           # t: the time; d: the CPU wait so far; look: the gaps so far.
           # gap[k]: s of CPU wait in gap k; split[k]: s of CPU wait right
           # after the clock reads the time at look k; fail: looks whose
-          # read of the CPU wait fails.
-          def __init__(self, gap=None, split=None, fail=()):
+          # read of the CPU wait fails; stop[k]: s stopped in gap k.
+          def __init__(self, gap=None, split=None, fail=(), stop=None):
               self.t, self.d, self.look = 0.0, 0.0, 0
-              self.gap, self.split, self.fail = gap or {}, split or {}, fail
+              self.gap, self.split, self.fail, self.stop = gap or {}, split or {}, fail, stop or {}
 
           def wait(self, timeout):
               self.look += 1
               s = self.gap.get(self.look, 0.0)
-              self.t, self.d = self.t + timeout + s, self.d + s
+              self.t, self.d = self.t + timeout + s + self.stop.get(self.look, 0.0), self.d + s
               return self.look > 1000
 
       class Clock(RunningBound):
@@ -124,6 +125,13 @@ pkgs.runCommand "waits-bound"
       # fails: it must change nothing.
       fired, look = fires(gap={1: 4.0}, fail={2}), fires(gap={1: 4.0})
       assert fired == look, f"a failed read of the CPU wait: the clock ended at look {fired}, not {look}"
+      # 0.05 s of CPU wait in each of 40 gaps whose reads fail, then a
+      # 5.2 s stop: the stop counts 0.1 s, as it does when no read fails,
+      # not again the wait of those gaps (counted when they were). The
+      # 0.013 s keeps the count off a multiple of the tick.
+      script = {"gap": {1: 0.013} | {k: 0.05 for k in range(2, 42)}, "stop": {43: 5.2}}
+      fired, look = fires(fail=set(range(2, 42)), **script), fires(**script)
+      assert fired == look, f"CPU wait in gaps whose reads fail, then a stop: the clock ended at look {fired}, not {look}"
       # The cases above stand in for the kernel; this kernel must report
       # the CPU wait itself, or the clock counts a starved gap as 0.1 s.
       w = RunningBound.waited()
