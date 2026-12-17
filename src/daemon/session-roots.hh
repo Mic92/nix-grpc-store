@@ -195,8 +195,8 @@ public:
                 ++found->second.holding;
             }
         }
-        removeDoomed();
         if (roots == nullptr) {
+            removeDoomed();
             return;
         }
         auto const done = [&] -> void {
@@ -206,6 +206,8 @@ public:
             }
         };
         try {
+            // In the try: the count above is undone however this ends.
+            removeDoomed();
             // Unless registered already: each registration makes a new symlink
             // and renames it over the old (nix indirect-root-store.cc makeSymlink),
             // so it needs a free inode even then. A link whose registration
