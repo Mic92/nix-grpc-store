@@ -1,5 +1,3 @@
-use std::sync::Once;
-
 use crate::harness::*;
 
 pub const CLIENT: Node = Node("client");
@@ -219,11 +217,6 @@ pub fn settled() -> bool {
 }
 
 pub fn farm_ready() {
-    static READY: Once = Once::new();
-    READY.call_once(|| {
-        wait_members(&system(), &WORKERS);
-        retry(60, "one scheduler with both workers", settled);
-    });
     // A test that stopped a daemon and then failed must not fail every later one.
     for w in WORKERS {
         run_t(
@@ -237,6 +230,9 @@ pub fn farm_ready() {
         );
     }
     retry(60, "one scheduler with both workers", settled);
+    // The scheduler's view. A test may also need the balancer's, which can
+    // lag behind it after a restart.
+    wait_members(&system(), &WORKERS);
 }
 
 pub fn building() -> Vec<Node> {
