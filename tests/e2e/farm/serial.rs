@@ -896,9 +896,13 @@ impl LowDisk {
         guard
     }
 
-    /// Gives the bytes back and keeps the file, so no inode comes free.
+    /// Gives the bytes back and keeps the file, so no inode comes free, and
+    /// waits until worker2 takes work again.
     fn end(&self) {
+        let up = "event=healthy reason=low_disk";
+        let up0 = journal_count(WORKER2, UNIT, up);
         succeed(WORKER2, &["truncate", "-s", "0", Self::FILL]);
+        wait_journal_above(WORKER2, UNIT, up, up0, 30);
     }
 }
 

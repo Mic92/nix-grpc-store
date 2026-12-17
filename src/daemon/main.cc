@@ -1359,8 +1359,10 @@ auto lookupCache() -> std::unique_ptr<nix::AutoDelete>
 
 // Opens nix's database of substituter lookups now, not at the first
 // lookup: opening it creates files, which a disk with no inode left by then
-// refuses, and nix then fails every lookup of the process. Serving a path
-// from the cache needs no new file once it is open.
+// refuses, and every lookup fails until an inode is free. Once it is open,
+// serving a path from the cache needs no new file, as long as nix keeps the
+// database in WAL mode (use-sqlite-wal, its default): without WAL, each
+// transaction takes its lock by creating a file.
 void openLookups()
 {
     try {
