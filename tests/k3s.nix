@@ -409,6 +409,7 @@ pkgs.testers.runNixOSTest {
             if pods is None:
                 return False
             specs = {(p["metadata"]["name"], c["name"]): c for p in pods for c in p["spec"].get("initContainers", []) + p["spec"]["containers"]}
+            inits = {(p["metadata"]["name"], c["name"]) for p in pods for c in p["spec"].get("initContainers", [])}
             restarts = {
                 (p["metadata"]["name"], c["name"]): c
                 for p in pods
@@ -437,10 +438,13 @@ pkgs.testers.runNixOSTest {
                     or len(killed.get(k, set()) - ({cid(c)} if "running" in c.get("state", {}) else set())) < c["restartCount"]
                 ]
                 # Fails at once when the last stopped container has no line
-                # and its exit cannot be a probe kill.
+                # and its exit cannot be a probe kill, or is an init
+                # container's: kubelet logs no line when it kills a sidecar
+                # for a probe (kuberuntime_container.go), so nothing would
+                # explain its restart.
                 exited = {
                     k: restarts[k]["restartCount"] for k in unexplained
-                    if last(restarts[k]) not in killed.get(k, set()) and not killable(specs[k], restarts[k])
+                    if last(restarts[k]) not in killed.get(k, set()) and (k in inits or not killable(specs[k], restarts[k]))
                 }
                 if exited:
                     dump()
