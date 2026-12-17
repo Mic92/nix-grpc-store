@@ -348,6 +348,7 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     ${import ./lib/waits.nix}
+    import json
     def kubectl(args: str) -> str:
         return machine.succeed("kubectl -n farm " + args)
     def pod_ip(selector: str) -> str:
@@ -356,25 +357,55 @@ pkgs.testers.runNixOSTest {
         # Complete as `rollout status` judges it (its spec seen, every
         # replica updated and available, none old), without its progress
         # deadline. The chart's helm-install Job creates it first.
-        # A container of its pods that exited (restarted, or crash looping)
-        # never makes it complete: that fails it, after dump().
+        # The status can predate a pod's deletion, so as many pods as it
+        # has replicas must also be Ready and not being deleted.
+        # A container of its pods that exited (restarted, crash looping, or
+        # an init container that failed) never makes it complete: that
+        # fails it, after dump(). Not one that kubelet killed for a failed
+        # liveness or startup probe: those time out in wall time, which a
+        # starved run can overrun, so such a restart is waited out.
         fields = "{.metadata.generation} {.status.observedGeneration} {.spec.replicas} {.status.replicas} {.status.updatedReplicas} {.status.availableReplicas}"
         labels = "{{range $k, $v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}"
-        restarts = "{.items[*].status.containerStatuses[*].restartCount}"
         def complete() -> bool:
             status, out = machine.execute(f"kubectl -n farm get deployment {deployment} -o jsonpath='{fields}'", timeout=None)
             f = out.split()
             done = status == 0 and len(f) == 6 and f[0] == f[1] and f[2] == f[3] == f[4] == f[5]
-            # Read after the status, so a restart before it is seen.
+            # Read after the status, so a restart or deletion before it is seen.
             status, sel = machine.execute(f"kubectl -n farm get deployment {deployment} -o go-template='{labels}'", timeout=None)
-            if status == 0 and sel.strip(","):
-                out = machine.execute(f"kubectl -n farm get pods -l {sel.strip(',')} -o jsonpath='{restarts}'", timeout=None)[1]
-                if any(int(n) > 0 for n in out.split()):
-                    dump()
-                    raise RequestedAssertionFailed(f"a container of deployment {deployment} exited before it rolled out: restarts {out}")
-            elif done:
+            if status != 0 or not sel.strip(","):
                 return False
-            return done
+            status, out = machine.execute(f"kubectl -n farm get pods -l {sel.strip(',')} -o json", timeout=None)
+            if status != 0:
+                return False
+            pods = json.loads(out)["items"]
+            restarts = {
+                (p["metadata"]["name"], c["name"]): c["restartCount"]
+                for p in pods
+                for c in p.get("status", {}).get("initContainerStatuses", []) + p.get("status", {}).get("containerStatuses", [])
+                if c["restartCount"] > 0
+            }
+            if restarts:
+                # Read after the pods: kubelet records a probe's kill before
+                # it stops the container, and the restart comes after that.
+                status, out = machine.execute("kubectl -n farm get events --field-selector reason=Killing -o json", timeout=None)
+                if status != 0:
+                    return False
+                probed: dict[tuple[str, str], int] = {}
+                for e in json.loads(out)["items"]:
+                    o, m = e["involvedObject"], e.get("message") or ""
+                    if "failed liveness probe" in m or "failed startup probe" in m:
+                        k = (o["name"], o.get("fieldPath", "").partition("{")[2].rstrip("}"))
+                        probed[k] = probed.get(k, 0) + ((e.get("series") or {}).get("count") or e.get("count") or 1)
+                exited = {k: n for k, n in restarts.items() if n > probed.get(k, 0)}
+                if exited:
+                    dump()
+                    raise RequestedAssertionFailed(f"a container of deployment {deployment} exited before it rolled out: restarts {exited}")
+            ready = [
+                p for p in pods
+                if "deletionTimestamp" not in p["metadata"]
+                and any(c["type"] == "Ready" and c["status"] == "True" for c in p.get("status", {}).get("conditions", []))
+            ]
+            return done and len(ready) == int(f[2])
         wait_until(f"deployment {deployment} rolled out", complete)
     def dump() -> None:
         machine.execute(

@@ -376,8 +376,9 @@ pub fn retry(clients: &[(Node, &str)], what: &str, mut f: impl FnMut() -> bool) 
         }
         if let Some(&(node, c)) = clients.iter().find(|&&(node, c)| ended(node, c)) {
             // It may have brought the state about just before it ended; let
-            // journald take what it wrote first.
-            query(node, &["journalctl", "--sync"]);
+            // journald take what it wrote first. Whatever the sync's status,
+            // f() has the last look; a dropped connection repeats it.
+            run_agent(node, &["journalctl", "--sync"], true);
             if f() {
                 return;
             }

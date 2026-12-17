@@ -37,28 +37,37 @@
           self.ran = 0.0  # the running time counted so far
 
       @staticmethod
+      def now():
+          return time.monotonic()
+
+      @staticmethod
       def waited():
-          # This thread's time runnable but not running (run_delay); 0 where
-          # the kernel does not report it.
+          # This thread's time runnable but not running (run_delay); None
+          # where it cannot be read.
           try:
               with open("/proc/thread-self/schedstat") as f:
                   return int(f.read().split()[1]) / 1e9
           except (OSError, ValueError, IndexError):
-              return 0.0
+              return None
 
       def run(self):
           # owed: time waited for a CPU that no gap has covered yet. A wait
           # that falls between reading the clock and reading the wait shows
-          # in this look's wait and the next look's gap.
-          last, waited, owed = time.monotonic(), self.waited(), 0.0
+          # in this look's wait and the next look's gap. At the start the
+          # wait is read first: one between the two reads comes before the
+          # clock starts, not in its first gap.
+          waited, last, owed = self.waited(), self.now(), 0.0
           while self.ran < self.interval:
               if self.finished.wait(self.tick):
                   return
-              now, w = time.monotonic(), self.waited()
-              owed += w - waited
+              now, w = self.now(), self.waited()
+              # A wait that cannot be read is not a wait of 0: it adds
+              # nothing, and the next read counts from the last that could.
+              if w is not None and waited is not None:
+                  owed += w - waited
               self.ran += min(now - last, self.most + owed)
               owed -= min(owed, max(0.0, now - last - self.tick))
-              last, waited = now, w
+              last, waited = now, waited if w is None else w
           # The finally ends the test however the report goes;
           # log_test_error keeps the report itself free of log.error's
           # sys.exit.
