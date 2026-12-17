@@ -52,8 +52,10 @@
       def run(self):
           # owed: time waited for a CPU that no gap has covered yet. A wait
           # that falls between reading the clock and reading the wait shows
-          # in this look's wait and the next look's gap.
-          ran, last, waited, owed = 0.0, self.now(), self.waited(), 0.0
+          # in this look's wait and the next look's gap. At the start the
+          # wait is read first: one between the two reads comes before the
+          # clock starts, not in its first gap.
+          ran, waited, last, owed = 0.0, self.waited(), self.now(), 0.0
           while ran < self.interval:
               if self.finished.wait(self.tick):
                   return

@@ -16,8 +16,9 @@
 #   it must still reach its bound;
 # - scripted: the clock's reads of the time and of its CPU wait come from
 #   a script, with no real time passing, and a clock of 6 s must end at a
-#   given look: 8 s of CPU wait in a gap ends it at that look; 8 s that
-#   falls between a look's two reads, at the next.
+#   given look: 8 s of CPU wait in a gap ends it at that look, as does 8 s
+#   right after the clock reads its start; 8 s that falls between a look's
+#   two reads, at the next.
 # A hang test that its bound does not end is ended by SIGALRM after 300 s
 # of wall time, without terminate_test's line, and the check fails.
 { pkgs }:
@@ -179,6 +180,7 @@ pkgs.runCommand "waits-bound"
 
       for name, script, look in [
           ("in a gap", {"gap": {1: 8.0}}, 1),
+          ("right after the clock reads its start", {"split": {0: 8.0}}, 1),
           ("between a look's two reads", {"split": {2: 8.0}}, 3),
       ]:
           fired = fires(**script)
