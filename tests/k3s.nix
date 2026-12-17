@@ -430,10 +430,23 @@ pkgs.testers.runNixOSTest {
         # listing runs to 100 KB. None if kubectl fails.
         status, _ = machine.execute(f"kubectl -n farm {args} -o json > /tmp/shared/listing.json", timeout=None)
         return json.loads((machine.shared_dir / "listing.json").read_text())["items"] if status == 0 else None
+    def copy_probe_kills() -> None:
+        # The follower (below) writes into /run; each look copies its
+        # files into the shared directory with short writes, as listing()
+        # does. Its own writes there, through a descriptor held for the
+        # whole test, failed now and then with EBADF. The end first: once
+        # it is there, the other two are complete.
+        status, out = machine.execute(
+            "if [ -e /run/probe-kills.end ]; then cp /run/probe-kills.end /tmp/shared/; fi; cp /run/probe-kills /run/probe-kills.err /tmp/shared/",
+            timeout=None,
+        )
+        if status != 0:
+            raise RequestedAssertionFailed(f"copying rollout()'s record of probe kills into the shared directory failed with status {status}: {out!r}")
     def probe_kills() -> dict[tuple[str, str], set[str]]:
         # The containers kubelet killed for a probe, by ID, per (pod,
         # container), from its lines in probe-kills (below). Fails once
         # the follower that writes them has ended.
+        copy_probe_kills()
         end = machine.shared_dir / "probe-kills.end"
         if end.exists():
             err = machine.shared_dir / "probe-kills.err"
@@ -547,15 +560,17 @@ pkgs.testers.runNixOSTest {
     # kubelet's probe kills, for rollout(): its line for each
     # (kuberuntime_manager.go, "Message for Container of pod", logged for
     # its kills only; probe_kills() picks the probe kills by their
-    # wording), followed from the journal's start into the shared
-    # directory, where the journal's rotation cannot take them. Its end,
+    # wording), followed from the journal's start into /run, where the
+    # journal's rotation cannot take them; probe_kills() copies them into
+    # the shared directory. Its end,
     # with its status and what journalctl and grep said, fails rollout()
     # at its next look. grep reads every byte as text (LC_ALL=C, -a), so an
     # invalid UTF-8 byte or a NUL in a line does not end it.
     machine.succeed(
-        "rm -f /tmp/shared/probe-kills.end /tmp/shared/probe-kills.new /tmp/shared/probe-kills.err;"
-        + " { r=0; journalctl -f -n all -o cat -u k3s.service 2>> /tmp/shared/probe-kills.err | LC_ALL=C grep -a --line-buffered 'Message for Container of pod' > /tmp/shared/probe-kills 2>> /tmp/shared/probe-kills.err || r=$?;"
-        + " echo $r > /tmp/shared/probe-kills.new; mv /tmp/shared/probe-kills.new /tmp/shared/probe-kills.end; } </dev/null >/dev/null 2>&1 &"
+        "rm -f /tmp/shared/probe-kills /tmp/shared/probe-kills.end /tmp/shared/probe-kills.err /run/probe-kills.end /run/probe-kills.new;"
+        + " : > /run/probe-kills; : > /run/probe-kills.err;"
+        + " { r=0; journalctl -f -n all -o cat -u k3s.service 2>> /run/probe-kills.err | LC_ALL=C grep -a --line-buffered 'Message for Container of pod' >> /run/probe-kills 2>> /run/probe-kills.err || r=$?;"
+        + " echo $r > /run/probe-kills.new; mv /run/probe-kills.new /run/probe-kills.end; } </dev/null >/dev/null 2>&1 &"
     )
     # Pods wait in ContainerCreating until these exist.
     wait_succeeds(machine, "kubectl get ns farm")
