@@ -1361,8 +1361,12 @@ auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty, const 
     nixgrpc::sandbox::Policy policy;
     policy.execPaths.push_back(CanonicalPath::from(options.storeDir));
     policy.writePaths.push_back(CanonicalPath::from(fs::temp_directory_path()));
+    // Only the sessions directory, not the state directory it goes in: one
+    // missing now stays unwritable.
     if (fs::is_directory(sessions)) {
         policy.writePaths.push_back(CanonicalPath::from(sessions));
+    } else {
+        nix::warn("sandbox: '%s' does not exist: holds fail until a restart", sessions.string());
     }
     if (auto const lookups = nix::getCacheDir(); fs::exists(lookups)) {
         policy.writePaths.push_back(CanonicalPath::from(lookups));
