@@ -168,6 +168,64 @@ let
       };
     };
   };
+  # rollout()'s positive control (testScript): its liveness probe kills it
+  # once, on its first start.
+  probeControl =
+    let
+      alive = {
+        exec.command = [
+          "/bin/sh"
+          "-c"
+          "[ -e /s/alive ]"
+        ];
+        periodSeconds = 1;
+        failureThreshold = 1;
+      };
+    in
+    (pkgs.formats.json { }).generate "probe-control.json" {
+      apiVersion = "apps/v1";
+      kind = "Deployment";
+      metadata = {
+        name = "probe-control";
+        namespace = "farm";
+      };
+      spec = {
+        replicas = 1;
+        selector.matchLabels.app = "probe-control";
+        template = {
+          metadata.labels.app = "probe-control";
+          spec = {
+            containers = [
+              {
+                name = "main";
+                image = "${dockerWorker.imageName}:${dockerWorker.imageTag}";
+                imagePullPolicy = "Never";
+                command = [
+                  "/bin/sh"
+                  "-c"
+                  "if [ -e /s/once ]; then : > /s/alive; else : > /s/once; fi; exec sleep 100000"
+                ];
+                livenessProbe = alive;
+                readinessProbe = alive;
+                volumeMounts = [
+                  {
+                    name = "s";
+                    mountPath = "/s";
+                  }
+                ];
+              }
+            ];
+            volumes = [
+              {
+                name = "s";
+                emptyDir = { };
+              }
+            ];
+            terminationGracePeriodSeconds = 1;
+          };
+        };
+      };
+    };
   chartValues = {
     image = {
       repository = dockerWorker.imageName;
@@ -365,6 +423,16 @@ pkgs.testers.runNixOSTest {
         # listing runs to 100 KB. None if kubectl fails.
         status, _ = machine.execute(f"kubectl -n farm {args} -o json > /tmp/shared/listing.json", timeout=None)
         return json.loads((machine.shared_dir / "listing.json").read_text())["items"] if status == 0 else None
+    def probe_kills() -> dict[tuple[str, str], set[str]]:
+        # The containers kubelet killed for a probe, by ID, per (pod,
+        # container), from its lines in probe-kills (below).
+        kills = machine.shared_dir / "probe-kills"
+        killed: dict[tuple[str, str], set[str]] = {}
+        for line in (kills.read_text() if kills.exists() else "").splitlines():
+            m = re.search(r'containerName="([^"]*)" containerStatusID=\{"Type":"[^"]*","ID":"([^"]*)"\} pod="farm/([^"]*)" containerMessage="Container [^"]* failed (liveness|startup) probe', line)
+            if m:
+                killed.setdefault((m[3], m[1]), set()).add(m[2])
+        return killed
     def rollout(deployment: str) -> None:
         # Complete as `rollout status` judges it (its spec seen, every
         # replica updated and available, none old), without its progress
@@ -417,17 +485,11 @@ pkgs.testers.runNixOSTest {
                 if c["restartCount"] > 0
             }
             if restarts:
-                # The containers kubelet killed for a probe, by ID. Each
-                # restart leaves one stopped container, so the restarts are
-                # all kills once as many of the stopped ones have a line,
-                # the last stopped one among them; a running one may have
-                # its line already, before it stops.
-                kills = machine.shared_dir / "probe-kills"
-                killed: dict[tuple[str, str], set[str]] = {}
-                for line in (kills.read_text() if kills.exists() else "").splitlines():
-                    m = re.search(r'containerName="([^"]*)" containerStatusID=\{"Type":"[^"]*","ID":"([^"]*)"\} pod="farm/([^"]*)" containerMessage="Container [^"]* failed (liveness|startup) probe', line)
-                    if m:
-                        killed.setdefault((m[3], m[1]), set()).add(m[2])
+                # Each restart leaves one stopped container, so the
+                # restarts are all kills once as many of the stopped ones
+                # have a line, the last stopped one among them; a running
+                # one may have its line already, before it stops.
+                killed = probe_kills()
                 def cid(c) -> str:
                     return (c.get("containerID") or "").partition("://")[2]
                 def last(c) -> str:
@@ -485,6 +547,9 @@ pkgs.testers.runNixOSTest {
     kubectl("create secret tls farm-worker-tls --cert=${certs}/worker.crt --key=${certs}/worker.key")
     kubectl("create secret generic farm-ca --from-file=ca.crt=${certs}/ca.crt")
     kubectl("create secret generic niks3-signing --from-literal=public_key=${signingPublicKey}")
+    # rollout()'s positive control: killed once for its liveness probe
+    # while the chart deploys, checked after it.
+    machine.succeed("kubectl apply -f ${probeControl}")
 
     with subtest("chart deploys and workers become Ready"):
         for d in ["lb", "scheduler", "worker-${groupName}"]:
@@ -500,6 +565,19 @@ pkgs.testers.runNixOSTest {
         machine.fail(f"curl -sf {lb_ip}:9901/clusters")
         sched_ip = pod_ip("-l app.kubernetes.io/component=scheduler")
         wait_succeeds(machine, f"curl -sf http://{sched_ip}:9464/metrics | grep -qx 'nix_grpc_sched{{kind=\"workers\"}} 2'")
+
+    with subtest("rollout() reads a probe kill from kubelet's line"):
+        # A change in that line's format would leave every probe kill
+        # unexplained, and its rollout waiting until the test's bound.
+        kills = machine.shared_dir / "probe-kills"
+        wait_until(
+            "kubelet's line for the probe kill of probe-control",
+            lambda: kills.exists() and 'pod="farm/probe-control-' in kills.read_text(),
+        )
+        parsed = [k for k in probe_kills() if k[0].startswith("probe-control-")]
+        assert parsed, f"rollout() does not parse kubelet's line: {kills.read_text()}"
+        rollout("probe-control")
+        kubectl("delete deployment probe-control")
 
     pods = kubectl("get pods -l app.kubernetes.io/component=worker --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}'").split()
     assert len(pods) == 2, pods
