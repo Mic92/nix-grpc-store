@@ -147,18 +147,16 @@ public:
     // Returns once every path is a root, for a GC that starts later and for one
     // that is running, on a store of this machine. Not for a GC that deleted a
     // path before this hold, between the caller's validity check and the hold.
-    // Also refreshes the session. No-op without a session.
+    // Also refreshes the session. No-op without a session or without paths: a
+    // writer's query that found nothing present opens no session.
     void hold(std::string_view session, const std::vector<nix::StorePath> & paths, Clock::time_point now = Clock::now())
     {
-        if (session.empty()) {
+        if (session.empty() || paths.empty()) {
             return;
         }
         // Client-chosen, so not a file name as it is.
         auto const name = nix::hashString(nix::HashAlgorithm::SHA256, session).to_string(nix::HashFormat::Nix32, false);
-        std::shared_ptr<nix::Store> store;
-        if (!paths.empty()) {
-            store = open_().get_ptr();
-        }
+        std::shared_ptr<nix::Store> const store = open_().get_ptr();
         // A store elsewhere (ssh-ng) cannot see our links: nothing is held there.
         auto * const roots = dynamic_cast<nix::IndirectRootStore *>(store.get());
         std::vector<std::filesystem::path> links;

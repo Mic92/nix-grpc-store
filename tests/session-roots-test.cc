@@ -223,10 +223,19 @@ void aLiveSessionKeepsTheDaemonUp(const Fixture & fixture)
     nixgrpc::IdleTracker const idle;
     SessionRoots roots(fixture.open(), fixture.dir / "idle", ttl, SessionRoots::defaultCap, now);
     assert(nixgrpc::idleExit(idle, roots.size(), none));
-    roots.hold("session", {}, now);
+    roots.hold("session", {fixture.add("idle")}, now);
     assert(!nixgrpc::idleExit(idle, roots.size(), none));
     roots.expire(now + ttl);
     assert(nixgrpc::idleExit(idle, roots.size(), none));
+}
+
+// A writer's query that found nothing present opens no session, which would
+// keep the daemon up and take a place under the cap until it expired.
+void aHoldWithoutPathsOpensNoSession(const Fixture & fixture)
+{
+    SessionRoots roots(fixture.open(), fixture.dir / "pathless");
+    roots.hold("session", {});
+    assert(roots.size() == 0);
 }
 
 // The cap holds from the start: what an earlier run left beyond it goes,
@@ -457,6 +466,7 @@ auto run() -> int
     aRestartEvictsDownToTheCap(fixture);
     anUnremovableSessionDoesNotStopExpiry(fixture);
     aLiveSessionKeepsTheDaemonUp(fixture);
+    aHoldWithoutPathsOpensNoSession(fixture);
     aSessionWhoseHoldIsUnderWayStays(fixture);
     aMissingStateDirectoryFailsOnlyHolds(fixture);
     aRepeatedHoldMakesNoNewFile(fixture);
