@@ -13,6 +13,8 @@ pkgs.stdenv.mkDerivation {
   nativeBuildInputs = [
     nix
     package
+    pkgs.grpcurl
+    pkgs.openssl
     pkgs.python3
   ];
   buildCommand = ''
@@ -23,8 +25,8 @@ pkgs.stdenv.mkDerivation {
     src="local?root=$TMPDIR/src"
     relay=$TMPDIR/relay.sock
 
-    touch nixd.log relay.log daemon.log build.log
-    trap 'rc=$?; kill %1 %2 %3 2>/dev/null || true; [ $rc = 0 ] || cat nixd.log relay.log daemon.log build.log' EXIT
+    touch nixd.log relay.log daemon.log build.log ro.log
+    trap 'rc=$?; kill %1 %2 %3 %4 2>/dev/null || true; [ $rc = 0 ] || cat nixd.log relay.log daemon.log build.log ro.log' EXIT
     nix daemon --store "$remote" 2> nixd.log &
     for _ in $(seq 50); do
       [ -e "$NIX_DAEMON_SOCKET_PATH" ] && break
@@ -76,6 +78,28 @@ pkgs.stdenv.mkDerivation {
     asked=$(($(wc -l < deleted.queries) - before))
     if [ "$asked" != 1 ]; then
       echo "a query without a session was asked of nix-daemon $asked times" >&2
+      exit 1
+    fi
+
+    # A read-only caller holds nothing, so its session does not make
+    # nix-daemon asked twice.
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+      -addext subjectAltName=IP:127.0.0.1 -keyout tls.key -out tls.pem 2> /dev/null
+    nix-grpc-daemon --listen 127.0.0.1:50052 --tls-cert tls.pem --tls-key tls.key \
+      --client-ca tls.pem --allow-anonymous read-only \
+      --proxy-socket "$relay" \
+      --proxy-store "unix://$relay?root=$TMPDIR/remote" 2> ro.log &
+    query="grpcurl -cacert tls.pem -import-path ${../proto} -proto nix_remote.proto"
+    for _ in $(seq 50); do
+      $query -d "{}" 127.0.0.1:50052 nix.remote.NixRemote/QueryValidPaths > /dev/null 2>&1 && break
+      sleep 0.2
+    done
+    before=$(wc -l < deleted.queries)
+    $query -H "x-nix-session: ro" -d "{\"paths\": [\"$(basename "$kept")\"]}" \
+      127.0.0.1:50052 nix.remote.NixRemote/QueryValidPaths
+    asked=$(($(wc -l < deleted.queries) - before))
+    if [ "$asked" != 1 ]; then
+      echo "a read-only query with a session was asked of nix-daemon $asked times" >&2
       exit 1
     fi
     touch $out

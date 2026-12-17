@@ -303,16 +303,18 @@ private:
         return Rpc{.context = &context, .method = method, .caller = std::move(caller)};
     }
 
-    // Writers only: a session pins disk until it expires.
-    void holdForSession(const Rpc & rpc, const std::vector<nix::StorePath> & paths)
+    // Writers only: a session pins disk until it expires. Says whether it held.
+    auto holdForSession(const Rpc & rpc, const std::vector<nix::StorePath> & paths) -> bool
     {
         if (rpc.caller.role < nixgrpc::Role::write) {
-            return;
+            return false;
         }
         auto const & meta = rpc.context->client_metadata();
         if (auto const found = meta.find("x-nix-session"); found != meta.end()) {
             sessions.hold(std::string_view(found->second.data(), found->second.size()), paths);
+            return true;
         }
+        return false;
     }
 
 public:
@@ -403,10 +405,9 @@ public:
             std::vector<std::string> valid;
             nixgrpc::Metrics::Phase phase(metrics, "QueryValidPaths", "query");
             auto here = localStore->queryValidPaths(paths, substitute ? nix::Substitute : nix::NoSubstitute);
-                holdForSession(rpc, {here.begin(), here.end()});
             // Present only if still valid once held: the garbage collector
             // may take a path between the query and the hold.
-            if (rpc.context->client_metadata().contains("x-nix-session")) {
+            if (holdForSession(rpc, {here.begin(), here.end()})) {
                 here = localStore->queryValidPaths(here, nix::NoSubstitute);
             }
             for (const auto & path : here) {
