@@ -956,17 +956,15 @@ public:
             metrics.event("unexpected_build");
             return {grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here: " + drvName};
         }
+        // Roots a fetched drv, the inputs and the outputs until publish is done.
+        // The drv is fetched on it and not on the pool: a pooled nix-daemon that
+        // could not open its narinfo cache finds no substituter until it exits.
+        auto const roots = local.scoped();
         if (!localStore.isValidPath(drvPath)) {
             try {
-                try {
-                    nixcompat::ensurePath(localStore, drvPath);
-                } catch (nix::Error &) {
-                    // A pooled nix-daemon that could not open its narinfo
-                    // cache finds no substituter until it exits.
-                    nixcompat::ensurePath(*local.scoped(), drvPath);
-                    metrics.event("drv_fetched_afresh");
-                }
+                nixcompat::ensurePath(*roots, drvPath);
             } catch (nix::Error &) {
+                metrics.event("drv_missing");
                 return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
             }
         }
@@ -994,8 +992,8 @@ public:
         try {
             auto status =
                 buildExpected(
-                    caller, *adm->shared, localStore, drvPath, drv, mode, limits, tee, inputs, outPaths, done, outcome,
-                    outputs);
+                    caller, *adm->shared, localStore, drvPath, *roots, drv, mode, limits, tee, inputs, outPaths, done,
+                    outcome, outputs);
             // No result to share unless the build produced one: attachers of a
             // failed owner must retry, not return an empty Done as success.
             if (status.ok()) {
@@ -1040,6 +1038,7 @@ public:
         nixgrpc::Expected::Shared & shared,
         nix::Store & localStore,
         const nix::StorePath & drvPath,
+        nix::Store & roots,
         const nix::BasicDerivation & drv,
         nix::BuildMode mode,
         nixgrpc::Backends::Limits limits,
@@ -1054,15 +1053,13 @@ public:
             return (caller.gone() && shared.attached == 0) || shared.revoked || stopSignal >= nixgrpc::kCancelBuilds;
         };
         nixgrpc::Metrics::Phase phase(metrics, "BuildDerivation", "substitute");
-        // Roots inputs and outputs until publish is done.
-        auto const roots = local.scoped();
         std::string missing;
-        if (auto status = gatherInputs(localStore, drv, *roots, inputs, missing); !status.ok()) {
+        if (auto status = gatherInputs(localStore, drv, roots, inputs, missing); !status.ok()) {
             caller.missingInput = std::move(missing);
             return status;
         }
         for (const auto & [name, path] : outPaths) {
-            roots->addTempRoot(path);
+            roots.addTempRoot(path);
         }
         nix::BuildResult res;
         log({.text = workerName + ": building " + std::string(drvPath.to_string())});
