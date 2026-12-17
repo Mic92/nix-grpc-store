@@ -1322,13 +1322,22 @@ auto lookupCache() -> std::unique_ptr<nix::AutoDelete>
 // Session roots, where the next start finds and expires them: systemd's state
 // directory, else our XDG state directory (a manual run), else the fixed
 // /var/lib/nix-grpc-daemon that darwin's module sets too. Not TMPDIR, which can
-// be per run (PrivateTmp). Without a writable one the first is used, and holds
-// fail until it is writable: a daemon that holds nothing still starts.
+// be per run (PrivateTmp). Without STATE_DIRECTORY the first writable base is
+// used, which can change between runs: sessions left under the other wait for
+// a run that picks it again. Without a writable one the first is used, and
+// holds fail until it is writable: a daemon that holds nothing still starts.
+// A STATE_DIRECTORY that is not absolute is refused, holding or not: only a
+// hand-set one can be, by mistake.
 auto sessionsDir() -> std::filesystem::path
 {
     std::vector<std::filesystem::path> bases;
     if (auto const kept = nix::getEnv("STATE_DIRECTORY")) {
+        // A relative one would make relative roots, which the nix-daemon
+        // resolves against its own working directory.
         bases.emplace_back(kept->substr(0, kept->find(':')));
+        if (!bases.back().is_absolute()) {
+            throw nix::Error("STATE_DIRECTORY '%s' is not an absolute path", *kept);
+        }
     } else {
         try {
             bases.push_back(nix::getStateDir() / "nix-grpc-daemon");
