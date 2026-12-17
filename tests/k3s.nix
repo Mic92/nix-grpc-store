@@ -353,6 +353,13 @@ pkgs.testers.runNixOSTest {
         return machine.succeed("kubectl -n farm " + args)
     def pod_ip(selector: str) -> str:
         return kubectl(f"get pod {selector} -o jsonpath='{{.items[0].status.podIP}}{{.status.podIP}}'").strip()
+    def listing(args: str):
+        # kubectl's JSON, through the shared directory: execute's output
+        # comes over a QEMU virtconsole, which drops what the driver does
+        # not take in time (hw/char/virtio-console.c, flush_buf), and a
+        # listing runs to 100 KB. None if kubectl fails.
+        status, _ = machine.execute(f"kubectl -n farm {args} -o json > /tmp/shared/listing.json", timeout=None)
+        return json.loads((machine.shared_dir / "listing.json").read_text())["items"] if status == 0 else None
     def rollout(deployment: str) -> None:
         # Complete as `rollout status` judges it (its spec seen, every
         # replica updated and available, none old), without its progress
@@ -374,10 +381,9 @@ pkgs.testers.runNixOSTest {
             status, sel = machine.execute(f"kubectl -n farm get deployment {deployment} -o go-template='{labels}'", timeout=None)
             if status != 0 or not sel.strip(","):
                 return False
-            status, out = machine.execute(f"kubectl -n farm get pods -l {sel.strip(',')} -o json", timeout=None)
-            if status != 0:
+            pods = listing(f"get pods -l {sel.strip(',')}")
+            if pods is None:
                 return False
-            pods = json.loads(out)["items"]
             restarts = {
                 (p["metadata"]["name"], c["name"]): c["restartCount"]
                 for p in pods
@@ -387,11 +393,11 @@ pkgs.testers.runNixOSTest {
             if restarts:
                 # Read after the pods: kubelet records a probe's kill before
                 # it stops the container, and the restart comes after that.
-                status, out = machine.execute("kubectl -n farm get events --field-selector reason=Killing -o json", timeout=None)
-                if status != 0:
+                events = listing("get events --field-selector reason=Killing")
+                if events is None:
                     return False
                 probed: dict[tuple[str, str], int] = {}
-                for e in json.loads(out)["items"]:
+                for e in events:
                     o, m = e["involvedObject"], e.get("message") or ""
                     if "failed liveness probe" in m or "failed startup probe" in m:
                         k = (o["name"], o.get("fieldPath", "").partition("{")[2].rstrip("}"))
