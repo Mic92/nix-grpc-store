@@ -578,8 +578,24 @@ fn scheduler_down_the_other_node_takes_the_lock_and_keeps_it() {
     let (was, nxt) = (leader(), standby());
     let pattern = "event=scheduler_take_over";
     let before = journal_count(nxt, UNIT, pattern);
+    let opens = || journal_count(nxt, UNIT, "event=eds_stream_open");
+    let opened = opens();
     succeed(was, &["systemctl", "stop", "nix-grpc-daemon.service"]);
+    let probes = sched_probes_passed();
     wait_journal_above(nxt, UNIT, pattern, before, 30);
+    // Envoy learns of the takeover by a passed health check, then routes by
+    // the new scheduler's lists once it opened their streams there. Counted
+    // in the leader's health checks, which this farm runs every second
+    // (healthCheckInterval), as often as lb.nix probes a down node: the first
+    // passes within one probe, every stream opens within one probe after it,
+    // and the third check is a second later still. With a longer
+    // healthCheckInterval the same bound would allow a longer wait.
+    let streams = eds_clusters();
+    retry(90, "envoy reads every worker list from the new scheduler", || {
+        opens() >= opened + streams
+    });
+    let waited = sched_probes_passed() - probes;
+    assert!(waited <= 3, "the lists came {waited} health checks after the takeover");
     retry(30, "one worker on the new scheduler", || {
         sched_workers(nxt) == 1
     });

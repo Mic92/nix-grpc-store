@@ -194,6 +194,23 @@ pub fn wait_members(cluster: &str, want: &[Node]) {
     );
 }
 
+/// Health checks of the scheduler that passed, as envoy counts them. Only the
+/// active scheduler passes one.
+pub fn sched_probes_passed() -> i64 {
+    let name = "cluster.sched.health_check.success";
+    let stats = succeed(LB, &["curl", "-sf", "localhost:9901/stats"]);
+    let line = stats.lines().find(|l| l.starts_with(&format!("{name}: ")));
+    value(line.unwrap_or_else(|| panic!("envoy has no {name}")))
+}
+
+/// Worker clusters, each of which reads its members on an EDS stream of its own.
+pub fn eds_clusters() -> u64 {
+    let dump = succeed(LB, &["curl", "-sf", "localhost:9901/config_dump?resource=static_clusters"]);
+    let n = dump.lines().filter(|l| l.contains(r#""eds_cluster_config""#)).count() as u64;
+    assert!(n > 0, "envoy has no EDS cluster:\n{dump}");
+    n
+}
+
 pub fn leader() -> Node {
     let down = unhealthy("sched");
     let up: Vec<Node> = WORKERS.into_iter().filter(|w| !down.contains(w)).collect();
