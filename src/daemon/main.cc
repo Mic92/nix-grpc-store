@@ -315,6 +315,16 @@ private:
         }
     }
 
+    // Holds `paths` for a writer's session, then asks which are valid, so the
+    // garbage collector cannot take a path answered valid to it. Nix holds
+    // absent paths too. Read-only and session-less callers are not held.
+    auto validHeld(const Rpc & rpc, nix::Store & store, const nix::StorePathSet & paths, nix::SubstituteFlag substitute)
+        -> nix::StorePathSet
+    {
+        holdForSession(rpc, {paths.begin(), paths.end()});
+        return store.queryValidPaths(paths, substitute);
+    }
+
 public:
     void tick()
     {
@@ -402,8 +412,7 @@ public:
             auto const substitute = request->substitute() && rpc.caller.role >= nixgrpc::Role::write;
             std::vector<std::string> valid;
             nixgrpc::Metrics::Phase phase(metrics, "QueryValidPaths", "query");
-            auto const here = localStore->queryValidPaths(paths, substitute ? nix::Substitute : nix::NoSubstitute);
-                holdForSession(rpc, {here.begin(), here.end()});
+            auto const here = validHeld(rpc, *localStore, paths, substitute ? nix::Substitute : nix::NoSubstitute);
             for (const auto & path : here) {
                 reply->add_paths(std::string(path.to_string()));
                 valid.push_back(localStore->printStorePath(path));
@@ -785,11 +794,14 @@ public:
         try {
             const auto & inputs = nixcompat::drvInputs(drv);
             counted.wanted = inputs.size();
+            // Rooted before the query, so an input found valid stays.
+            for (const auto & input : inputs) {
+                roots.addTempRoot(input);
+            }
             auto const local = localStore.queryValidPaths(inputs);
             counted.fetched = inputs.size() - local.size();
             auto const before = std::chrono::steady_clock::now();
             for (const auto & input : inputs) {
-                roots.addTempRoot(input);
                 if (local.contains(input)) {
                     continue;
                 }
