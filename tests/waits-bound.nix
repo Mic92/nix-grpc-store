@@ -14,8 +14,10 @@
 #   processes hold that CPU for 8 s, runnable but not running (not
 #   stopped); its looks counted at 0.1 s each would stay under 6 s, and
 #   it must still reach its bound;
-# - split: 8 s of waiting for a CPU that falls between the clock's two
-#   reads; a clock of 6 s must still end at the next look.
+# - scripted: the clock's reads of the time and of its CPU wait come from
+#   a script, with no real time passing, and a clock of 6 s must end at a
+#   given look: 8 s of CPU wait in a gap ends it at that look; 8 s that
+#   falls between a look's two reads, at the next.
 # A hang test that its bound does not end is ended by SIGALRM after 300 s
 # of wall time, without terminate_test's line, and the check fails.
 { pkgs }:
@@ -130,42 +132,57 @@ pkgs.runCommand "waits-bound"
       assert capped < clock.interval, f"the clock was starved too little: {capped:.2f} s at most {RunningBound.most} s a look"
       assert clock.fired is not None, f"the clock counted under {clock.interval:.0f} s in {wall:.2f} s, {starved:.2f} s of it starved"
     '';
-    # split: 8 s of waiting for a CPU that the clock reads at one look and
-    # whose wall time shows only in the next look's gap (the wait fell
-    # between its two reads); a clock of 6 s still ends at that look.
-    split = test "waits-bound-split" ''
-      looks = [0]
+    # scripted: no real time passes, so a freeze of the builder cannot
+    # move which look ends the clock. Lost, an 8 s CPU wait leaves a 6 s
+    # clock about 116 looks short.
+    scripted = test "waits-bound-scripted" ''
+      class Script:
+          # t: the time; d: the CPU wait so far; look: the gaps so far.
+          # gap[k]: s of CPU wait in gap k; split[k]: s of CPU wait right
+          # after the clock reads the time at look k.
+          def __init__(self, gap=None, split=None):
+              self.t, self.d, self.look = 0.0, 0.0, 0
+              self.gap, self.split = gap or {}, split or {}
 
-      class Late(threading.Event):
-          def wait(self, timeout=None):
-              looks[0] += 1
-              if looks[0] == 2:
-                  time.sleep(8)
-              return super().wait(timeout)
+          def wait(self, timeout):
+              self.look += 1
+              s = self.gap.get(self.look, 0.0)
+              self.t, self.d = self.t + timeout + s, self.d + s
+              return self.look > 1000
 
       class Clock(RunningBound):
-          def __init__(self, bound):
-              super().__init__(bound)
-              self.finished = Late()
-              self.fired: float | None = None
+          def __init__(self, script):
+              super().__init__(6)
+              self.script = script
+              self.finished = script
+              self.fired = None
 
-          @staticmethod
-          def waited():
-              return 8.0 if looks[0] >= 1 else 0.0
+          def now(self):
+              s = self.script
+              t, w = s.t, s.split.get(s.look, 0.0)
+              s.t, s.d = s.t + w, s.d + w
+              return t
+
+          def waited(self):
+              return self.script.d
 
           def report(self):
-              self.fired = time.monotonic()
+              self.fired = self.script.look
 
           def end(self):
               pass
 
-      clock = Clock(6)
-      start = time.monotonic()
-      clock.start()
-      clock.join(30)
-      # Counted, it ends at the 8 s look (about 8.1 s); lost, about 5.9 s of
-      # looks later (about 14 s). 11 s is between the two.
-      assert clock.fired is not None and clock.fired - start < 11, f"a CPU wait split across two looks counted late: {clock.fired and clock.fired - start}"
+      def fires(**script):
+          clock = Clock(Script(**script))
+          clock.run()
+          return clock.fired
+
+      for name, script, look in [
+          ("in a gap", {"gap": {1: 8.0}}, 1),
+          ("between a look's two reads", {"split": {2: 8.0}}, 3),
+      ]:
+          fired = fires(**script)
+          assert fired == look, f"8 s of CPU wait {name}: the clock ended at look {fired}, not {look}"
     '';
   }
   ''
@@ -176,5 +193,5 @@ pkgs.runCommand "waits-bound"
     grep -F "timeout reached; test terminating" $hangReport/testBuildFailure.log
     grep -F "the test ran 20 s" $hangRelease/testBuildFailure.log
     [ "$(cat $hangRelease/testBuildFailure.exit)" = 143 ]
-    echo $stopped $flap $starved $split > $out
+    echo $stopped $flap $starved $scripted > $out
   ''

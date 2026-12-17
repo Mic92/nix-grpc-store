@@ -36,6 +36,10 @@
           super().__init__(bound, lambda: None)
 
       @staticmethod
+      def now():
+          return time.monotonic()
+
+      @staticmethod
       def waited():
           # This thread's time runnable but not running (run_delay); 0 where
           # the kernel does not report it.
@@ -49,11 +53,11 @@
           # owed: time waited for a CPU that no gap has covered yet. A wait
           # that falls between reading the clock and reading the wait shows
           # in this look's wait and the next look's gap.
-          ran, last, waited, owed = 0.0, time.monotonic(), self.waited(), 0.0
+          ran, last, waited, owed = 0.0, self.now(), self.waited(), 0.0
           while ran < self.interval:
               if self.finished.wait(self.tick):
                   return
-              now, w = time.monotonic(), self.waited()
+              now, w = self.now(), self.waited()
               owed += w - waited
               ran += min(now - last, self.most + owed)
               owed -= min(owed, max(0.0, now - last - self.tick))
