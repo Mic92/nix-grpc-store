@@ -1369,10 +1369,11 @@ auto sessionsDir() -> std::filesystem::path
             return dir;
         }
     }
+    auto sessions = nixgrpc::SessionRoots::normalOf(bases.front() / "sessions");
     nix::warn(
         "cannot write session roots under '%s': writers' holds fail until it is writable (set STATE_DIRECTORY)",
-        bases.front().string());
-    return nixgrpc::SessionRoots::normalOf(bases.front() / "sessions");
+        sessions.parent_path().string());
+    return sessions;
 }
 
 // What the daemon may write, execute, connect to and listen on after startup.
