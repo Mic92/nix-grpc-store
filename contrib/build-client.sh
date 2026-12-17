@@ -43,8 +43,10 @@
 # skips it: the chain's builds then stay kept until the linger runs out, LINGER_S at
 # most. So:
 #   - Each `nix build` runs at most CLIENT_S (default and most 600) s (`timeout -k 5
-#     CLIENT_S`); one that ends by that bound (124, or 137 if it needed the KILL) is
-#     followed at once by the next, which follows the build the scheduler kept for it.
+#     CLIENT_S`); one that ends by that bound (124) is followed at once by the next,
+#     which follows the build the scheduler kept for it. Any other end is the chain's:
+#     a KILL (137) included, since timeout's own (-k) cannot be told from another's,
+#     such as the OOM killer's, which would end every link again.
 #   - Each passes `--timeout RUNNING_S` (default 600), the longest running time expected of
 #     one derivation, and `--max-silent-time SILENT_S` (default 0, none): the worker counts
 #     the build's running time toward both. A build that runs out of either fails the link
@@ -191,7 +193,7 @@ for v in d.values():
     zstd -q -f "$out/client-$n.log" -o "$out/client-$n.log.zst"
     printf '{"client":%d,"start":%s,"end":%s,"exit":%d}\n' "$n" "$start" "$end" "$rc" >> "$out/clients.jsonl"
     [ -z "$stop" ] || break
-    [[ $rc -eq 124 || $rc -eq 137 ]] || break
+    [ "$rc" -eq 124 ] || break
   done
   # The chain is over, however it ended: end its lease on every grpc:// builder, so that
   # the scheduler lets go of the builds it kept for the chain alone. Every builder at
@@ -581,9 +583,12 @@ self_test() {
   check "a client bound over 600 s is refused" ended 2 0
   RELEASE_S=601 run 0 -- x
   check "a release bound over 600 s is refused" ended 2 0
-  # Kills "kill-ends-chain": a client that needed the KILL leaves the build.
-  run 124 137 0 124 -- x
-  check "clients ending 124 or 137 are followed; one ending 0 is the last" ended 0 3
+  run 124 124 0 124 -- x
+  check "clients ending 124 are followed; one ending 0 is the last" ended 0 3
+  # Kills "kill-followed": a link killed (137), by the OOM killer say, followed again,
+  # so that a link killed every time loops until a signal.
+  run 124 137 137 137 0 -- x
+  check "a killed link ends the chain" ended 137 2
   # Kills "wall-budget": any budget of wall time on the chain, which a build frozen long
   # enough runs out (a freeze has no bound). Each link takes 600 s: 20 links, 12000 s.
   run 124 124 124 124 124 124 124 124 124 124 124 124 124 124 124 124 124 124 124 124 0 -- x
