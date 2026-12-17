@@ -441,10 +441,13 @@ pkgs.testers.runNixOSTest {
                 # and its exit cannot be a probe kill, or is an init
                 # container's: kubelet logs no line when it kills a sidecar
                 # for a probe (kuberuntime_container.go), so nothing would
-                # explain its restart.
+                # explain its restart. And when the last stopped one has its
+                # line but too few others do: kubelet logs each line before
+                # its kill, and the follower keeps their order, so an older
+                # one with no line by now was no probe kill.
                 exited = {
                     k: restarts[k]["restartCount"] for k in unexplained
-                    if last(restarts[k]) not in killed.get(k, set()) and (k in inits or not killable(specs[k], restarts[k]))
+                    if last(restarts[k]) in killed.get(k, set()) or k in inits or not killable(specs[k], restarts[k])
                 }
                 if exited:
                     dump()
