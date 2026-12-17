@@ -395,6 +395,9 @@ pkgs.testers.runNixOSTest {
                 t is None or (t.get("reason") != "OOMKilled" and t.get("exitCode") in (0, 137, 143))
             )
         def complete() -> bool:
+            end = machine.shared_dir / "probe-kills.end"
+            if end.exists():
+                raise RequestedAssertionFailed(f"the follower of k3s.service's journal, rollout()'s record of probe kills, ended with status {end.read_text().strip()}")
             status, out = machine.execute(f"kubectl -n farm get deployment {deployment} -o jsonpath='{fields}'", timeout=None)
             f = out.split()
             done = status == 0 and len(f) == 6 and f[0] == f[1] and f[2] == f[3] == f[4] == f[5]
@@ -463,10 +466,11 @@ pkgs.testers.runNixOSTest {
     # kubelet's probe kills, for rollout(): its line for each
     # (kuberuntime_manager.go, "Message for Container of pod"), followed
     # from the journal's start into the shared directory, where the
-    # journal's rotation cannot take them.
+    # journal's rotation cannot take them. Its end, with its status, fails
+    # rollout() at its next look.
     machine.succeed(
-        "{ journalctl -f -n all -o cat -u k3s.service | grep --line-buffered 'failed .* probe, will be restarted' > /tmp/shared/probe-kills; }"
-        + " </dev/null >/dev/null 2>&1 &"
+        "{ r=0; journalctl -f -n all -o cat -u k3s.service | grep --line-buffered 'failed .* probe, will be restarted' > /tmp/shared/probe-kills || r=$?;"
+        + " echo $r > /tmp/shared/probe-kills.new; mv /tmp/shared/probe-kills.new /tmp/shared/probe-kills.end; } </dev/null >/dev/null 2>&1 &"
     )
     # Pods wait in ContainerCreating until these exist.
     wait_succeeds(machine, "kubectl get ns farm")
