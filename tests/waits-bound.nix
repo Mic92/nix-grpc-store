@@ -18,7 +18,8 @@
 #   a script, with no real time passing, and a clock of 6 s must end at a
 #   given look: 8 s of CPU wait in a gap ends it at that look, as does 8 s
 #   right after the clock reads its start; 8 s that falls between a look's
-#   two reads, at the next.
+#   two reads, at the next; a read of the CPU wait that fails changes
+#   nothing.
 # A hang test that its bound does not end is ended by SIGALRM after 300 s
 # of wall time, without terminate_test's line, and the check fails.
 { pkgs }:
@@ -140,10 +141,11 @@ pkgs.runCommand "waits-bound"
       class Script:
           # t: the time; d: the CPU wait so far; look: the gaps so far.
           # gap[k]: s of CPU wait in gap k; split[k]: s of CPU wait right
-          # after the clock reads the time at look k.
-          def __init__(self, gap=None, split=None):
+          # after the clock reads the time at look k; fail: looks whose
+          # read of the CPU wait fails.
+          def __init__(self, gap=None, split=None, fail=()):
               self.t, self.d, self.look = 0.0, 0.0, 0
-              self.gap, self.split = gap or {}, split or {}
+              self.gap, self.split, self.fail = gap or {}, split or {}, fail
 
           def wait(self, timeout):
               self.look += 1
@@ -165,7 +167,7 @@ pkgs.runCommand "waits-bound"
               return t
 
           def waited(self):
-              return self.script.d
+              return None if self.script.look in self.script.fail else self.script.d
 
           def report(self):
               self.fired = self.script.look
@@ -185,6 +187,10 @@ pkgs.runCommand "waits-bound"
       ]:
           fired = fires(**script)
           assert fired == look, f"8 s of CPU wait {name}: the clock ended at look {fired}, not {look}"
+      # 4 s of CPU wait counted at look 1, then a read at look 2 that
+      # fails: it must change nothing.
+      fired, look = fires(gap={1: 4.0}, fail={2}), fires(gap={1: 4.0})
+      assert fired == look, f"a failed read of the CPU wait: the clock ended at look {fired}, not {look}"
     '';
   }
   ''
