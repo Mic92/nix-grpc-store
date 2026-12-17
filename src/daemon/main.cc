@@ -956,10 +956,12 @@ public:
             metrics.event("unexpected_build");
             return {grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here: " + drvName};
         }
-        // Roots a fetched drv, the inputs and the outputs until publish is done.
+        // Roots the drv, the inputs and the outputs until publish is done, the
+        // drv before it is checked: a caller without a session holds nothing.
         // The drv is fetched on it and not on the pool: a pooled nix-daemon that
         // could not open its narinfo cache finds no substituter until it exits.
         auto const roots = local.scoped();
+        roots->addTempRoot(drvPath);
         if (!localStore.isValidPath(drvPath)) {
             try {
                 nixcompat::ensurePath(*roots, drvPath);
