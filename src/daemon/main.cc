@@ -58,8 +58,10 @@
 #include <nix/store/derived-path.hh>
 #include <nix/store/globals.hh>
 #include <nix/store/local-fs-store.hh>
+#include <nix/store/nar-info-disk-cache.hh>
 #include <nix/store/path-info.hh>
 #include <nix/store/path.hh>
+#include <nix/store/sqlite.hh>
 #include <nix/store/store-api.hh>
 #include <nix/store/worker-protocol.hh>
 // Generic definitions for the std::vector serialiser wrappers used by
@@ -1355,6 +1357,22 @@ auto lookupCache() -> std::unique_ptr<nix::AutoDelete>
     return temporary;
 }
 
+// Opens nix's database of substituter lookups now, not at the first
+// lookup: opening it creates files, which a disk with no inode left by then
+// refuses, and nix then fails every lookup of the process. Serving a path
+// from the cache needs no new file once it is open.
+void openLookups()
+{
+    try {
+        nix::NarInfoDiskCache::get(
+            nix::settings.getNarInfoDiskCacheSettings(),
+            {.mode = nix::SQLiteOpenMode::Normal, .useWAL = nix::settings.useSQLiteWAL});
+    } catch (const nix::Error & err) {
+        // Each lookup opens it again.
+        nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "warning"}, {"msg", err.what()}});
+    }
+}
+
 // What the daemon may write, execute, connect to and listen on after startup.
 auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty) -> nixgrpc::sandbox::Policy
 {
@@ -1443,6 +1461,7 @@ try {
     // Required before nix::openStore() in the native RPC handlers.
     nix::initLibStore();
     auto const lookups = lookupCache();
+    openLookups();
 
     const std::span args(argv, static_cast<size_t>(argc));
     auto options = nixgrpc::parseOptions({args.begin(), args.end()});

@@ -909,8 +909,12 @@ impl Drop for LowDisk {
 }
 
 /// Worker2's store takes no new file while it has bytes to spare, so the
-/// free space that `minFree` looks at does not show it.
+/// free space that `minFree` looks at does not show it. Nor does the
+/// directory of its substituter lookups, which shares the store's disk where
+/// the store is not a tmpfs.
 struct NoInodes(String);
+
+const LOOKUPS: &str = "/var/cache/nix-grpc-daemon/nix";
 
 impl NoInodes {
     fn new() -> Self {
@@ -920,14 +924,18 @@ impl NoInodes {
         let opts = format!("remount,nr_inodes={used}");
         succeed(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"]);
         let guard = NoInodes(total);
-        let out = fail(WORKER2, &["touch", "/nix/.rw-store/probe"]);
-        assert!(out.contains("No space left on device"), "{out}");
+        succeed(WORKER2, &["mount", "-t", "tmpfs", "-o", "nr_inodes=1", "nolookups", LOOKUPS]);
+        for probe in ["/nix/.rw-store/probe".to_string(), format!("{LOOKUPS}/probe")] {
+            let out = fail(WORKER2, &["touch", &probe]);
+            assert!(out.contains("No space left on device"), "{out}");
+        }
         guard
     }
 }
 
 impl Drop for NoInodes {
     fn drop(&mut self) {
+        run_t(WORKER2, &["umount", "-l", LOOKUPS], 60);
         let opts = format!("remount,nr_inodes={}", self.0);
         run_t(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"], 60);
     }
@@ -1064,11 +1072,16 @@ fn an_input_its_worker_has_no_disk_for_is_not_rebuilt() {
 /// A worker without room for an upload answers that it is unavailable, which
 /// the client retries: behind the balancer the next try can reach a worker
 /// that has room. A client that names the worker gives up when its
-/// `restart-grace` is spent.
+/// `restart-grace` is spent. A path only the cache has it still serves, which
+/// needs no new file, also when it has looked nothing up since it started.
 #[test]
 fn an_upload_its_worker_has_no_disk_for_is_retried() {
+    succeed(WORKER2, &["systemctl", "restart", UNIT]);
     farm_ready();
     let drv = instantiate("input", "nodiskup", &[]);
+    let src = "head -c 64 /dev/urandom > /tmp/nodiskfetch && nix store add-file /tmp/nodiskfetch";
+    let src = succeed(CLIENT, &["sh", "-c", src]).trim().to_string();
+    succeed(CLIENT, &["nix", "copy", "--to", &direct(WORKER1), &src]);
     let store = format!("{}&restart-grace=1", direct(WORKER2));
     let _lack = NoInodes::new();
     let o = run_t(CLIENT, &["nix", "copy", "--to", &store, &drv], 60);
@@ -1077,6 +1090,10 @@ fn an_upload_its_worker_has_no_disk_for_is_retried() {
         o.code != 0 && out.contains("out of space: ") && out.contains(", retrying"),
         "{out}"
     );
+    let dump = r#"nix store dump-path --store "$1" "$2" > /dev/null"#;
+    let o = run_t(CLIENT, &["sh", "-c", dump, "sh", &store, &src], 60);
+    assert_eq!(o.code, 0, "{}", o.combined());
+    fail(WORKER2, &["test", "-e", &src]);
 }
 
 /// The balancer sends a request to the worker in its `x-nix-worker` header,
