@@ -423,7 +423,13 @@ pkgs.testers.runNixOSTest {
         return json.loads((machine.shared_dir / "listing.json").read_text())["items"] if status == 0 else None
     def probe_kills() -> dict[tuple[str, str], set[str]]:
         # The containers kubelet killed for a probe, by ID, per (pod,
-        # container), from its lines in probe-kills (below).
+        # container), from its lines in probe-kills (below). Fails once
+        # the follower that writes them has ended.
+        end = machine.shared_dir / "probe-kills.end"
+        if end.exists():
+            err = machine.shared_dir / "probe-kills.err"
+            said = err.read_text().strip() if err.exists() else ""
+            raise RequestedAssertionFailed(f"the follower of k3s.service's journal, rollout()'s record of probe kills, ended with status {end.read_text().strip()}: {said!r}")
         kills = machine.shared_dir / "probe-kills"
         killed: dict[tuple[str, str], set[str]] = {}
         for line in (kills.read_text() if kills.exists() else "").splitlines():
@@ -461,9 +467,8 @@ pkgs.testers.runNixOSTest {
                 t is None or (t.get("reason") != "OOMKilled" and t.get("exitCode") in (0, 137, 143))
             )
         def complete() -> bool:
-            end = machine.shared_dir / "probe-kills.end"
-            if end.exists():
-                raise RequestedAssertionFailed(f"the follower of k3s.service's journal, rollout()'s record of probe kills, ended with status {end.read_text().strip()}")
+            # Its first look: the record's follower has not ended.
+            probe_kills()
             status, out = machine.execute(f"kubectl -n farm get deployment {deployment} -o jsonpath='{fields}'", timeout=None)
             f = out.split()
             done = status == 0 and len(f) == 6 and f[0] == f[1] and f[2] == f[3] == f[4] == f[5]
@@ -535,9 +540,10 @@ pkgs.testers.runNixOSTest {
     # its kills only; probe_kills() picks the probe kills by their
     # wording), followed from the journal's start into the shared
     # directory, where the journal's rotation cannot take them. Its end,
-    # with its status, fails rollout() at its next look.
+    # with its status and what journalctl and grep said, fails rollout()
+    # at its next look.
     machine.succeed(
-        "{ r=0; journalctl -f -n all -o cat -u k3s.service | grep --line-buffered 'Message for Container of pod' > /tmp/shared/probe-kills || r=$?;"
+        "{ r=0; journalctl -f -n all -o cat -u k3s.service 2>> /tmp/shared/probe-kills.err | grep --line-buffered 'Message for Container of pod' > /tmp/shared/probe-kills 2>> /tmp/shared/probe-kills.err || r=$?;"
         + " echo $r > /tmp/shared/probe-kills.new; mv /tmp/shared/probe-kills.new /tmp/shared/probe-kills.end; } </dev/null >/dev/null 2>&1 &"
     )
     # Pods wait in ContainerCreating until these exist.
@@ -555,7 +561,7 @@ pkgs.testers.runNixOSTest {
         kills = machine.shared_dir / "probe-kills"
         wait_until(
             "kubelet's line for the probe kill of probe-control",
-            lambda: kills.exists() and "probe-control-" in kills.read_text(),
+            lambda: probe_kills() is not None and kills.exists() and "probe-control-" in kills.read_text(),
         )
         parsed = [k for k in probe_kills() if k[0].startswith("probe-control-")]
         assert parsed, f"rollout() does not parse kubelet's line: {kills.read_text()}"
