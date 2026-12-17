@@ -365,6 +365,23 @@ void aRepeatedHoldMakesNoNewFile(const Fixture & fixture)
     assert(files() == before);
 }
 
+// An ended session's directory is moved to a name of this pid; one an earlier
+// run with the same pid left there is passed over, and the session still ends.
+void aMovedAwayNameInUseIsPassedOver(const Fixture & fixture)
+{
+    auto const now = SessionRoots::Clock::now();
+    auto const path = fixture.add("reused-pid");
+    auto const dir = fixture.dir / "reused-pid";
+    SessionRoots roots(fixture.open(), dir, ttl, SessionRoots::defaultCap, now);
+    roots.hold("session", {path}, now);
+    auto const name = nix::hashString(nix::HashAlgorithm::SHA256, "session").to_string(nix::HashFormat::Nix32, false);
+    std::filesystem::create_directories(dir / ("." + name + "." + std::to_string(::getpid()) + ".0") / "left");
+    assert(roots.expire(now + ttl) == 1);
+    assert(!std::filesystem::exists(dir / name));
+    fixture.collect();
+    assert(!fixture.kept(path));
+}
+
 // However often the daemon restarts, a session ends one ttl after its last hold.
 void aSessionsAgeSurvivesRestarts(const Fixture & fixture)
 {
@@ -406,6 +423,7 @@ auto run() -> int
     aSessionWhoseHoldIsUnderWayStays(fixture);
     aMissingStateDirectoryFailsOnlyHolds(fixture);
     aRepeatedHoldMakesNoNewFile(fixture);
+    aMovedAwayNameInUseIsPassedOver(fixture);
     return EXIT_SUCCESS;
 }
 

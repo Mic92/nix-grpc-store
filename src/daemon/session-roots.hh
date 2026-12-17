@@ -363,9 +363,17 @@ private:
     // is forgotten here and tried again at the next start.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void remove(const std::string & name)
     {
-        auto doomed = dir_ / ("." + name + "." + std::to_string(::getpid()) + "." + std::to_string(doomedCount_++));
+        std::filesystem::path doomed;
         std::error_code error;
-        std::filesystem::rename(dir_ / name, doomed, error);
+        // Past a name an earlier run with this pid left (a reused pid).
+        for (;;) {
+            doomed = dir_ / ("." + name + "." + std::to_string(::getpid()) + "." + std::to_string(doomedCount_++));
+            std::filesystem::rename(dir_ / name, doomed, error);
+            if (error != std::errc::directory_not_empty && error != std::errc::file_exists
+                && error != std::errc::is_a_directory) {
+                break;
+            }
+        }
         if (error == std::errc::no_such_file_or_directory) {
             return;
         }
