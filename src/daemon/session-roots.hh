@@ -127,7 +127,11 @@ public:
                     doomed_.push_back(entry.path());
                     continue;
                 }
-                auto const age = std::clamp<WallClock::duration>(wallNow - entry.last_write_time(), {}, ttl_);
+                // Gone or unreadable (a dangling symlink): expired.
+                std::error_code error;
+                auto const mtime = std::filesystem::last_write_time(entry.path(), error);
+                auto const age = error ? WallClock::duration(ttl_)
+                                       : std::clamp<WallClock::duration>(wallNow - mtime, {}, ttl_);
                 held_.emplace(std::move(name), Held{.last = now - std::chrono::duration_cast<Clock::duration>(age)});
             }
             expireLocked(now);
