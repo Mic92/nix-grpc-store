@@ -78,6 +78,7 @@
 #include <nix/util/util.hh>
 
 #include "build-log.hh"
+#include "client/retry.hh"
 #include "acl.hh"
 #include "auth.hh"
 #include "backend.hh"
@@ -147,7 +148,7 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
     // The answer for this node's full disk: another worker may have room.
     static auto noSpace(std::string_view what) -> grpc::Status
     {
-        return {grpc::StatusCode::UNAVAILABLE, "out of space: " + std::string(what)};
+        return {grpc::StatusCode::UNAVAILABLE, std::string(nixgrpc::outOfSpace) + std::string(what)};
     }
 
     // Publishing makes our paths everyone's. Without it the client may not rely on them.

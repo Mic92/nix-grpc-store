@@ -323,37 +323,24 @@ public:
     [[nodiscard]] auto restartGrace() const -> std::chrono::seconds {
       return std::chrono::seconds(config->restartGrace.get());
     }
-    // connect-timeout until the service first answers, restart-grace after: a
-    // worker restart behind the balancer is expected, being offline is not.
     [[nodiscard]] auto retryBudget() const -> std::chrono::milliseconds {
-      return everConnected ? restartGrace() : std::chrono::seconds(config->connectTimeout.get());
+      return nixgrpc::retryBudget(everConnected, std::chrono::seconds(config->connectTimeout.get()), restartGrace());
     }
     static constexpr int minReconnectBackoffMs = 2000;
     template<typename F>
     void retrying(const char * what, const F & attempt) {
-      // From the first failure, not the call's start: a long upload cut
-      // off late still gets the whole budget.
-      std::optional<nixgrpc::Backoff> backoff;
-      for (;;) {
-        auto const status = attempt();
-        checkInterrupt();
-        if (status.ok()) {
-          everConnected = true;
-        }
-        if (!nixgrpc::goneAway(status)) {
-          checkStatus(status, what);
-          return;
-        }
-        if (!backoff) {
-          backoff.emplace(retryBudget());
-        }
-        if (backoff->exhausted()) {
-          checkStatus(status, what);
-          return;
-        }
-        printError("%s: %s, retrying", config->authority.to_string(), firstLine(status.error_message()));
-        std::this_thread::sleep_for(backoff->next());
-      }
+      auto const last = nixgrpc::retryWhileGone(
+          everConnected, std::chrono::seconds(config->connectTimeout.get()), restartGrace(),
+          [&] -> grpc::Status {
+            auto status = attempt();
+            checkInterrupt();
+            return status;
+          },
+          [&](const grpc::Status & failed, std::chrono::milliseconds wait) -> void {
+            printError("%s: %s, retrying", config->authority.to_string(), firstLine(failed.error_message()));
+            std::this_thread::sleep_for(wait);
+          });
+      checkStatus(last, what);
     }
 
     auto isTrustedClient() -> std::optional<TrustedFlag> override;

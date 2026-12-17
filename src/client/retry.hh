@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <optional>
@@ -71,6 +72,18 @@ inline auto goneAway(const grpc::Status & status) -> bool
     }
 }
 
+// How a worker whose disk is full begins its UNAVAILABLE answer.
+inline constexpr std::string_view outOfSpace = "out of space: ";
+
+// The service answered the call. A worker whose disk is full answers
+// UNAVAILABLE "out of space: ...": the service is there, and a retry
+// through the balancer may reach a worker with room.
+inline auto serviceAnswered(const grpc::Status & status) -> bool
+{
+    return status.ok()
+           || (status.error_code() == grpc::StatusCode::UNAVAILABLE && status.error_message().starts_with(outOfSpace));
+}
+
 // The connection died under an open stream. Only callers that know what the
 // stream already delivered can retry this safely.
 inline auto streamBroken(const grpc::Status & status) -> bool
@@ -101,6 +114,47 @@ private:
     std::chrono::steady_clock::time_point deadline;
     unsigned retry = 1;
 };
+
+// connect-timeout until the service first answered, restart-grace after: a
+// worker restart behind the balancer is expected, being offline is not.
+inline auto retryBudget(bool answered, std::chrono::milliseconds connectTimeout, std::chrono::milliseconds restartGrace)
+    -> std::chrono::milliseconds
+{
+    return answered ? restartGrace : connectTimeout;
+}
+
+// Calls `attempt` again while it fails with goneAway() and returns the last
+// status. `answered` says whether the service has answered one of the
+// store's calls (serviceAnswered()), and picks the budget by retryBudget().
+// The budget runs from the first failure, not the call's start: a long
+// upload cut off late still gets all of it. `pause(status, wait)` waits
+// before each retry.
+template<typename Attempt, typename Pause>
+auto retryWhileGone(
+    std::atomic<bool> & answered,
+    std::chrono::milliseconds connectTimeout,
+    std::chrono::milliseconds restartGrace,
+    const Attempt & attempt,
+    const Pause & pause) -> grpc::Status
+{
+    std::optional<Backoff> backoff;
+    for (;;) {
+        auto const status = attempt();
+        if (serviceAnswered(status)) {
+            answered = true;
+        }
+        if (!goneAway(status)) {
+            return status;
+        }
+        if (!backoff) {
+            backoff.emplace(retryBudget(answered, connectTimeout, restartGrace));
+        }
+        if (backoff->exhausted()) {
+            return status;
+        }
+        pause(status, backoff->next());
+    }
+}
 
 struct RetryPolicy
 {
