@@ -7,11 +7,15 @@
 # The driver's own timer counts wall time, which a test spends without
 # running while its builder is stopped (frozen). Here a clock ticks every
 # 0.05 s, and a tick that comes more than 0.1 s after the last counts 0.1 s,
-# plus the time the clock waited for a CPU, which a stopped thread does not:
-# each stop adds at most 0.1 s to the count. Time the test is not stopped
-# but starved of CPU counts in full where its wait can be read, and at most
-# 0.1 s a gap where it cannot: the bound may come late, never early. At the
-# bound the test fails with where its script is.
+# plus the time the clock waited for a CPU, which a stopped thread does not.
+# A stop adds at most 0.2 s to the count: 0.1 s in its gap, and 0.1 s in
+# the next when the clock waits for a CPU between the two reads that end
+# the stop. Time the test is not stopped but starved of CPU counts in full
+# where its wait can be read. While reads of it fail, a gap counts at most
+# 0.1 s beyond wait read before, and the next read that works adds the
+# wait since the last that did, less what those gaps counted and 0.1 s:
+# the bound may come late, never early. At the bound the test fails with
+# where its script is.
 ''
   import shlex
   import signal
@@ -29,7 +33,7 @@
       # most: what one gap between looks may add beyond the time the clock
       # waited for a CPU; twice the tick, so a look
       # that is merely late still counts in full while a stop of any length
-      # counts 0.1 s.
+      # counts 0.1 s in its gap.
       tick = 0.05
       most = 2 * tick
 
@@ -57,20 +61,31 @@
           # wait is read first: one between the two reads comes before the
           # clock starts, not in its first gap.
           ran, waited, last, owed = 0.0, self.waited(), self.now(), 0.0
+          lost = None
           while ran < self.interval:
               if self.finished.wait(self.tick):
                   return
               now, w = self.now(), self.waited()
-              # Owed is only a wait read at both ends of a gap. Across a
-              # read that fails, the wait is unknown, so those gaps count
-              # as a stop would, and the next read only starts a new
-              # count: the wait they held was in gaps already counted, and
-              # owing it would let a later stop count it again.
-              if w is not None and waited is not None:
+              # Owed is only a wait read at both ends of a gap. While reads
+              # fail, gaps count as a stop would, and lost sums what they
+              # counted. The next read that works gives the wait since the
+              # last that did only in total: what those gaps and this one
+              # counted is taken off it, as is 0.1 s, since a wait between
+              # this look's two reads is in the next gap, which may count
+              # up to 0.1 s of it again. The rest counts at once; owed, it
+              # would count only as later gaps grow long.
+              if w is not None and waited is not None and lost is None:
                   owed += w - waited
-              ran += min(now - last, self.most + owed)
+              step = min(now - last, self.most + owed)
+              ran += step
               owed -= min(owed, max(0.0, now - last - self.tick))
-              last, waited = now, w
+              last = now
+              if w is None:
+                  lost = (lost or 0.0) + step
+                  continue
+              if waited is not None and lost is not None:
+                  ran += max(0.0, w - waited - lost - step - self.most)
+              waited, lost = w, None
           # The finally ends the test however the report goes;
           # log_test_error keeps the report itself free of log.error's
           # sys.exit.
@@ -84,7 +99,7 @@
           code = driver.tests.splitlines()
           at = [f"  {code[f.lineno - 1].strip()}" for f in traceback.extract_stack(main) if f.filename == "<string>" and f.lineno] if main else []
           log.log_test_error(
-              f"the test ran {self.interval:.0f} s, its globalTimeout (a freeze counts at most {self.most} s),"
+              f"the test ran {self.interval:.0f} s, its globalTimeout (a freeze counts at most {2 * self.most} s),"
               + " and did not finish; its script is at:\n" + ("\n".join(at) or "  (no frame of the script)")
           )
 

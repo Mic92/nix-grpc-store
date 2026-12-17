@@ -14,11 +14,12 @@
 #   a script, with no real time passing, and a clock of 6 s must end at a
 #   given look: 8 s of CPU wait in a gap ends it at that look, as does 8 s
 #   right after the clock reads its start; 8 s that falls between a look's
-#   two reads, at the next; a read of the CPU wait that fails changes
-#   nothing, nor does CPU wait in gaps whose reads fail when a stop
-#   follows; 16 gaps of 0.5 s, 0.45 s of each waiting for a CPU (starved,
-#   not stopped), end it at look 12, where looks counted at 0.1 s each
-#   would stay under 6 s; and the real kernel's CPU wait reads as a number.
+#   two reads, at the next, as does 8 s in a gap whose read fails; a read
+#   of the CPU wait that fails changes nothing, nor does CPU wait in gaps
+#   whose reads fail when a stop follows; 16 gaps of 0.5 s, 0.45 s of each
+#   waiting for a CPU (starved, not stopped), end it at look 12, where
+#   looks counted at 0.1 s each would stay under 6 s; and the real
+#   kernel's CPU wait reads as a number.
 # A hang test that its bound does not end is ended by SIGALRM after 300 s
 # of wall time, without terminate_test's line, and the check fails.
 { pkgs }:
@@ -118,6 +119,7 @@ pkgs.runCommand "waits-bound"
           ("8 s in a gap", {"gap": {1: 8.0}}, 1),
           ("8 s right after the clock reads its start", {"split": {0: 8.0}}, 1),
           ("8 s between a look's two reads", {"split": {2: 8.0}}, 3),
+          ("8 s in a gap whose read fails", {"gap": {1: 8.0}, "fail": {1}}, 2),
       ]:
           fired = fires(**script)
           assert fired == look, f"CPU wait of {name}: the clock ended at look {fired}, not {look}"
@@ -140,7 +142,7 @@ pkgs.runCommand "waits-bound"
   }
   ''
     set -x # each check names itself, so a miss says what it missed
-    grep -F "the test ran 20 s, its globalTimeout (a freeze counts at most 0.1 s), and did not finish" $hang/testBuildFailure.log
+    grep -F "the test ran 20 s, its globalTimeout (a freeze counts at most 0.2 s), and did not finish" $hang/testBuildFailure.log
     grep -F 'wait_until("an event that never comes", lambda: False)' $hang/testBuildFailure.log
     grep -F "timeout reached; test terminating" $hang/testBuildFailure.log
     grep -F "timeout reached; test terminating" $hangReport/testBuildFailure.log
