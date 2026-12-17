@@ -1327,8 +1327,9 @@ auto lookupCache() -> std::unique_ptr<nix::AutoDelete>
 // a run that picks it again. Only a run by hand has no STATE_DIRECTORY (both
 // modules set it), so a start does not look under every base. Without a
 // writable one the first is used, and holds fail until it is writable: a
-// daemon that holds nothing still starts. A STATE_DIRECTORY that is not
-// absolute is refused, holding or not: only a hand-set one can be, by mistake.
+// daemon that holds nothing still starts. A STATE_DIRECTORY, or an XDG
+// state directory (NIX_STATE_HOME, XDG_STATE_HOME, HOME), that is not absolute
+// is refused, holding or not: only a hand-set one can be, by mistake.
 // The directory is spelled as SessionRoots spells it (normalOf): creating it,
 // the check, the sandbox and the links name one directory, also past a '..'
 // after a symlink.
@@ -1343,10 +1344,19 @@ auto sessionsDir() -> std::filesystem::path
             throw nix::Error("STATE_DIRECTORY '%s' is not an absolute path", *kept);
         }
     } else {
+        std::optional<std::filesystem::path> xdg;
         try {
-            bases.push_back(nix::getStateDir() / "nix-grpc-daemon");
+            xdg = nix::getStateDir() / "nix-grpc-daemon";
         } catch (nix::Error & err) {
             nix::warn("no XDG state directory: %s", err.what());
+        }
+        if (xdg && !xdg->is_absolute()) {
+            throw nix::Error(
+                "the XDG state directory '%s' (NIX_STATE_HOME, XDG_STATE_HOME or HOME) is not an absolute path",
+                xdg->string());
+        }
+        if (xdg) {
+            bases.push_back(std::move(*xdg));
         }
         bases.emplace_back("/var/lib/nix-grpc-daemon");
     }
