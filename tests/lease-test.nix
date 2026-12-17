@@ -385,11 +385,10 @@ in
 
         # Links that run until the test ends them (CLIENT_S at its most, a
         # product input), builds with no time limit (RUNNING_S=0, Nix's
-        # `--timeout 0`), a budget for following that no run reaches
-        # (QUEUE_S, a day), and a release asked for as long as
+        # `--timeout 0`), and a release asked for as long as
         # build-client.sh allows (RELEASE_S at its most, 600): none decides
         # an outcome.
-        unbounded = "--setenv=QUEUE_S=86400 --setenv=RUNNING_S=0 --setenv=RELEASE_S=600"
+        unbounded = "--setenv=RUNNING_S=0 --setenv=RELEASE_S=600"
 
         with subtest("(A) a gap while the chain's build waits in the scheduler's own queue"):
             root_build("blocker")
@@ -531,9 +530,9 @@ in
             client.succeed(
                 "systemd-run --unit=chain --uid=alice --setenv=HOME=/home/alice"
                 " --setenv=PATH=/etc/tt/gap:/run/current-system/sw/bin"
-                # links the test ends, no build timeout, a budget no run
-                # reaches: see the queue scenario's `unbounded`
-                " --setenv=CLIENT_S=600 --setenv=QUEUE_S=86400 --setenv=RUNNING_S=0 --setenv=RELEASE_S=600"
+                # links the test ends, no build timeout: see the queue
+                # scenario's `unbounded`
+                " --setenv=CLIENT_S=600 --setenv=RUNNING_S=0 --setenv=RELEASE_S=600"
                 f" bash /etc/tt/build-client.sh {chain} {drv}"
             )
             wait_succeeds(hub, "journalctl -u tribuchet-hub | grep 'queueing build' | grep -q tt-chain", clients=[(client, "chain")])

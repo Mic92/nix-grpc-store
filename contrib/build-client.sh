@@ -3,11 +3,12 @@
 # whose workers run the CPU arbiter. It applies the same rules to every build; nothing
 # about a build changes them.
 #
-# Why: the CPU arbiter may freeze any build, for at most 10 s of any 30 s (Tribuchet's
-# crates/tribuchet/src/worker/arbiter/bound.rs). The worker counts a build's running time
+# Why: the CPU arbiter may freeze any build, with no bound on how long (Tribuchet's
+# crates/tribuchet/src/worker/arbiter.rs). The worker counts a build's running time
 # alone, not the time it waits or is frozen, toward the build's `timeout` and
 # `max-silent-time`, which reach it from each `nix build` (the hub's Nix, patched, leaves them
-# to `tribuchet attach`). A client that counts wall time spends a freeze.
+# to `tribuchet attach`). A client that counts wall time spends a freeze, so the chain
+# counts none: it ends when its build does, or on a stop.
 #
 # Between one `nix build` of the chain and the next, a build has no client. The farm's
 # path is: this machine's nix-daemon, its build hook's grpc:// store (nix-grpc-store),
@@ -46,12 +47,9 @@
 #     followed at once by the next, which follows the build the scheduler kept for it.
 #   - Each passes `--timeout RUNNING_S` (default 600), the longest running time expected of
 #     one derivation, and `--max-silent-time SILENT_S` (default 0, none): the worker counts
-#     the build's running time toward both. So RUNNING_S is both each derivation's timeout
-#     and the chain's budget for one derivation.
-#   - Another client follows while the wall time since the first is under QUEUE_S (default
-#     600, hub queueing allowed for) + 8/5 RUNNING_S + 17: a build frozen at most 10.5 s of
-#     any 30 s (10 s, and the sample and thaw after it) runs RUNNING_S within
-#     (RUNNING_S + 10.5) / 0.65 s of wall time.
+#     the build's running time toward both. A build that runs out of either fails the link
+#     following it, which ends the chain; a build still queued is followed, as one `nix
+#     build` would wait for it, until it runs or the chain is stopped.
 #   - Options are not passed through: every argument after OUTDIR is an installable, and
 #     a NIX_CONFIG that sets max-silent-time or timeout is refused. Never --option
 #     builders; --max-jobs 0 (remote only); --keep-going.
@@ -113,11 +111,11 @@ main() {
   if [[ ${NIX_CONFIG:-} =~ (^|$'\n')[[:space:]]*(max-silent-time|timeout)[[:space:]]*= ]]; then
     die "NIX_CONFIG sets max-silent-time or timeout; set SILENT_S or RUNNING_S instead"
   fi
-  local queue=${QUEUE_S:-600} running=${RUNNING_S:-600} silent=${SILENT_S:-0}
+  local running=${RUNNING_S:-600} silent=${SILENT_S:-0}
   local client=${CLIENT_S:-600} linger=${LINGER_S:-600} release_s=${RELEASE_S:-30}
-  [[ $queue =~ ^[0-9]+$ && $running =~ ^[0-9]+$ && $silent =~ ^[0-9]+$ && $client =~ ^[0-9]+$ && $linger =~ ^[0-9]+$ &&
+  [[ $running =~ ^[0-9]+$ && $silent =~ ^[0-9]+$ && $client =~ ^[0-9]+$ && $linger =~ ^[0-9]+$ &&
      $release_s =~ ^[0-9]+$ ]] ||
-    die "QUEUE_S, RUNNING_S, SILENT_S, CLIENT_S, LINGER_S and RELEASE_S are seconds"
+    die "RUNNING_S, SILENT_S, CLIENT_S, LINGER_S and RELEASE_S are seconds"
   if [ "$client" -lt 1 ] || [ "$client" -gt 600 ]; then
     die "CLIENT_S=$client: a client runs 1 to 600 s"
   fi
@@ -151,7 +149,7 @@ for v in d.values():
   printf '%s\n' "$lease" > "$out/lease"
   leased="${NIX_CONFIG:+$NIX_CONFIG$nl}grpc-lease = $lease"
   : > "$out/clients.jsonl"
-  local t0 rc start end n child='' stop='' cut='' phase=links releasing=() p
+  local rc start end n child='' stop='' cut='' phase=links releasing=() p
   # The first signal stops the chain: it ends the running link at once (the link runs
   # in the background so that the trap is not held until it ends), and one not yet
   # started as soon as it starts. Any signal after it, or during the release, ends the
@@ -170,7 +168,6 @@ for v in d.values():
   trap 'signalled 130' INT
   trap 'signalled 143' TERM
   trap 'signalled 129' HUP
-  t0=$(now_s)
   for ((n = 1; ; n++)); do
     start=$(now_s)
     # Its records exist even if a stop ends it before it opens them.
@@ -195,7 +192,6 @@ for v in d.values():
     printf '{"client":%d,"start":%s,"end":%s,"exit":%d}\n' "$n" "$start" "$end" "$rc" >> "$out/clients.jsonl"
     [ -z "$stop" ] || break
     [[ $rc -eq 124 || $rc -eq 137 ]] || break
-    [ $(( end - t0 )) -lt $(( queue + running * 8 / 5 + 17 )) ] || break
   done
   # The chain is over, however it ended: end its lease on every grpc:// builder, so that
   # the scheduler lets go of the builds it kept for the chain alone. Every builder at
@@ -266,8 +262,8 @@ print(json.dumps({"lease": lease,
                   "interrupted": cut == "1", "stores": stores}, separators=(",", ":")))
 PY
 )
-  printf '{"exit":%d,"clients":%d,"queue_s":%d,"running_s":%d,"silent_s":%d,"client_s":%d,"linger_s":%d,"release":%s,"ended":"%s"}\n' \
-    "$rc" "$n" "$queue" "$running" "$silent" "$client" "$linger" "${release:-null}" "$(date -u +%FT%TZ)" > "$out/status.json"
+  printf '{"exit":%d,"clients":%d,"running_s":%d,"silent_s":%d,"client_s":%d,"linger_s":%d,"release":%s,"ended":"%s"}\n' \
+    "$rc" "$n" "$running" "$silent" "$client" "$linger" "${release:-null}" "$(date -u +%FT%TZ)" > "$out/status.json"
   {
     printf '['
     local first=1 pirc
@@ -477,7 +473,7 @@ self_test() {
   # Kills "no-lease" (links without one: nothing to release, and an id-less linger),
   # "lease-per-link" (each link its own: a lease the next link does not renew) and
   # "lease-on-argv" (an id every user's `ps` shows).
-  QUEUE_S=0 RUNNING_S=3000 run 124 124 0 -- x
+  run 124 124 0 -- x
   check "every link carries the chain's one lease, a UUID recorded in OUTDIR, in NIX_CONFIG, not its arguments" one_lease
   # Kills "config-replaced": the caller's own NIX_CONFIG dropped for the lease.
   NIX_CONFIG='substituters = ' run 0 -- x
@@ -493,8 +489,8 @@ self_test() {
   # Kills "no-release": a chain that ends leaves its builds kept for 600 s.
   run 0 -- x
   check "a chain that ends on its own releases its lease" released "grpc://fake:1?insecure=1"
-  QUEUE_S=0 RUNNING_S=600 run 124 124 0 -- x
-  check "and so does one stopped on its budget" released "grpc://fake:1?insecure=1"
+  run 124 1 -- x
+  check "and so does one whose build failed" released "grpc://fake:1?insecure=1"
   next builders $'@'"$T/machines"
   printf '%s\n' "grpc://a:1?insecure=1 x86_64-linux - 4" "ssh-ng://b x86_64-linux" "# grpc://commented" > "$T/machines"
   printf '%s\n' "grpc://c:1 x86_64-linux;grpc://a:1?insecure=1" >> "$T/machines"
@@ -562,8 +558,8 @@ self_test() {
   # Kills "no-stop-check": a stop that comes between one link's end and the next one's
   # start, before the script knows the next link to end, lets that link run its whole
   # course. The first link ends 124, so a second follows; the
-  # clock's 4th reading, the second link's start, holds until the stop has come.
-  next exits 124; next pause.4 1; next block.2 infinity
+  # clock's 3rd reading, the second link's start, holds until the stop has come.
+  next exits 124; next pause.3 1; next block.2 infinity
   stopped TERM pause x
   check "a stop between links ends the next link as it starts, and releases" \
     test "$RC$(status 's["clients"]')$(status 's["release"]["acknowledged"]')" = 1432True
@@ -586,13 +582,12 @@ self_test() {
   RELEASE_S=601 run 0 -- x
   check "a release bound over 600 s is refused" ended 2 0
   # Kills "kill-ends-chain": a client that needed the KILL leaves the build.
-  QUEUE_S=0 RUNNING_S=3000 run 124 137 0 124 -- x
+  run 124 137 0 124 -- x
   check "clients ending 124 or 137 are followed; one ending 0 is the last" ended 0 3
-  # Kills "no-stretch": the chain's budget as QUEUE_S + RUNNING_S of wall time (1000 s),
-  # which a build frozen a third of the time would run out: 400 + 960 + 17 = 1377 s, and
-  # each link takes 600.
-  QUEUE_S=400 RUNNING_S=600 run 124 124 124 124 124 124 -- x
-  check "the chain allows a build its running time stretched by its freezes" ended 124 3
+  # Kills "wall-budget": any budget of wall time on the chain, which a build frozen long
+  # enough runs out (a freeze has no bound). Each link takes 600 s: 20 links, 12000 s.
+  run 124 124 124 124 124 124 124 124 124 124 124 124 124 124 124 124 124 124 124 124 0 -- x
+  check "the chain follows its build however long it is frozen or queued" ended 0 21
 
   echo "self-test: $fails failed (records in $T)"
   [ "$fails" -eq 0 ]
