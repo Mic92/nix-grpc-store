@@ -413,14 +413,32 @@ pkgs.testers.runNixOSTest {
                 if c["restartCount"] > 0
             }
             if restarts:
+                # The containers kubelet killed for a probe, by ID. Each
+                # restart leaves one stopped container, so the restarts are
+                # all kills once as many of the stopped ones have a line,
+                # the last stopped one among them; a running one may have
+                # its line already, before it stops.
                 kills = machine.shared_dir / "probe-kills"
-                probed: dict[tuple[str, str], int] = {}
+                killed: dict[tuple[str, str], set[str]] = {}
                 for line in (kills.read_text() if kills.exists() else "").splitlines():
-                    m = re.search(r'containerName="([^"]*)".* pod="farm/([^"]*)" containerMessage="Container [^"]* failed (liveness|startup) probe', line)
+                    m = re.search(r'containerName="([^"]*)" containerStatusID=\{"Type":"[^"]*","ID":"([^"]*)"\} pod="farm/([^"]*)" containerMessage="Container [^"]* failed (liveness|startup) probe', line)
                     if m:
-                        probed[(m[2], m[1])] = probed.get((m[2], m[1]), 0) + 1
-                unexplained = [k for k, c in restarts.items() if c["restartCount"] > probed.get(k, 0)]
-                exited = {k: restarts[k]["restartCount"] for k in unexplained if not killable(specs[k], restarts[k])}
+                        killed.setdefault((m[3], m[1]), set()).add(m[2])
+                def cid(c) -> str:
+                    return (c.get("containerID") or "").partition("://")[2]
+                def last(c) -> str:
+                    return cid((c.get("lastState") or {}).get("terminated") or {})
+                unexplained = [
+                    k for k, c in restarts.items()
+                    if last(c) not in killed.get(k, set())
+                    or len(killed.get(k, set()) - ({cid(c)} if "running" in c.get("state", {}) else set())) < c["restartCount"]
+                ]
+                # Fails at once when the last stopped container has no line
+                # and its exit cannot be a probe kill.
+                exited = {
+                    k: restarts[k]["restartCount"] for k in unexplained
+                    if last(restarts[k]) not in killed.get(k, set()) and not killable(specs[k], restarts[k])
+                }
                 if exited:
                     dump()
                     raise RequestedAssertionFailed(f"a container of deployment {deployment} exited before it rolled out: restarts {exited}")
