@@ -9,8 +9,9 @@
 # 0.05 s, and a tick that comes more than 0.1 s after the last counts 0.1 s,
 # plus the time the clock waited for a CPU, which a stopped thread does not:
 # each stop adds at most 0.1 s to the count. Time the test is not stopped
-# but starved of CPU counts in full. At the bound the test fails with where
-# its script is.
+# but starved of CPU counts in full where its wait can be read, and at most
+# 0.1 s a gap where it cannot: the bound may come late, never early. At the
+# bound the test fails with where its script is.
 ''
   import shlex
   import signal
@@ -60,13 +61,16 @@
               if self.finished.wait(self.tick):
                   return
               now, w = self.now(), self.waited()
-              # A wait that cannot be read is not a wait of 0: it adds
-              # nothing, and the next read counts from the last that could.
+              # Owed is only a wait read at both ends of a gap. Across a
+              # read that fails, the wait is unknown, so those gaps count
+              # as a stop would, and the next read only starts a new
+              # count: the wait they held was in gaps already counted, and
+              # owing it would let a later stop count it again.
               if w is not None and waited is not None:
                   owed += w - waited
               ran += min(now - last, self.most + owed)
               owed -= min(owed, max(0.0, now - last - self.tick))
-              last, waited = now, waited if w is None else w
+              last, waited = now, w
           # The finally ends the test however the report goes;
           # log_test_error keeps the report itself free of log.error's
           # sys.exit.
