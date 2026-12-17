@@ -110,6 +110,16 @@ pub fn gauge_sum(w: Node, label: &str) -> i64 {
         .sum()
 }
 
+/// Calls of `method` that `w` took.
+pub fn rpcs(w: Node, method: &str) -> i64 {
+    let label = format!(r#"method="{method}""#);
+    worker_metrics(w)
+        .iter()
+        .filter(|l| l.starts_with("nix_grpc_rpcs_total{") && l.contains(&label))
+        .map(|l| value(l))
+        .sum()
+}
+
 pub fn events(w: Node, kind: &str) -> i64 {
     gauge(w, &format!(r#"nix_grpc_events_total{{kind="{kind}"}}"#))
 }

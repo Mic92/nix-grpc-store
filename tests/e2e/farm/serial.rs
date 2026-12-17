@@ -876,6 +876,38 @@ impl Drop for NoLogDir {
     }
 }
 
+/// Worker2's store below `minFree`: it drains, so the scheduler places
+/// nothing there and the balancer sends it no store calls.
+struct LowDisk;
+
+impl LowDisk {
+    const FILL: &'static str = "/nix/.rw-store/fill";
+
+    fn new() -> Self {
+        let down = "event=unhealthy reason=low_disk";
+        let down0 = journal_count(WORKER2, UNIT, down);
+        let avail = succeed(WORKER2, &["df", "--output=avail", "-B1", "/nix/store"]);
+        let avail: u64 = avail.lines().last().unwrap().trim().parse().unwrap();
+        let size = (avail - 100 * 1024 * 1024).to_string();
+        succeed(WORKER2, &["fallocate", "-l", &size, Self::FILL]);
+        let guard = LowDisk;
+        wait_journal_above(WORKER2, UNIT, down, down0, 30);
+        wait_members(&system(), &[WORKER1]);
+        guard
+    }
+
+    /// Gives the bytes back and keeps the file, so no inode comes free.
+    fn end(&self) {
+        succeed(WORKER2, &["truncate", "-s", "0", Self::FILL]);
+    }
+}
+
+impl Drop for LowDisk {
+    fn drop(&mut self) {
+        run_t(WORKER2, &["rm", "-f", Self::FILL], 60);
+    }
+}
+
 /// Worker2's store takes no new file while it has bytes to spare, so the
 /// free space that `minFree` looks at does not show it.
 struct NoInodes(String);
@@ -939,6 +971,10 @@ fn built_by_worker1_once_worker2_gave_it_back<G>(tag: &str, drv: &str, lack: imp
     spawn_nix_build(&busy, &["--impure", "--expr", &slow]);
     let _release = Release(format!("{busy} {unit}"));
     retry(60, "a slow build holds worker1", || building() == [WORKER1]);
+    // While worker2 drains, every call the client makes before its build is
+    // placed reaches worker1. Once the build waits for a slot, the drain
+    // ends and the scheduler places the build on worker2, still without room.
+    let drain = LowDisk::new();
     let lack = lack();
     let count = |kinds: &[&str]| -> i64 {
         WORKERS
@@ -950,7 +986,22 @@ fn built_by_worker1_once_worker2_gave_it_back<G>(tag: &str, drv: &str, lack: imp
     // Every way a worker ends an assignment it took up, bar a build.
     let answered = || count(&["done_FAILED", "done_GIVEN_BACK"]);
     let (given0, answered0) = (given(), answered());
+    let store_calls = || {
+        ["QueryMissing", "QueryValidPaths", "AddMultipleToStore"]
+            .into_iter()
+            .map(|method| rpcs(WORKER2, method))
+            .sum::<i64>()
+    };
+    let (queried1, calls2) = (rpcs(WORKER1, "QueryMissing"), store_calls());
     spawn_nix_build(&unit, &[&format!("{drv}^*")]);
+    retry(60, "the build waits for a slot", || {
+        gauge_sum(leader(), r#"kind="queued""#) > 0
+    });
+    assert!(
+        rpcs(WORKER1, "QueryMissing") > queried1 && store_calls() == calls2,
+        "the client's store calls did not all go to worker1"
+    );
+    drain.end();
     retry(180, "worker2 answered for the drv, or the build ended", || {
         answered() > answered0 || unit_state(CLIENT, &unit) != "active"
     });
