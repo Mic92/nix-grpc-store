@@ -168,8 +168,9 @@ let
       };
     };
   };
-  # rollout()'s positive control (testScript): its liveness probe fails
-  # its first run only, so kubelet kills it once.
+  # rollout()'s positive control (testScript): its first container is
+  # killed for its liveness probe; a restarted one marks itself alive, and
+  # only then is it Ready. The probes only read the mark.
   probeControl = (pkgs.formats.json { }).generate "probe-control.json" {
     apiVersion = "apps/v1";
     kind = "Deployment";
@@ -191,19 +192,27 @@ let
               command = [
                 "/bin/sh"
                 "-c"
-                "exec sleep 100000"
+                "if [ -e /s/once ]; then : > /s/alive; else : > /s/once; fi; exec sleep 100000"
               ];
               livenessProbe = {
                 exec.command = [
                   "/bin/sh"
                   "-c"
-                  "[ -e /s/seen ] || { : > /s/seen; false; }"
+                  "[ -e /s/alive ]"
                 ];
                 periodSeconds = 1;
                 failureThreshold = 1;
                 # Not the default 1 s: a later run timed out would be a
                 # second kill.
                 timeoutSeconds = 60;
+              };
+              readinessProbe = {
+                exec.command = [
+                  "/bin/sh"
+                  "-c"
+                  "[ -e /s/alive ]"
+                ];
+                periodSeconds = 1;
               };
               volumeMounts = [
                 {
@@ -428,11 +437,11 @@ pkgs.testers.runNixOSTest {
         end = machine.shared_dir / "probe-kills.end"
         if end.exists():
             err = machine.shared_dir / "probe-kills.err"
-            said = err.read_text().strip() if err.exists() else ""
+            said = err.read_text(errors="replace").strip() if err.exists() else ""
             raise RequestedAssertionFailed(f"the follower of k3s.service's journal, rollout()'s record of probe kills, ended with status {end.read_text().strip()}: {said!r}")
         kills = machine.shared_dir / "probe-kills"
         killed: dict[tuple[str, str], set[str]] = {}
-        for line in (kills.read_text() if kills.exists() else "").splitlines():
+        for line in (kills.read_text(errors="replace") if kills.exists() else "").splitlines():
             m = re.search(r'containerName="([^"]*)" containerStatusID=\{"Type":"[^"]*","ID":"([^"]*)"\} pod="farm/([^"]*)" containerMessage="Container [^"]* failed (liveness|startup) probe', line)
             if m:
                 killed.setdefault((m[3], m[1]), set()).add(m[2])
@@ -541,9 +550,11 @@ pkgs.testers.runNixOSTest {
     # wording), followed from the journal's start into the shared
     # directory, where the journal's rotation cannot take them. Its end,
     # with its status and what journalctl and grep said, fails rollout()
-    # at its next look.
+    # at its next look. grep reads every byte as text (LC_ALL=C, -a), so an
+    # invalid UTF-8 byte or a NUL in a line does not end it.
     machine.succeed(
-        "{ r=0; journalctl -f -n all -o cat -u k3s.service 2>> /tmp/shared/probe-kills.err | grep --line-buffered 'Message for Container of pod' > /tmp/shared/probe-kills 2>> /tmp/shared/probe-kills.err || r=$?;"
+        "rm -f /tmp/shared/probe-kills.end /tmp/shared/probe-kills.new /tmp/shared/probe-kills.err;"
+        + " { r=0; journalctl -f -n all -o cat -u k3s.service 2>> /tmp/shared/probe-kills.err | LC_ALL=C grep -a --line-buffered 'Message for Container of pod' > /tmp/shared/probe-kills 2>> /tmp/shared/probe-kills.err || r=$?;"
         + " echo $r > /tmp/shared/probe-kills.new; mv /tmp/shared/probe-kills.new /tmp/shared/probe-kills.end; } </dev/null >/dev/null 2>&1 &"
     )
     # Pods wait in ContainerCreating until these exist.
@@ -561,12 +572,15 @@ pkgs.testers.runNixOSTest {
         kills = machine.shared_dir / "probe-kills"
         wait_until(
             "kubelet's line for the probe kill of probe-control",
-            lambda: probe_kills() is not None and kills.exists() and "probe-control-" in kills.read_text(),
+            lambda: probe_kills() is not None and kills.exists() and "probe-control-" in kills.read_text(errors="replace"),
         )
         parsed = [k for k in probe_kills() if k[0].startswith("probe-control-")]
-        assert parsed, f"rollout() does not parse kubelet's line: {kills.read_text()}"
-        # Its line explains its restart.
+        assert parsed, f"rollout() does not parse kubelet's line: {kills.read_text(errors='replace')}"
+        # Its line explains its restart, which rollout() must have seen:
+        # the pod is Ready only in a restarted container.
         rollout("probe-control")
+        control_restarts = kubectl("get pods -l app=probe-control -o jsonpath='{.items[*].status.containerStatuses[*].restartCount}'").split()
+        assert control_restarts and all(int(r) >= 1 for r in control_restarts), f"probe-control rolled out before its restart: {control_restarts}"
         kubectl("delete deployment probe-control")
 
     with subtest("chart deploys and workers become Ready"):
