@@ -168,64 +168,71 @@ let
       };
     };
   };
-  # rollout()'s positive control (testScript): its liveness probe kills it
-  # once, on its first start.
-  probeControl =
-    let
-      alive = {
-        exec.command = [
-          "/bin/sh"
-          "-c"
-          "[ -e /s/alive ]"
-        ];
-        periodSeconds = 1;
-        failureThreshold = 1;
-      };
-    in
-    (pkgs.formats.json { }).generate "probe-control.json" {
-      apiVersion = "apps/v1";
-      kind = "Deployment";
-      metadata = {
-        name = "probe-control";
-        namespace = "farm";
-      };
-      spec = {
-        replicas = 1;
-        selector.matchLabels.app = "probe-control";
-        template = {
-          metadata.labels.app = "probe-control";
-          spec = {
-            containers = [
-              {
-                name = "main";
-                image = "${dockerWorker.imageName}:${dockerWorker.imageTag}";
-                imagePullPolicy = "Never";
-                command = [
+  # rollout()'s positive control (testScript): its first container is
+  # killed for its liveness probe; a restarted one marks itself alive, and
+  # only then is it Ready. The probes only read the mark.
+  probeControl = (pkgs.formats.json { }).generate "probe-control.json" {
+    apiVersion = "apps/v1";
+    kind = "Deployment";
+    metadata = {
+      name = "probe-control";
+      namespace = "farm";
+    };
+    spec = {
+      replicas = 1;
+      selector.matchLabels.app = "probe-control";
+      template = {
+        metadata.labels.app = "probe-control";
+        spec = {
+          containers = [
+            {
+              name = "main";
+              image = "${dockerWorker.imageName}:${dockerWorker.imageTag}";
+              imagePullPolicy = "Never";
+              command = [
+                "/bin/sh"
+                "-c"
+                "if [ -e /s/once ]; then : > /s/alive; else : > /s/once; fi; exec sleep 100000"
+              ];
+              livenessProbe = {
+                exec.command = [
                   "/bin/sh"
                   "-c"
-                  "if [ -e /s/once ]; then : > /s/alive; else : > /s/once; fi; exec sleep 100000"
+                  "[ -e /s/alive ]"
                 ];
-                livenessProbe = alive;
-                readinessProbe = alive;
-                volumeMounts = [
-                  {
-                    name = "s";
-                    mountPath = "/s";
-                  }
+                periodSeconds = 1;
+                failureThreshold = 1;
+                # Not the default 1 s: a later run timed out would be a
+                # second kill.
+                timeoutSeconds = 60;
+              };
+              readinessProbe = {
+                exec.command = [
+                  "/bin/sh"
+                  "-c"
+                  "[ -e /s/alive ]"
                 ];
-              }
-            ];
-            volumes = [
-              {
-                name = "s";
-                emptyDir = { };
-              }
-            ];
-            terminationGracePeriodSeconds = 1;
-          };
+                periodSeconds = 1;
+              };
+              volumeMounts = [
+                {
+                  name = "s";
+                  mountPath = "/s";
+                }
+              ];
+            }
+          ];
+          volumes = [
+            {
+              name = "s";
+              emptyDir = { };
+            }
+          ];
+          terminationGracePeriodSeconds = 1;
         };
       };
     };
+  };
   chartValues = {
     image = {
       repository = dockerWorker.imageName;
@@ -423,12 +430,31 @@ pkgs.testers.runNixOSTest {
         # listing runs to 100 KB. None if kubectl fails.
         status, _ = machine.execute(f"kubectl -n farm {args} -o json > /tmp/shared/listing.json", timeout=None)
         return json.loads((machine.shared_dir / "listing.json").read_text())["items"] if status == 0 else None
+    def copy_probe_kills() -> None:
+        # The follower (below) writes into /run; each look copies its
+        # files into the shared directory with short writes, as listing()
+        # does. Its own writes there, through a descriptor held for the
+        # whole test, failed now and then with EBADF. The end first: once
+        # it is there, the other two are complete.
+        status, out = machine.execute(
+            "if [ -e /run/probe-kills.end ]; then cp /run/probe-kills.end /tmp/shared/; fi; cp /run/probe-kills /run/probe-kills.err /tmp/shared/",
+            timeout=None,
+        )
+        if status != 0:
+            raise RequestedAssertionFailed(f"copying rollout()'s record of probe kills into the shared directory failed with status {status}: {out!r}")
     def probe_kills() -> dict[tuple[str, str], set[str]]:
         # The containers kubelet killed for a probe, by ID, per (pod,
-        # container), from its lines in probe-kills (below).
+        # container), from its lines in probe-kills (below). Fails once
+        # the follower that writes them has ended.
+        copy_probe_kills()
+        end = machine.shared_dir / "probe-kills.end"
+        if end.exists():
+            err = machine.shared_dir / "probe-kills.err"
+            said = err.read_text(errors="replace").strip() if err.exists() else ""
+            raise RequestedAssertionFailed(f"the follower of k3s.service's journal, rollout()'s record of probe kills, ended with status {end.read_text().strip()}: {said!r}")
         kills = machine.shared_dir / "probe-kills"
         killed: dict[tuple[str, str], set[str]] = {}
-        for line in (kills.read_text() if kills.exists() else "").splitlines():
+        for line in (kills.read_text(errors="replace") if kills.exists() else "").splitlines():
             m = re.search(r'containerName="([^"]*)" containerStatusID=\{"Type":"[^"]*","ID":"([^"]*)"\} pod="farm/([^"]*)" containerMessage="Container [^"]* failed (liveness|startup) probe', line)
             if m:
                 killed.setdefault((m[3], m[1]), set()).add(m[2])
@@ -463,9 +489,8 @@ pkgs.testers.runNixOSTest {
                 t is None or (t.get("reason") != "OOMKilled" and t.get("exitCode") in (0, 137, 143))
             )
         def complete() -> bool:
-            end = machine.shared_dir / "probe-kills.end"
-            if end.exists():
-                raise RequestedAssertionFailed(f"the follower of k3s.service's journal, rollout()'s record of probe kills, ended with status {end.read_text().strip()}")
+            # Its first look: the record's follower has not ended.
+            probe_kills()
             status, out = machine.execute(f"kubectl -n farm get deployment {deployment} -o jsonpath='{fields}'", timeout=None)
             f = out.split()
             done = status == 0 and len(f) == 6 and f[0] == f[1] and f[2] == f[3] == f[4] == f[5]
@@ -533,13 +558,19 @@ pkgs.testers.runNixOSTest {
 
     wait_unit(machine, "k3s.service")
     # kubelet's probe kills, for rollout(): its line for each
-    # (kuberuntime_manager.go, "Message for Container of pod"), followed
-    # from the journal's start into the shared directory, where the
-    # journal's rotation cannot take them. Its end, with its status, fails
-    # rollout() at its next look.
+    # (kuberuntime_manager.go, "Message for Container of pod", logged for
+    # its kills only; probe_kills() picks the probe kills by their
+    # wording), followed from the journal's start into /run, where the
+    # journal's rotation cannot take them; probe_kills() copies them into
+    # the shared directory. Its end,
+    # with its status and what journalctl and grep said, fails rollout()
+    # at its next look. grep reads every byte as text (LC_ALL=C, -a), so an
+    # invalid UTF-8 byte or a NUL in a line does not end it.
     machine.succeed(
-        "{ r=0; journalctl -f -n all -o cat -u k3s.service | grep --line-buffered 'failed .* probe, will be restarted' > /tmp/shared/probe-kills || r=$?;"
-        + " echo $r > /tmp/shared/probe-kills.new; mv /tmp/shared/probe-kills.new /tmp/shared/probe-kills.end; } </dev/null >/dev/null 2>&1 &"
+        "rm -f /tmp/shared/probe-kills /tmp/shared/probe-kills.end /tmp/shared/probe-kills.err /run/probe-kills.end /run/probe-kills.new;"
+        + " : > /run/probe-kills; : > /run/probe-kills.err;"
+        + " { r=0; journalctl -f -n all -o cat -u k3s.service 2>> /run/probe-kills.err | LC_ALL=C grep -a --line-buffered 'Message for Container of pod' >> /run/probe-kills 2>> /run/probe-kills.err || r=$?;"
+        + " echo $r > /run/probe-kills.new; mv /run/probe-kills.new /run/probe-kills.end; } </dev/null >/dev/null 2>&1 &"
     )
     # Pods wait in ContainerCreating until these exist.
     wait_succeeds(machine, "kubectl get ns farm")
@@ -547,9 +578,25 @@ pkgs.testers.runNixOSTest {
     kubectl("create secret tls farm-worker-tls --cert=${certs}/worker.crt --key=${certs}/worker.key")
     kubectl("create secret generic farm-ca --from-file=ca.crt=${certs}/ca.crt")
     kubectl("create secret generic niks3-signing --from-literal=public_key=${signingPublicKey}")
-    # rollout()'s positive control: killed once for its liveness probe
-    # while the chart deploys, checked after it.
     machine.succeed("kubectl apply -f ${probeControl}")
+
+    with subtest("rollout() reads a probe kill from kubelet's line"):
+        # rollout()'s positive control, before any rollout relies on the
+        # record: a change in kubelet's line fails here, at once, rather than
+        # leaving every probe kill unexplained until the test's bound.
+        kills = machine.shared_dir / "probe-kills"
+        wait_until(
+            "kubelet's line for the probe kill of probe-control",
+            lambda: probe_kills() is not None and kills.exists() and "probe-control-" in kills.read_text(errors="replace"),
+        )
+        parsed = [k for k in probe_kills() if k[0].startswith("probe-control-")]
+        assert parsed, f"rollout() does not parse kubelet's line: {kills.read_text(errors='replace')}"
+        # Its line explains its restart, which rollout() must have seen:
+        # the pod is Ready only in a restarted container.
+        rollout("probe-control")
+        control_restarts = kubectl("get pods -l app=probe-control -o jsonpath='{.items[*].status.containerStatuses[*].restartCount}'").split()
+        assert control_restarts and all(int(r) >= 1 for r in control_restarts), f"probe-control rolled out before its restart: {control_restarts}"
+        kubectl("delete deployment probe-control")
 
     with subtest("chart deploys and workers become Ready"):
         for d in ["lb", "scheduler", "worker-${groupName}"]:
@@ -565,19 +612,6 @@ pkgs.testers.runNixOSTest {
         machine.fail(f"curl -sf {lb_ip}:9901/clusters")
         sched_ip = pod_ip("-l app.kubernetes.io/component=scheduler")
         wait_succeeds(machine, f"curl -sf http://{sched_ip}:9464/metrics | grep -qx 'nix_grpc_sched{{kind=\"workers\"}} 2'")
-
-    with subtest("rollout() reads a probe kill from kubelet's line"):
-        # A change in that line's format would leave every probe kill
-        # unexplained, and its rollout waiting until the test's bound.
-        kills = machine.shared_dir / "probe-kills"
-        wait_until(
-            "kubelet's line for the probe kill of probe-control",
-            lambda: kills.exists() and 'pod="farm/probe-control-' in kills.read_text(),
-        )
-        parsed = [k for k in probe_kills() if k[0].startswith("probe-control-")]
-        assert parsed, f"rollout() does not parse kubelet's line: {kills.read_text()}"
-        rollout("probe-control")
-        kubectl("delete deployment probe-control")
 
     pods = kubectl("get pods -l app.kubernetes.io/component=worker --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}'").split()
     assert len(pods) == 2, pods
