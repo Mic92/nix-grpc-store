@@ -1324,16 +1324,20 @@ auto lookupCache() -> std::unique_ptr<nix::AutoDelete>
 // /var/lib/nix-grpc-daemon that darwin's module sets too. Not TMPDIR, which can
 // be per run (PrivateTmp). Without STATE_DIRECTORY the first writable base is
 // used, which can change between runs: sessions left under the other wait for
-// a run that picks it again. Without a writable one the first is used, and
-// holds fail until it is writable: a daemon that holds nothing still starts.
-// A STATE_DIRECTORY that is not absolute is refused, holding or not: only a
-// hand-set one can be, by mistake.
+// a run that picks it again. Only a run by hand has no STATE_DIRECTORY (both
+// modules set it), so a start does not look under every base. Without a
+// writable one the first is used, and holds fail until it is writable: a
+// daemon that holds nothing still starts. A STATE_DIRECTORY that is not
+// absolute is refused, holding or not: only a hand-set one can be, by mistake.
+// The directory is spelled as SessionRoots spells it (normalOf): creating it,
+// the check, the sandbox and the links name one directory, also past a '..'
+// after a symlink.
 auto sessionsDir() -> std::filesystem::path
 {
     std::vector<std::filesystem::path> bases;
     if (auto const kept = nix::getEnv("STATE_DIRECTORY")) {
-        // A relative one would make relative roots, which the nix-daemon
-        // resolves against its own working directory.
+        // A relative one would depend on where the daemon was started: a run
+        // started elsewhere would not find its sessions.
         bases.emplace_back(kept->substr(0, kept->find(':')));
         if (!bases.back().is_absolute()) {
             throw nix::Error("STATE_DIRECTORY '%s' is not an absolute path", *kept);
@@ -1347,7 +1351,7 @@ auto sessionsDir() -> std::filesystem::path
         bases.emplace_back("/var/lib/nix-grpc-daemon");
     }
     for (auto const & base : bases) {
-        auto dir = base / "sessions";
+        auto dir = nixgrpc::SessionRoots::normalOf(base / "sessions");
         std::error_code error;
         std::filesystem::create_directories(dir, error);
         // NOLINTNEXTLINE(misc-include-cleaner): W_OK comes from <unistd.h>; darwin declares it in <sys/unistd.h>.
@@ -1358,7 +1362,7 @@ auto sessionsDir() -> std::filesystem::path
     nix::warn(
         "cannot write session roots under '%s': writers' holds fail until it is writable (set STATE_DIRECTORY)",
         bases.front().string());
-    return bases.front() / "sessions";
+    return nixgrpc::SessionRoots::normalOf(bases.front() / "sessions");
 }
 
 // What the daemon may write, execute, connect to and listen on after startup.

@@ -309,13 +309,19 @@ pkgs.testers.runNixOSTest {
         )
         out = machine.succeed(hold)
         assert "grpc-status: 13" in out and "/tmp/other-state/gcroots/auto/" in out, out
+        # Spelled with '//', '.' and a '..' after a symlink, which the kernel
+        # resolves elsewhere: under --sandbox the daemon may write only the
+        # sessions directory it checked, which must be the one its links name.
         machine.succeed(
             "systemctl stop other-state",
-            "mkdir -p /var/lib/other-spelling",
-            f"systemd-run --unit other-spelling -p Type=notify -E STATE_DIRECTORY=/var/lib//other-spelling/./ -- {exe} --listen 127.0.0.1:50059",
+            "mkdir -p /tmp/elsewhere/link-target && ln -sfn /tmp/elsewhere/link-target /var/lib/spelling-link",
+            f"systemd-run --unit other-spelling -p Type=notify -E STATE_DIRECTORY=/var/lib/spelling-link/..//other-spelling/./ -- {exe} --sandbox --listen 127.0.0.1:50059",
         )
         out = machine.succeed(hold)
         assert "grpc-status: 0" in out, out
+        roots = machine.succeed("nix-store --gc --print-roots").splitlines()
+        # Each line is '"<link>" -> <path>'.
+        assert any(r.startswith('"/var/lib/other-spelling/sessions/') and r.endswith(f" -> {path}") for r in roots), roots
         machine.succeed("systemctl stop other-spelling")
 
     with subtest("daemon lifecycle"):
