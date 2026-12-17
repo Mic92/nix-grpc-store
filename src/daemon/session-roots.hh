@@ -309,9 +309,21 @@ private:
     static void registerLink(const std::filesystem::path & link, nix::IndirectRootStore & roots)
     {
         auto const entry = entryOf(link, roots);
+        // Not looked for (unsearchable, say) is no answer: the hold fails.
         auto const there = [&] -> bool {
             std::error_code error;
-            return std::filesystem::symlink_status(entry, error).type() != std::filesystem::file_type::not_found;
+            auto const type = std::filesystem::symlink_status(entry, error).type();
+            if (type == std::filesystem::file_type::not_found) {
+                return false;
+            }
+            if (error) {
+                throw nix::Error(
+                    "cannot look for the nix-daemon's registration of '%s' at '%s': %s",
+                    link.string(),
+                    entry.string(),
+                    error.message());
+            }
+            return true;
         };
         roots.addIndirectRoot(link);
         if (!there()) {

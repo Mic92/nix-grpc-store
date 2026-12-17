@@ -322,7 +322,16 @@ pkgs.testers.runNixOSTest {
         roots = machine.succeed("nix-store --gc --print-roots").splitlines()
         # Each line is '"<link>" -> <path>'.
         assert any(r.startswith('"/var/lib/other-spelling/sessions/') and r.endswith(f" -> {path}") for r in roots), roots
-        machine.succeed("systemctl stop other-spelling")
+        # Where this process may not search, the registration is not found
+        # either way: the hold fails.
+        machine.succeed(
+            "systemctl stop other-spelling",
+            "mkdir -p /tmp/locked-state/gcroots/auto && chmod 0700 /tmp/locked-state/gcroots/auto",
+            f"systemd-run --unit locked-state -p Type=notify -p User=nix-grpc-daemon -p StateDirectory=locked-state -- {exe} --listen 127.0.0.1:50059 --proxy-store 'unix:///nix/var/nix/daemon-socket/socket?state=/tmp/locked-state'",
+        )
+        out = machine.succeed(hold)
+        assert "grpc-status: 13" in out and "/tmp/locked-state/gcroots/auto/" in out, out
+        machine.succeed("systemctl stop locked-state")
 
     with subtest("daemon lifecycle"):
         run_e2e({"machine": machine}, env, "lifecycle::", "--test-threads=1")
