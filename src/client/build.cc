@@ -203,7 +203,7 @@ struct GrpcStore::Run {
   nixgrpc::exec::Executor exe;
   std::deque<Job *> byId; // deque: build threads keep references while jobs are added
   std::map<std::string, JobId, std::less<>> byName;
-  std::set<std::pair<JobId, StorePath>> recovered; // (job, missing input) pairs already recovered
+  std::map<std::pair<JobId, StorePath>, unsigned> misses; // per (job, missing input)
   bool closed = false;           // WritesDone sent
   grpc::ClientReaderWriter<remote::ClientMsgs, remote::SchedMsgs> * stream = nullptr;
 
@@ -348,24 +348,49 @@ struct GrpcStore::Run {
     }
   }
 
+  // The input derivation of `job` that outputs `path`, if any, read from the
+  // job's derivation: a job the planner did not make (a build hook's,
+  // buildOne) has no farmInputs.
+  [[nodiscard]] auto producerOf(const Job & job, const StorePath & path) const -> std::optional<StorePath> {
+    std::optional<StorePath> producer;
+    nixcompat::forInputDrvs(evalStore.readDerivation(job.drvPath), [&](const StorePath & input) -> void {
+      auto const outputs = evalStore.queryStaticPartialDerivationOutputMap(input);
+      if (std::ranges::any_of(outputs | std::views::values,
+                              [&](const std::optional<StorePath> & out) -> bool { return out == path; })) {
+        producer = input;
+      }
+    });
+    return producer;
+  }
+
   // A drv output becomes a job in this run, a source or .drv is uploaded again.
+  // Where the plan names no producer and the upload did not help, the job's
+  // derivation may name one. A miss after that is final.
   auto recover(const Work & work, const StorePath & path) -> Attempt {
     auto const pathS = store.printStorePath(path);
+    unsigned miss = 0;
     {
       std::scoped_lock const lock(mutex);
-      if (!recovered.emplace(work.jid, path).second) {
-        throw Error("input '%s' is missing on the farm", pathS);
-      }
+      miss = ++misses[{work.jid, path}];
     }
-    auto const producer = work.job->farmInputs.find(path);
-    if (producer == work.job->farmInputs.end()) {
+    std::optional<StorePath> producer;
+    if (auto const planned = work.job->farmInputs.find(path); planned != work.job->farmInputs.end()) {
+      if (miss == 1) {
+        producer = planned->second;
+      }
+    } else if (miss == 2) {
+      producer = producerOf(*work.job, path);
+    }
+    if (miss > 1 && !producer) {
+      throw Error("input '%s' is missing on the farm", pathS);
+    }
+    if (!producer) {
       warn("%s: worker lacks '%s', uploading it again", work.job->drvPath.to_string(), pathS);
       store.uploadDrvClosure(evalStore, {work.job->drvPath}, store.routingFor(work.job->drv, work.where.addr, work.where.system));
       return Bounced{};
     }
-    warn("%s: farm lacks '%s', building '%s' too", work.job->drvPath.to_string(), pathS,
-         producer->second.to_string());
-    auto const drvPath = producer->second;
+    warn("%s: farm lacks '%s', building '%s' too", work.job->drvPath.to_string(), pathS, producer->to_string());
+    auto const & drvPath = *producer;
     auto const full = evalStore.readDerivation(drvPath);
     std::scoped_lock const lock(mutex);
     auto const name = std::string(drvPath.to_string());
@@ -708,7 +733,8 @@ auto GrpcStore::buildOne(const StorePath & drvPath, const BasicDerivation & drv,
   std::map<StorePath, Job> jobs;
   jobs.emplace(drvPath, Job{.drvPath = drvPath, .drv = drv, .mode = buildMode});
   runJobs(jobs, *evalStore);
-  auto & job = jobs.begin()->second;
+  // recover() may have added the producer of a lost input to `jobs`.
+  auto & job = jobs.at(drvPath);
   if (!job.result) {
     throw Error("'%s' was not built", printStorePath(drvPath));
   }
