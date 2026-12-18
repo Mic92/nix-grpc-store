@@ -371,6 +371,13 @@ if build_server
     cpp_args : ['-UNDEBUG'],
   ))
 
+  test('line-reader', executable('line-reader-test',
+    sources : ['tests/line-reader-test.cc'],
+    include_directories : [src_inc, include_directories('src/daemon')],
+    dependencies : [nix_util_dep],
+    cpp_args : ['-UNDEBUG'],
+  ))
+
   test('nar-fetcher', executable('nar-fetcher-test',
     sources : ['tests/nar-fetcher-test.cc', gen],
     include_directories : [gen_inc, src_inc, include_directories('src/client')],

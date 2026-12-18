@@ -77,6 +77,7 @@ stdenv.mkDerivation {
         ../../tests/upload-claims-test.cc
         ../../tests/top-down-test.cc
         ../../tests/upload-spool-test.cc
+        ../../tests/line-reader-test.cc
         ../../tests/call-test.cc
         ../../tests/nar-fetcher-test.cc
         ../../tests/executor-test.cc
