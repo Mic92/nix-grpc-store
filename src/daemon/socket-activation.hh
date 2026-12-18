@@ -143,8 +143,8 @@ private:
     void loop(int listenFd) const
     {
         while (true) {
-            // poll() first, so stop() can wake us: the listen fds are not
-            // ours to shut down or make non-blocking.
+            // stop() can interrupt poll() but not accept(): the listen fds
+            // are not ours to shut down.
             std::array<pollfd, 2> fds{{
                 {.fd = listenFd, .events = POLLIN, .revents = 0},
                 {.fd = wake.readSide.get(), .events = POLLIN, .revents = 0},
@@ -161,7 +161,8 @@ private:
             // No accept4 on macOS.
             int const conn = ::accept(listenFd, nullptr, nullptr);
             if (conn < 0) {
-                if (errno == EINTR || errno == ECONNABORTED || errno == EMFILE || errno == ENFILE) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED
+                    || errno == EMFILE || errno == ENFILE) {
                     continue;
                 }
                 return;
