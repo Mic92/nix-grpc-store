@@ -95,9 +95,16 @@ scheduler keeps building. The scheduler waits a minute for it to
 reconnect before it starts those builds on another builder, or less if
 a client reports that it cannot reach the builder.
 
-When a client loses its connection, the builder keeps the build running
-for a minute so that the client can reattach. Ctrl-C stops the build
-immediately.
+When the stream of a build is reset on its way, the builder keeps the
+build running. The client asks the scheduler again and attaches to the
+build. Otherwise, when the client finds the builder unreachable, the
+scheduler stops the build and starts it again, unless another client
+waits for it there. The scheduler stops a build when its client cancels
+it, as Ctrl-C does, or a minute after the client's connection to the
+scheduler broke without the client returning. The minute is the
+scheduler's: it starts once a scheduler that knows the build is
+connected to its builder. This holds for older clients too, which send
+no Cancel: Ctrl-C on one stops its build only when that minute ends.
 
 ## Before you begin
 
@@ -359,14 +366,25 @@ under their native system. So a plain x86_64 group scales on
 `{system="x86_64-linux",features="kvm"}` independently. `unplaceable`
 counts queued builds that no connected builder could take at all, so a
 group does not grow for builds it cannot run. Scale a group on `queued -
-unplaceable` for its label set. Scaling down drains the builder, see
+unplaceable` for its label set. `running` counts every build placed on
+a builder, which holds its slot until it ends, whether a client still
+follows it or not, one revoked and not yet ended too. `lingering` counts
+builds kept for a lease (`grpc-lease`, `grpc-linger`) after their
+clients left: a running one is also in `running`, since it holds its
+slot, and a queued one is not in `queued`, since nobody wants it placed
+until its client is back. Scaling down drains the builder, see
 below. [kubernetes.md](kubernetes.md#autoscale-a-worker-group) has a
 KEDA example.
 
 **Drain a builder.** `systemctl stop nix-grpc-daemon` makes the builder
 stop accepting builds and return the assignments that no client has
 claimed yet to the scheduler. The command returns once the claimed
-builds have published their outputs. After `TimeoutStopSec` (1h) the
+builds have published their outputs. A build kept for a lease still
+runs, so the drain waits for it too: for it to end, or for its lease to
+end and the scheduler to revoke it; a client of the lease may come back
+to it meanwhile. A restarted scheduler has lost its leases: a build a
+builder reports to it then is held a minute for a client to ask for it,
+and then revoked. After `TimeoutStopSec` (1h) the
 remaining builds are killed and their clients are sent to another
 worker. A second SIGTERM cancels the builds immediately. `nixos-rebuild
 switch` only signals the worker, and the next connection starts the new
