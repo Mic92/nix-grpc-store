@@ -44,6 +44,7 @@
 #include "client/retry-pause.hh"
 #include "daemon-probe.hh"
 #include "keepalive.hh"
+#include "local-store.hh"
 #include "logfmt.hh"
 #include "metrics.hh"
 #include "nix_remote.grpc.pb.h"
@@ -380,6 +381,18 @@ void Coordinator::watchLocalDaemon(Builder & bld, const std::stop_token & stop)
     while (!wake.wait_for(lock, stop, every, [&] -> bool { return stop.stop_requested(); })) {
         askLocalDaemon(bld);
     }
+}
+
+auto Coordinator::outOfInodes() const -> bool
+{
+    struct statvfs vfs{};
+    return statvfs(options.storeDir.c_str(), &vfs) == 0 && LocalStore::outOfInodes(vfs);
+}
+
+auto Coordinator::tooSmallFor(uint64_t need) const -> bool
+{
+    struct statvfs vfs{};
+    return statvfs(options.storeDir.c_str(), &vfs) == 0 && LocalStore::tooSmallFor(vfs, need);
 }
 
 void Coordinator::tick()
