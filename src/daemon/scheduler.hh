@@ -573,6 +573,10 @@ struct Entry
     bool unplaceable = false; // as last told to the followers
     double holdDueMs = 0;     // when its latest hold ends
     std::vector<WorkerId> givers; // could not run it, latest last
+    double lingerMs = 0;    // the longest a Want asked to have it kept (Want.linger_s), at most holdMs
+    // Not 0: its last follower's stream ended and it is not forgotten before
+    // then: it waits in no queue (its place is enqMs), or is assigned.
+    double keptUntilMs = 0;
 };
 
 // What a give-back says: the worker takes no builds at all right now, or it
@@ -697,6 +701,7 @@ public:
         std::string_view system;
         std::vector<std::string> features;
         double cpHintMs = 0;
+        double lingerMs = 0; // see Want.linger_s
     };
 
     // Caller handled the cache-hit case already.
@@ -730,6 +735,13 @@ public:
                 serve(client, 1);
             }
         }
+        // A client is back for a kept build: it follows the build again.
+        if (slot->keptUntilMs != 0) {
+            lingering.erase({slot->keptUntilMs, drv});
+            slot->keptUntilMs = 0;
+        }
+        // No longer than an assignment is held for a client anyway.
+        slot->lingerMs = std::max(slot->lingerMs, std::min(info.lingerMs, holdMs));
         slot->cpHint = std::max(slot->cpHint, cpHintMs);
         if (slot->worker != noWorker) {
             return {.drv = drv, .assigned = std::pair(slot->worker, slot->assignId)};
@@ -773,7 +785,9 @@ public:
     // `follows[client]` keeps the id until clientGone; a stale id there is
     // harmless because followers is checked, and cheaper than a linear erase per
     // cancel.
-    auto cancel(ClientId client, DrvId drv) -> std::optional<WorkerId> // NOLINT(bugprone-easily-swappable-parameters)
+    // `goneMs`: the client's stream ended then, it did not cancel.
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+    auto cancel(ClientId client, DrvId drv, std::optional<double> goneMs = {}) -> std::optional<WorkerId>
     {
         if (drv >= entries.size()) {
             return std::nullopt;
@@ -791,11 +805,49 @@ public:
             }
             return std::nullopt;
         }
+        // Its last follower's stream ended and a client asked to have it
+        // kept (Want.linger_s): it is not forgotten until then. Waiting for
+        // a worker, it leaves the queue, so that no dispatch pass counts it;
+        // a client back for it queues it again in its place. Assigned, it
+        // is held like any other, and waits likewise if it loses its worker.
+        if (goneMs && slot->lingerMs > 0) {
+            slot->keptUntilMs = *goneMs + slot->lingerMs;
+            lingering.emplace(slot->keptUntilMs, drv);
+            slot->unplaceable = false; // nobody is left who was told
+            if (slot->worker == noWorker) {
+                sys(slot->system).queue.erase(drv, slot->featureKey);
+                return std::nullopt;
+            }
+            return slot->worker;
+        }
         if (slot->worker == noWorker) {
             retire(drv);
             return std::nullopt;
         }
         return slot->worker;
+    }
+
+    // Ends what is kept for clients that left once its time is over by
+    // `nowMs`: a drv that waits for a worker is forgotten; an assigned one
+    // goes on like any other whose clients left, until its hold ends
+    // (expire). True if any was.
+    auto expireLingers(double nowMs) -> bool
+    {
+        bool ended = false;
+        while (!lingering.empty() && lingering.begin()->first <= nowMs) {
+            auto const drv = lingering.begin()->second;
+            lingering.erase(lingering.begin());
+            auto & slot = entries.at(drv);
+            if (!slot) {
+                continue;
+            }
+            slot->keptUntilMs = 0;
+            ended = true;
+            if (slot->worker == noWorker) {
+                retire(drv);
+            }
+        }
+        return ended;
     }
 
     // Before the client's first want.
@@ -821,7 +873,7 @@ public:
             auto const drvs = std::move(iter->second);
             follows.erase(iter);
             for (auto const drv : drvs) {
-                if (cancel(client, drv)) {
+                if (cancel(client, drv, nowMs)) {
                     hold(drv, nowMs);
                 }
             }
@@ -1130,6 +1182,9 @@ public:
         // Keyed by what the derivation requires.
         size_t queued = 0;      // wanted, not placed
         size_t unplaceable = 0; // of those, no connected worker could ever run it
+        // Kept with no follower (Want.linger_s). An assigned one is in
+        // `running` too; one that waits for a worker is not in `queued`.
+        size_t lingering = 0;
         // Keyed by what the worker offers (native system).
         size_t running = 0; // assigned, until the worker's Done
         size_t workers = 0; // that take work
@@ -1183,6 +1238,9 @@ public:
         // placeable() is O(workers). Entries sharing system+features share the answer.
         std::map<StatsKey, bool> memo;
         for (const auto & slot : entries) {
+            if (slot && slot->keptUntilMs != 0) {
+                out[{.system = slot->system, .features = featureKey(slot->features)}].lingering++;
+            }
             if (!slot || slot->followers.empty() || slot->worker != noWorker) {
                 continue;
             }
@@ -1233,6 +1291,8 @@ private:
     };
     std::unordered_map<std::string, SystemState> systems;
     std::unordered_map<ClientId, std::vector<DrvId>> follows;
+    // Drvs kept with no follower, by when that ends (Entry::keptUntilMs).
+    std::set<std::pair<double, DrvId>> lingering;
     // Output path -> who built it last, for input locality. A tie-breaker
     // only, so on overflow the table is simply dropped.
     PathMap<std::pair<WorkerId, uint64_t>> lastBuilder;
@@ -1320,7 +1380,8 @@ private:
             return;
         }
         place(*slot, noWorker);
-        if (slot->followers.empty()) {
+        // A kept one waits, in no queue, for a client or its time's end.
+        if (slot->followers.empty() && slot->keptUntilMs == 0) {
             retire(drv);
         } else {
             enqueue(drv);
@@ -1362,6 +1423,9 @@ private:
         auto & slot = entries.at(drv);
         if (!slot) {
             return;
+        }
+        if (slot->keptUntilMs != 0) {
+            lingering.erase({slot->keptUntilMs, drv});
         }
         auto const iter = systems.find(slot->system);
         place(*slot, noWorker);
