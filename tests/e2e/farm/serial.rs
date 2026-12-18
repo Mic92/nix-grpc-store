@@ -5,7 +5,7 @@ use crate::harness::*;
 
 fn probe(query: &str) -> String {
     let system = succeed(CLIENT, &["readlink", "-f", "/run/current-system"]);
-    let o = run_t(
+    let o = run(
         CLIENT,
         &[
             "nix",
@@ -14,7 +14,6 @@ fn probe(query: &str) -> String {
             &format!("grpc://lb:50051?{query}"),
             system.trim(),
         ],
-        120,
     );
     let out = o.combined();
     if o.code == 0 || out.contains("is not valid") {
@@ -128,7 +127,7 @@ fn repeat_is_answered_from_the_cache_without_building() {
         // nix-daemon connection, as its expiry would.
         let script = format!(
             "nix-store -q --roots {top} | grep -o 'temp:[0-9]*' | cut -d: -f2 | xargs -r kill -9; \
-             for _ in $(seq 50); do nix-store --delete {top} && exit; sleep 0.2; done; exit 1"
+             until nix-store --delete {top}; do sleep 0.2; done"
         );
         succeed(w, &["sh", "-c", &script]);
     }
@@ -153,11 +152,11 @@ fn two_clients_wanting_the_same_drv_build_it_once() {
     farm_ready();
     let before = attached();
     spawn_build("dedup1", "dedup");
-    wait_building();
+    wait_building("dedup1");
     spawn_build("dedup2", "dedup");
     wait_attached(before);
     release_slow();
-    wait_unit_done("dedup1 dedup2", 60);
+    wait_unit_done("dedup1 dedup2");
     for unit in ["dedup1", "dedup2"] {
         assert_unit_success(unit);
     }
@@ -189,7 +188,7 @@ fn timeout_and_max_silent_time_reach_the_builder() {
         for (flag, tag) in [("--timeout", "tmot"), ("--max-silent-time", "tmom")] {
             s.spawn(move || {
                 let t0 = Instant::now();
-                let o = run_t(
+                let o = run(
                     CLIENT,
                     &[
                         "nix",
@@ -206,7 +205,6 @@ fn timeout_and_max_silent_time_reach_the_builder() {
                         flag,
                         "5",
                     ],
-                    120,
                 );
                 let out = o.combined();
                 assert!(
@@ -232,7 +230,7 @@ fn a_failing_build_is_counted_with_its_own_reason() {
             .sum::<i64>()
     };
     let (before, events_before) = (failed(), build_failed());
-    let o = run_t(
+    let o = run(
         CLIENT,
         &[
             "nix",
@@ -248,7 +246,6 @@ fn a_failing_build_is_counted_with_its_own_reason() {
             "tag",
             "boom",
         ],
-        120,
     );
     assert!(
         o.code != 0 && o.combined().contains("BOOM-boom"),
@@ -264,14 +261,14 @@ fn the_first_client_leaving_does_not_fail_the_second() {
     farm_ready();
     let before = attached();
     spawn_build("share1", "share");
-    wait_building();
+    wait_building("share1");
     spawn_build("share2", "share");
     wait_attached(before);
     succeed(CLIENT, &["systemctl", "kill", "-s", "INT", "share1"]);
-    wait_unit_done("share1", 30);
-    wait_building();
+    wait_unit_done("share1");
+    wait_building("share2");
     release_slow();
-    wait_unit_done("share2", 120);
+    wait_unit_done("share2");
     assert_unit_success("share2");
 }
 
@@ -441,7 +438,7 @@ fn a_builder_serves_the_build_the_cache_published() {
     farm.extend_from_slice(&[&store, "--eval-store", "auto"]);
     farm.extend_from_slice(&args);
     succeed(CLIENT, &farm);
-    wait_building();
+    wait_building("twice");
     let loser = building()[0];
     let winner = if loser == WORKER1 { WORKER2 } else { WORKER1 };
 
@@ -456,9 +453,11 @@ fn a_builder_serves_the_build_the_cache_published() {
         winner,
         &["systemd-run", "--unit", "twice-local", "nix-store", "--realise", &drv],
     );
-    wait_until_succeeds(winner, BUILDER, 60);
-    run_t(winner, &["pkill", "-f", "read -t [9]0 x"], 60);
-    wait_until_succeeds(winner, &["sh", "-c", "! systemctl is-active twice-local"], 60);
+    retry(&[(winner, "twice-local")], "the local build of twice runs", || {
+        run(winner, BUILDER).code == 0
+    });
+    run(winner, &["pkill", "-f", "read -t [9]0 x"]);
+    retry(&[], "twice-local ended", || ended(winner, "twice-local"));
     let mut eval = vec!["nix", "eval", "--raw"];
     eval.extend_from_slice(&args);
     eval.push("outPath");
@@ -466,8 +465,8 @@ fn a_builder_serves_the_build_the_cache_published() {
     let push = format!("{} {out}", env("NGS_NIKS3_PUSH"));
     succeed(winner, &["sh", "-c", &push]);
 
-    run_t(loser, &["pkill", "-f", "read -t [9]0 x"], 60);
-    wait_unit_done("twice", 120);
+    run(loser, &["pkill", "-f", "read -t [9]0 x"]);
+    wait_unit_done("twice");
     assert_unit_success("twice");
     let hash = |w| succeed(w, &["nix-store", "--query", "--hash", &out]);
     assert_eq!(hash(loser), hash(winner), "{} kept its own build", loser.0);
@@ -496,11 +495,11 @@ fn a_finished_build_is_published_after_its_client_left() {
     let built = || WORKERS.into_iter().map(|w| events(w, "built")).sum::<i64>();
     let before = built();
     spawn_build("left", "left");
-    wait_building();
+    wait_building("left");
     block("-I");
     let unblock = Unblock;
     release_slow();
-    retry(60, "the build finished", || built() > before);
+    retry(&[], "the build finished", || built() > before);
     succeed(CLIENT, &["systemctl", "stop", "left"]);
     // Longer than a builder takes to notice that its client is gone.
     sleep(5);
@@ -514,7 +513,7 @@ fn a_finished_build_is_published_after_its_client_left() {
     let fresh = ["--option", "narinfo-cache-negative-ttl", "0"];
     let mut query = vec!["nix", "path-info", "--store", &cache, &out];
     query.extend(fresh);
-    wait_until_succeeds(CLIENT, &query, 120);
+    wait_until_succeeds(CLIENT, &query);
 }
 
 /// When niks3 can't take a build's outputs, the build fails with the upload
@@ -544,13 +543,13 @@ fn a_failed_upload_fails_the_build_instead_of_rebuilding_it() {
         }
     }
     spawn_build("pubdown", "pubdown");
-    wait_building();
+    wait_building("pubdown");
     block("-I");
     let unblock = Unblock;
     release_slow();
-    wait_unit_done("pubdown", 120);
+    wait_unit_done("pubdown");
     drop(unblock);
-    retry(60, "scheduler settled", settled);
+    retry(&[], "scheduler settled", settled);
     let log = journal(CLIENT, "pubdown");
     assert_ne!(unit_result(CLIENT, "pubdown"), "success", "{log}");
     assert!(log.contains("publish failed"), "{log}");
@@ -566,7 +565,7 @@ fn a_niks3_restart_does_not_cost_the_leader_its_role() {
     let before = yields();
     succeed(LB, &["systemctl", "restart", "niks3.service"]);
     wait_for_unit(LB, "niks3.service");
-    retry(60, "scheduler settled", settled);
+    retry(&[], "scheduler settled", settled);
     assert_eq!(leader(), was);
     assert_eq!(yields(), before);
     build(&envoy(), "after-niks3-restart", &[]);
@@ -579,13 +578,13 @@ fn scheduler_down_the_other_node_takes_the_lock_and_keeps_it() {
     let pattern = "event=scheduler_take_over";
     let before = journal_count(nxt, UNIT, pattern);
     succeed(was, &["systemctl", "stop", "nix-grpc-daemon.service"]);
-    wait_journal_above(nxt, UNIT, pattern, before, 30);
-    retry(30, "one worker on the new scheduler", || {
+    wait_journal_above(nxt, UNIT, pattern, before, &[UNIT]);
+    retry(&[], "one worker on the new scheduler", || {
         sched_workers(nxt) == 1
     });
     build(&envoy(), "on-standby", &[]);
     succeed(was, &["systemctl", "start", "nix-grpc-daemon.service"]);
-    retry(60, "scheduler settled", settled);
+    retry(&[], "scheduler settled", settled);
     assert_eq!(leader(), nxt);
     assert_eq!(sched_workers(was), 0);
 }
@@ -594,7 +593,7 @@ fn scheduler_down_the_other_node_takes_the_lock_and_keeps_it() {
 fn clean_scheduler_restart_peers_are_told_and_running_builds_survive() {
     farm_ready();
     spawn_build("rs", "rs");
-    wait_building();
+    wait_building("rs");
     let who = building();
     let (was, nxt) = (leader(), standby());
     let pattern = "event=scheduler_restarting addr=";
@@ -613,18 +612,18 @@ fn clean_scheduler_restart_peers_are_told_and_running_builds_survive() {
     sleep(5);
     assert_eq!(building(), who, "restart killed or moved the build");
     release_slow();
-    wait_journal_above(nxt, UNIT, pattern, before, 60);
-    wait_unit_done("rs", 120);
+    wait_journal_above(nxt, UNIT, pattern, before, &[UNIT]);
+    wait_unit_done("rs");
     assert_unit_success("rs");
     assert_no_journal(CLIENT, "rs", "reconnecting");
-    retry(60, "scheduler settled", settled);
+    retry(&[], "scheduler settled", settled);
 }
 
 #[test]
 fn scheduler_restart_mid_build_finishes_without_a_double_build() {
     farm_ready();
     spawn_build("mid", "mid");
-    wait_building();
+    wait_building("mid");
     assert_eq!(building().len(), 1, "{:?}", building());
     // The scheduler forgets the build. If it ran on the leader it dies with
     // the daemon. Either way no second copy may start while one is alive.
@@ -636,7 +635,7 @@ fn scheduler_restart_mid_build_finishes_without_a_double_build() {
     succeed(ldr, &["systemctl", "start", "nix-grpc-daemon.service"]);
     sleep(5);
     assert!(building().len() <= 1, "{:?}", building());
-    release_until_done("mid", 120);
+    release_until_done("mid");
     assert_unit_success("mid");
 }
 
@@ -644,16 +643,16 @@ fn scheduler_restart_mid_build_finishes_without_a_double_build() {
 fn interrupting_the_client_stops_the_build_on_the_worker() {
     farm_ready();
     spawn_build("intr", "intr");
-    wait_building();
+    wait_building("intr");
     succeed(CLIENT, &["systemctl", "kill", "-s", "INT", "intr"]);
-    retry(20, "the build stopped", || building().is_empty());
+    retry(&[], "the build stopped", || building().is_empty());
 }
 
 #[test]
 fn a_deploy_mid_build_drains_and_the_new_generation_takes_over() {
     farm_ready();
     spawn_build("sw", "sw");
-    wait_building();
+    wait_building("sw");
     let busy = if building() == [WORKER1] {
         WORKER1
     } else {
@@ -662,12 +661,7 @@ fn a_deploy_mid_build_drains_and_the_new_generation_takes_over() {
     if busy == WORKER2 {
         succeed(
             WORKER2,
-            &[
-                "timeout",
-                "120",
-                "/run/current-system/specialisation/next/bin/switch-to-configuration",
-                "test",
-            ],
+            &["/run/current-system/specialisation/next/bin/switch-to-configuration", "test"],
         );
     } else {
         succeed(WORKER1, &["systemctl", "reload", "nix-grpc-daemon.service"]);
@@ -675,7 +669,7 @@ fn a_deploy_mid_build_drains_and_the_new_generation_takes_over() {
     succeed(busy, BUILDER);
     build(&envoy(), "during-drain", &[]);
     succeed(busy, &["pkill", "-f", "read -t [9]0 x"]);
-    wait_unit_done("sw", 90);
+    wait_unit_done("sw");
     assert_unit_success("sw");
     wait_until_succeeds(
         busy,
@@ -684,10 +678,9 @@ fn a_deploy_mid_build_drains_and_the_new_generation_takes_over() {
             "-c",
             "systemctl is-active nix-grpc-daemon.service || systemctl start nix-grpc-daemon.service",
         ],
-        60,
     );
     wait_members(&system(), &WORKERS);
-    retry(90, "scheduler settled", settled);
+    retry(&[], "scheduler settled", settled);
 }
 
 #[test]
@@ -723,13 +716,10 @@ fn queue_gauges_show_a_burst_while_every_build_blocks() {
     );
     // The Wants arrive within a second and nothing else happens until a build
     // ends, so only the trailing export can show the queue.
-    retry(10, "two builds queued", || queued() == 2);
-    retry(90, "burst finished", || {
-        release_slow();
-        run_t(CLIENT, &["systemctl", "is-active", "burst"], 60).code != 0
-    });
+    retry(&[(CLIENT, "burst")], "two builds queued", || queued() == 2);
+    release_until_done("burst");
     assert_unit_success("burst");
-    retry(10, "queue empty", || queued() == 0);
+    retry(&[], "queue empty", || queued() == 0);
     let waits = gauge(
         leader(),
         &format!(r#"nix_grpc_queue_seconds_count{{system="{sys}"}}"#),
@@ -753,7 +743,7 @@ fn required_system_features_are_placed_or_refused() {
     let vip = format!(
         r#"map (tag: import {job} {{ inherit tag; features = ["vip"]; }}) ["f1" "f2" "f3"]"#
     );
-    let o = run_t(
+    let o = run(
         CLIENT,
         &[
             "nix",
@@ -767,7 +757,6 @@ fn required_system_features_are_placed_or_refused() {
             &vip,
             "--impure",
         ],
-        300,
     );
     assert_eq!(o.code, 0, "{}", o.combined());
     let out = o.combined();
@@ -811,15 +800,15 @@ fn required_system_features_are_placed_or_refused() {
         r#"nix_grpc_sched_system{{features="gpu",kind="unplaceable",system="{}"}}"#,
         system()
     );
-    retry(60, "one unplaceable build", || {
+    retry(&[(CLIENT, "gpu")], "one unplaceable build", || {
         gauge(leader(), &unplaceable) == 1
     });
-    retry(60, "gpu build failed", || {
+    retry(&[], "gpu build failed", || {
         unit_result(CLIENT, "gpu") == "exit-code"
     });
     let out = query(CLIENT, &["journalctl", "-u", "gpu", "-o", "cat"]);
     assert!(out.contains("features {gpu}"), "{out}");
-    retry(30, "no unplaceable build", || {
+    retry(&[], "no unplaceable build", || {
         gauge(leader(), &unplaceable) == 0
     });
 }
@@ -846,13 +835,13 @@ fn low_disk_drains_a_worker_and_builds_go_to_the_other() {
             "/nix/.rw-store/fill",
         ],
     );
-    wait_journal_above(WORKER1, UNIT, down, down0, 30);
+    wait_journal_above(WORKER1, UNIT, down, down0, &[UNIT]);
     let top = build(&envoy(), "drain", &[]);
     assert_eq!(holders(&top), [WORKER2]);
     succeed(WORKER1, &["rm", "/nix/.rw-store/fill"]);
-    wait_journal_above(WORKER1, UNIT, up, up0, 30);
+    wait_journal_above(WORKER1, UNIT, up, up0, &[UNIT]);
     // The scheduler hears of it a moment after the worker logs it.
-    retry(30, "the scheduler counts the worker's slots again", || slots() == slots0);
+    retry(&[], "the scheduler counts the worker's slots again", || slots() == slots0);
 }
 
 /// The balancer sends a request to the worker in its `x-nix-worker` header,
@@ -931,7 +920,7 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
     let users = format!(
         r#"map (f: (import {dep} {{ tag = "{tag}"; salt = f; features = [ "vip" ]; jobFeatures = [ f ]; }}).job) [ "vip" "w2" ]"#
     );
-    let o = run_t(
+    let o = run(
         CLIENT,
         &[
             "nix",
@@ -946,7 +935,6 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
             "--expr",
             &users,
         ],
-        300,
     );
     assert_eq!(o.code, 0, "{}", o.combined());
     assert!(
