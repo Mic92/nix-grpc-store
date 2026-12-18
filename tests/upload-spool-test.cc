@@ -55,12 +55,39 @@ void discardedBytesAreNotKept()
     assert(readBack(reader, kept.size()) == kept);
 }
 
+// The buffer must not contain bytes of the next NAR.
+void readerStopsAtItsRange()
+{
+    nixgrpc::NarSpool spool;
+    std::string const first = "first";
+    std::string const second(100, 'n');
+    nix::StringSource firstSource(first);
+    nix::StringSource secondSource(second);
+    auto const range = spool.add(firstSource, first.size());
+    spool.add(secondSource, second.size());
+
+    auto reader = spool.reader(range);
+    std::string got;
+    for (std::size_t i = 0; i < first.size(); i++) {
+        got += readBack(reader, 1);
+    }
+    assert(got == first);
+    bool tooLong = false;
+    try {
+        readBack(reader, 1);
+    } catch (nixgrpc::NarTooLong &) {
+        tooLong = true;
+    }
+    assert(tooLong);
+}
+
 } // namespace
 
 auto main() -> int
 try {
     manyNarsNeedOneDescriptor();
     discardedBytesAreNotKept();
+    readerStopsAtItsRange();
     return 0;
 } catch (...) {
     return 1;
