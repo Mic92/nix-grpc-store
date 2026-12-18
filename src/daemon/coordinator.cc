@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stop_token>
@@ -44,6 +45,7 @@
 #include "client/retry-pause.hh"
 #include "daemon-probe.hh"
 #include "keepalive.hh"
+#include "local-store.hh"
 #include "logfmt.hh"
 #include "metrics.hh"
 #include "nix_remote.grpc.pb.h"
@@ -382,6 +384,15 @@ void Coordinator::watchLocalDaemon(Builder & bld, const std::stop_token & stop)
     }
 }
 
+auto Coordinator::room() const -> uint64_t
+{
+    struct statvfs vfs{};
+    if (statvfs(options.storeDir.c_str(), &vfs) != 0) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return LocalStore::room(vfs);
+}
+
 void Coordinator::tick()
 {
     if (!builder) {
@@ -392,7 +403,7 @@ void Coordinator::tick()
     if (options.minFree == 0 || statvfs(options.storeDir.c_str(), &vfs) != 0) {
         return;
     }
-    const bool healthy = static_cast<uint64_t>(vfs.f_bavail) * vfs.f_frsize >= options.minFree;
+    const bool healthy = LocalStore::room(vfs) >= options.minFree;
     if (lastHealthy.exchange(healthy) != healthy) {
         logLine(LogLevel::info, {{"event", healthy ? "healthy" : "unhealthy"}, {"reason", std::string(Builder::name(Builder::Unavailable::lowDisk))}});
         builder->setUnavailable(Builder::Unavailable::lowDisk, !healthy);

@@ -83,6 +83,9 @@ public:
     // Before Shutdown(): peers of the scheduler are told to reconnect rather
     // than left to find a dead stream.
     void restarting();
+    // The bytes the store has room for now (LocalStore::room), no limit if
+    // that cannot be read.
+    [[nodiscard]] auto room() const -> uint64_t;
 
 private:
     const Options & options;
