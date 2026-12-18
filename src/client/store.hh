@@ -502,6 +502,7 @@ public:
 
         struct Bounced {
       bool refused = false; // the worker answered that it cannot serve builds now, or was not reachable
+      bool left = false;    // it went away or did not take the build: see exec::Bounce
     };
         struct MissingInput {
       StorePath path;

@@ -399,7 +399,8 @@ access rules, set `trustClients` (see above).
   * `reschedule-retries` (default 8) is how often a derivation whose
     assigned worker went away is handed back to the scheduler. The first
     retry is immediate, the next ones follow after 0.5 s, 1 s and 2 s,
-    and all later ones after 4 s.
+    and all later ones after 4 s. The first time each worker goes away
+    or does not take the build is not counted and not waited for.
   * `max-builds` (default 64) limits concurrent `BuildDerivation`
     streams.
   * `system` sends `x-nix-system` on every call, so a balancer also

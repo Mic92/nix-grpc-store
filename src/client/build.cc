@@ -148,7 +148,10 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   std::string missing;
   auto status = tryBuildDerivation(request, headers, res, missing);
   if (status.error_code() == grpc::StatusCode::NOT_FOUND) {
-    uploadDrvClosure(evalStore, {job.drvPath}, headers);
+    // Keeps the assignment there however long the upload takes.
+    auto uploadHeaders = headers;
+    uploadHeaders.emplace_back("x-nix-drv", request.drv_path());
+    uploadDrvClosure(evalStore, {job.drvPath}, uploadHeaders);
     status = tryBuildDerivation(request, headers, res, missing);
   }
   // Our own cancel ends the stream CANCELLED, and a dead worker looks the same.
@@ -169,7 +172,10 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
     if (status.error_code() != grpc::StatusCode::ABORTED) {
       printError("%s: %s, asking the scheduler again", job.drvPath.to_string(), firstLine(status.error_message()));
     }
-    return Bounced{.refused = status.error_code() == grpc::StatusCode::UNAVAILABLE};
+    {
+      auto const why = nixgrpc::bounceOf(status);
+      return Bounced{.refused = why.refused, .left = why.left};
+    }
   default:
     checkStatus(status, "BuildDerivation");
   }
@@ -342,7 +348,7 @@ struct GrpcStore::Run {
         work->job->result = std::move(*result);
         exe.finished(work->jid, succeeded);
       } else if (const auto * bounce = std::get_if<Bounced>(&res)) {
-        exe.bounced(work->jid, std::chrono::steady_clock::now(), bounce->refused);
+        exe.bounced(work->jid, std::chrono::steady_clock::now(), {.refused = bounce->refused, .left = bounce->left});
       }
             flushLocked();
     }
@@ -360,7 +366,9 @@ struct GrpcStore::Run {
     auto const producer = work.job->farmInputs.find(path);
     if (producer == work.job->farmInputs.end()) {
       warn("%s: worker lacks '%s', uploading it again", work.job->drvPath.to_string(), pathS);
-      store.uploadDrvClosure(evalStore, {work.job->drvPath}, store.routingFor(work.job->drv, work.where.addr, work.where.system));
+      auto headers = store.routingFor(work.job->drv, work.where.addr, work.where.system);
+      headers.emplace_back("x-nix-drv", std::string(work.job->drvPath.to_string()));
+      store.uploadDrvClosure(evalStore, {work.job->drvPath}, headers);
       return Bounced{};
     }
     warn("%s: farm lacks '%s', building '%s' too", work.job->drvPath.to_string(), pathS,
