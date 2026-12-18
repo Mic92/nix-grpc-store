@@ -95,9 +95,16 @@ scheduler keeps building. The scheduler waits a minute for it to
 reconnect before it starts those builds on another builder, or less if
 a client reports that it cannot reach the builder.
 
-When a client loses its connection, the builder keeps the build running
-for a minute so that the client can reattach. Ctrl-C stops the build
-immediately.
+When the stream of a build is reset on its way, the builder keeps the
+build running. The client asks the scheduler again and attaches to the
+build. Otherwise, when the client finds the builder unreachable, the
+scheduler stops the build and starts it again, unless another client
+waits for it there. The scheduler stops a build when its client cancels
+it, as Ctrl-C does, or a minute after the client's connection to the
+scheduler broke without the client returning. The minute is the
+scheduler's: it starts once a scheduler that knows the build is
+connected to its builder. This holds for older clients too, which send
+no Cancel: Ctrl-C on one stops its build only when that minute ends.
 
 ## Before you begin
 
@@ -371,6 +378,25 @@ remaining builds are killed and their clients are sent to another
 worker. A second SIGTERM cancels the builds immediately. `nixos-rebuild
 switch` only signals the worker, and the next connection starts the new
 generation.
+
+**Upgrade a single node.** A node that is its own scheduler's only
+builder (both roles, no `scheduler`, socket-activated) has no other
+builder to take new builds while it drains. There a reload, and so
+`nixos-rebuild switch`, starts the new generation at once instead: it
+takes over the sockets and the scheduler and becomes the unit's main
+process, and the old process finishes the builds it runs beside it and
+then exits (`event=handed_over`, later `event=predecessor_exited`, in
+the journal). New builds go to the new generation from the moment the
+reload returns; until the old one is done the node runs the builds of
+both, up to twice `max-jobs`. The new generation neither stops nor idles
+out before the old one has exited, so that systemd does not end the unit
+under the old one's builds. If the new generation cannot start, the
+reload fails and the old one serves on; one that hangs once it has the
+sockets is given up after 120 s. If it crashes after the takeover,
+systemd stops the unit and the old one's builds go with it. `stop` and
+`restart` still drain first and take no builds meanwhile. So does the
+first reload after an upgrade from a daemon without takeovers: its main
+process offers none, so the reload sends it SIGTERM as it did before.
 
 **Restart the scheduler.** This is safe at any time, see [How it
 works](#how-it-works). New builds wait until it is back, or until
