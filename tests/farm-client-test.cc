@@ -120,6 +120,8 @@ void testPush(Suite & tst, nixgrpc::PushProcess & push)
     tst.check(throws("/nix/store/fail") == "error", "push error surfaces as exception");
     tst.check(throws("/nix/store/crash") == "error", "dead child fails the waiter");
     tst.check(throws("/nix/store/z") == "ok", "child is respawned");
+    tst.check(throws("/nix/store/verbose") == "error", "an ack line of megabytes fails the waiter");
+    tst.check(throws("/nix/store/z3") == "ok", "push usable after an ack line of megabytes");
     {
         bool stop = false;
         std::thread canceller([&] -> void {
