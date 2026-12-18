@@ -46,6 +46,15 @@ struct Expected
         std::condition_variable cv;
         std::atomic<bool> revoked{false}; // scheduler moved the drv to a worker further along
         std::atomic<unsigned> attached{0};  // callers waiting in attach(); the build outlives its first caller for them
+        // A caller came for it: a call that broke may come back, and only
+        // a Revoke says that none will, also for a client that does not
+        // cancel at the scheduler.
+        std::atomic<bool> kept{false};
+        // Nobody waits for the build and nobody will: it ends.
+        [[nodiscard]] auto uncalled(bool callerGone) const -> bool
+        {
+            return callerGone && attached == 0 && !kept;
+        }
         bool finished = false;
         std::string resultWire; // BuildDerivationDone serialised
         // Written before `finished`.
@@ -102,6 +111,7 @@ public:
     // caller's assignment, 0 if it does not say. Waits a short while for an
     // assignment that is still on its way.
     auto claim(const std::string & drvPath, uint64_t assignId = 0) -> bool;
+    // Marks the build kept (Expected::Shared::kept).
     auto admit(const std::string & drvPath) -> std::optional<Admission>;
     void finished(
         const std::string & drvPath,

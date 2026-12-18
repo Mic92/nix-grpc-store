@@ -79,7 +79,7 @@ pub fn build(store: &str, tag: &str, extra: &[&str]) -> String {
 pub fn holders(path: &str) -> Vec<Node> {
     WORKERS
         .into_iter()
-        .filter(|&w| run_t(w, &["test", "-e", path], 60).code == 0)
+        .filter(|&w| run(w, &["test", "-e", path]).code == 0)
         .collect()
 }
 
@@ -183,15 +183,11 @@ pub fn unhealthy(cluster: &str) -> Vec<Node> {
 pub fn wait_members(cluster: &str, want: &[Node]) {
     let mut want = want.to_vec();
     want.sort_by_key(|n| n.0);
-    retry(
-        90,
-        &format!("healthy members of {cluster} are {want:?}"),
-        || {
-            let mut got = members(cluster);
-            got.sort_by_key(|n| n.0);
-            got == want
-        },
-    );
+    retry(&[], &format!("healthy members of {cluster} are {want:?}"), || {
+        let mut got = members(cluster);
+        got.sort_by_key(|n| n.0);
+        got == want
+    });
 }
 
 pub fn leader() -> Node {
@@ -222,42 +218,41 @@ pub fn farm_ready() {
     static READY: Once = Once::new();
     READY.call_once(|| {
         wait_members(&system(), &WORKERS);
-        retry(60, "one scheduler with both workers", settled);
+        retry(&[], "one scheduler with both workers", settled);
     });
     // A test that stopped a daemon and then failed must not fail every later one.
     for w in WORKERS {
-        run_t(
+        run(
             w,
             &[
                 "sh",
                 "-c",
                 "systemctl is-active -q nix-grpc-daemon.service || systemctl start nix-grpc-daemon.service",
             ],
-            60,
         );
     }
-    retry(60, "one scheduler with both workers", settled);
+    retry(&[], "one scheduler with both workers", settled);
 }
 
 pub fn building() -> Vec<Node> {
     WORKERS
         .into_iter()
-        .filter(|&w| run_t(w, BUILDER, 60).code == 0)
+        .filter(|&w| run(w, BUILDER).code == 0)
         .collect()
 }
 
 pub fn release_slow() {
     for w in WORKERS {
-        run_t(w, &["pkill", "-f", "read -t [9]0 x"], 60);
+        run(w, &["pkill", "-f", "read -t [9]0 x"]);
     }
 }
 
 /// Keeps releasing: a build that died with its worker starts again only once
 /// the scheduler has reassigned it.
-pub fn release_until_done(unit: &str, secs: u64) {
-    retry(secs, &format!("{unit} finished"), || {
+pub fn release_until_done(unit: &str) {
+    retry(&[], &format!("{unit} ended, its slow builds released"), || {
         release_slow();
-        run_t(CLIENT, &["systemctl", "is-active", "-q", unit], 60).code != 0
+        ended(CLIENT, unit)
     });
 }
 
@@ -283,10 +278,10 @@ pub fn spawn_build(unit: &str, tag: &str) {
     );
 }
 
-pub fn wait_unit_done(units: &str, secs: u64) {
-    let mut cmd = vec!["sh", "-c", r#"! systemctl is-active "$@""#, "sh"];
-    cmd.extend(units.split_whitespace());
-    wait_until_succeeds(CLIENT, &cmd, secs);
+pub fn wait_unit_done(units: &str) {
+    for unit in units.split_whitespace() {
+        retry(&[], &format!("{unit} ended"), || ended(CLIENT, unit));
+    }
 }
 
 pub fn assert_unit_success(unit: &str) {
@@ -303,13 +298,16 @@ pub fn attached() -> i64 {
 }
 
 pub fn wait_attached(before: i64) {
-    retry(30, "a second client joined the build", || {
+    retry(&[], "a second client joined the build", || {
         attached() > before
     });
 }
 
-pub fn wait_building() {
-    retry(60, "a slow build is running", || !building().is_empty());
+/// Waits for a slow build to run, which the client in `unit` asked for.
+pub fn wait_building(unit: &str) {
+    retry(&[(CLIENT, unit)], "a slow build is running", || {
+        !building().is_empty()
+    });
 }
 
 /// Deletes the NAR of `path` from the bucket without telling niks3.

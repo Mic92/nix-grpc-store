@@ -3,8 +3,10 @@
 // routing headers and gRPC runtime lifetime.
 
 #include <exception>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -33,6 +35,14 @@ class Call
   // Shared with the callback: Nix calls it from a copy, outside its lock,
   // so it can still run after this Call unregistered it.
   std::shared_ptr<grpc::ClientContext> context = std::make_shared<grpc::ClientContext>();
+  // Shared with the callback for the same reason; what it runs is not.
+  struct Leave
+  {
+    explicit Leave(std::function<void()> run) : run(std::move(run)) {}
+    std::function<void()> run;
+    std::mutex mutex;
+  };
+  std::shared_ptr<Leave> leave;
   std::unique_ptr<nix::InterruptCallback> onInterrupt;
 
 public:
@@ -43,13 +53,42 @@ public:
     nix::checkInterrupt();
   }
 
+  // For a call that has something to say before it ends: SIGINT runs
+  // `run`, which must make the call end, and does not cancel.
+  explicit Call(std::function<void()> run)
+    : leave(std::make_shared<Leave>(std::move(run)))
+    , onInterrupt(nix::createInterruptCallback([leave = leave] -> void {
+        std::scoped_lock const lock(leave->mutex);
+        if (leave->run) {
+          leave->run();
+        }
+      }))
+  {
+    try {
+      nix::checkInterrupt();
+    } catch (...) {
+      forget();
+      throw;
+    }
+  }
+
   Call(const Call &) = delete;
   Call(Call &&) = delete;
   auto operator=(const Call &) -> Call & = delete;
   auto operator=(Call &&) -> Call & = delete;
-  ~Call() = default;
+  ~Call() { forget(); }
 
   [[nodiscard]] auto ctx() -> grpc::ClientContext & { return *context; }
+
+private:
+  // Waits for a `run` under way; none starts after it.
+  void forget()
+  {
+    if (leave) {
+      std::scoped_lock const lock(leave->mutex);
+      leave->run = nullptr;
+    }
+  }
 };
 
 // The server rejects an expired client cert during the TLS handshake, which
