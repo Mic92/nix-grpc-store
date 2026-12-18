@@ -24,6 +24,7 @@ using nix::remote::WorkerMsg;
 Builder::Builder(Config config, Metrics & metrics)
     : config(std::move(config))
     , metrics(metrics)
+    , maxJobs_(this->config.maxJobs)
 {
     for (auto const why : {Unavailable::stopping, Unavailable::lowDisk, Unavailable::localDaemonDown}) {
         metrics.unavailable(name(why), false);
@@ -185,7 +186,7 @@ auto Builder::hello() -> WorkerMsg
     for (const auto & feat : config.features) {
         hel->add_features(feat);
     }
-    hel->set_max_jobs(config.maxJobs);
+    hel->set_max_jobs(maxJobs_);
     auto lck = state.lock();
     lck->newestExpect = 0; // a new session, maybe of a new scheduler, counts anew
     // A slot nobody claimed is dropped, not reported: the scheduler would
@@ -212,6 +213,19 @@ auto Builder::greet() -> bool
         return send(msg);
     }
     return true;
+}
+
+void Builder::setMaxJobs(uint32_t maxJobs)
+{
+    std::scoped_lock const lock(unavailableMutex);
+    if (maxJobs_.exchange(maxJobs) == maxJobs || !greeted_) {
+        return;
+    }
+    // A Load always states the drain: repeat it.
+    WorkerMsg msg;
+    msg.mutable_load()->set_draining(draining());
+    msg.mutable_load()->set_max_jobs(maxJobs);
+    send(msg);
 }
 
 void Builder::onAvailability(std::function<void(bool)> changed)
