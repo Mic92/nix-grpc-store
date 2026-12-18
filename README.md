@@ -439,6 +439,9 @@ access rules, set `trustClients` (see above).
     publishes build outputs and uploads to a niks3 cache. The daemon
     authenticates with a bearer token, a client certificate (defaults to
     `--tls-cert/--tls-key`), or both.
+  * `--session-ttl SECS` is how long a client's session keeps the paths
+    it was told are present, uploaded or built from the garbage collector
+    after its last call, 3600 by default.
   * `--log-level info|debug` sets the access log verbosity, `info` by
     default.
 
