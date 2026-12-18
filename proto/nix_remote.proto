@@ -104,6 +104,10 @@ message StoreInfoReply {
 message FetchNarsRequest {
   // Store paths to send, streamed back in this order.
   repeated string paths = 1;
+  // How much of the first path's NAR the client already has, from a call
+  // that was cut off: the server sends the rest. Past the NAR's end:
+  // OUT_OF_RANGE.
+  uint64 offset = 2;
 }
 
 // One frame of a NAR download. The concatenation of all `data` fields in one
@@ -117,6 +121,12 @@ message NarFrame {
   uint32 path_index = 1;
   bytes data = 2;
   bool eof = 3;
+  // The request's `offset`, in a first frame without data, when it is not 0:
+  // a client then knows the server resumes there and does not start over.
+  uint64 offset = 4;
+  // The NAR's hash (SRI), in each path's first frame: a resumed path must
+  // come from the same NAR as its start, and a retry may reach another node.
+  string nar_hash = 5;
 }
 
 // Build log of a derivation built on the server. `drv_path` is a store path

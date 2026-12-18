@@ -170,6 +170,124 @@ fn build_log_of_a_bad_name_is_invalid_argument() {
     );
 }
 
+fn varint(buf: &[u8], pos: &mut usize) -> u64 {
+    let mut value = 0;
+    for shift in (0..).step_by(7) {
+        let byte = buf[*pos];
+        *pos += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            break;
+        }
+    }
+    value
+}
+
+/// Bytes as a `printf` format.
+fn octal(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("\\{b:03o}")).collect()
+}
+
+#[derive(Default)]
+struct NarFrame {
+    data: Vec<u8>,
+    eof: bool,
+    offset: u64,
+    nar_hash: String,
+}
+
+/// A raw FetchNars call for one path via curl: the grpc-status line and the frames.
+fn fetch_nars(name: &str, offset: u64) -> (String, Vec<NarFrame>) {
+    let mut body = vec![0x0a, u8::try_from(name.len()).unwrap()];
+    assert!(name.len() < 100);
+    body.extend(name.bytes());
+    if offset != 0 {
+        assert!(offset < 1 << 14);
+        body.extend([0x10, (offset & 0x7f) as u8 | 0x80, (offset >> 7) as u8]);
+    }
+    let mut request = vec![0, 0, 0, 0, u8::try_from(body.len()).unwrap()];
+    request.extend(body);
+    let out = succeed(&[
+        "sh",
+        "-c",
+        r#"printf "$1" > /tmp/fetch.req
+curl -sS --http2-prior-knowledge -H 'content-type: application/grpc' -H 'te: trailers' \
+  --data-binary @/tmp/fetch.req -D /tmp/fetch.hdr -o /tmp/fetch.resp \
+  http://127.0.0.1:50051/nix.remote.NixRemote/FetchNars
+grep -i '^grpc-status' /tmp/fetch.hdr | tr -d '\r'
+echo ---
+od -An -v -tx1 /tmp/fetch.resp"#,
+        "sh",
+        &octal(&request),
+    ]);
+    let (status, hex) = out.split_once("---").unwrap();
+    let resp: Vec<u8> = hex
+        .split_whitespace()
+        .map(|byte| u8::from_str_radix(byte, 16).unwrap())
+        .collect();
+    let mut frames = Vec::new();
+    let mut pos = 0;
+    while pos < resp.len() {
+        let len = u32::from_be_bytes(resp[pos + 1..pos + 5].try_into().unwrap()) as usize;
+        pos += 5;
+        let end = pos + len;
+        let mut frame = NarFrame::default();
+        while pos < end {
+            let tag = varint(&resp, &mut pos);
+            let value = varint(&resp, &mut pos);
+            let bytes = if tag & 7 == 2 {
+                pos += value as usize;
+                &resp[pos - value as usize..pos]
+            } else {
+                &resp[..0]
+            };
+            match tag >> 3 {
+                2 => frame.data = bytes.to_vec(),
+                3 => frame.eof = value != 0,
+                4 => frame.offset = value,
+                5 => frame.nar_hash = String::from_utf8(bytes.to_vec()).unwrap(),
+                _ => {}
+            }
+        }
+        frames.push(frame);
+    }
+    (status.trim().to_ascii_lowercase(), frames)
+}
+
+/// A FetchNars call with an offset gets the rest of the NAR, behind a first
+/// frame that says so; each call's first frame names the NAR. Without an
+/// offset, as from a client before resumes, the NAR comes whole.
+#[test]
+fn fetch_nars_resumes_at_the_offset() {
+    let p = hello_path();
+    let name = p.rsplit('/').next().unwrap();
+    let hash = succeed(&["nix", "hash", "path", p]);
+    let size = succeed(&["sh", "-c", r#"nix-store --dump "$1" | wc -c"#, "sh", p]);
+    let size: u64 = size.trim().parse().unwrap();
+    for offset in [0, 40] {
+        let (status, frames) = fetch_nars(name, offset);
+        assert_eq!(status, "grpc-status: 0");
+        assert_eq!(frames[0].offset, offset);
+        assert_eq!(frames[0].nar_hash, hash.trim());
+        assert_eq!(frames[0].data.is_empty(), offset != 0);
+        assert!(frames.last().unwrap().eof);
+        let data: Vec<u8> = frames.iter().flat_map(|frame| frame.data.clone()).collect();
+        // The stream is flushed, not ended: zstd writes the bytes and then complains.
+        succeed(&[
+            "sh",
+            "-c",
+            r#"nix-store --dump "$1" | tail -c +"$2" > /tmp/fetch.rest
+printf "$3" | zstd -dc 2> /dev/null | cmp - /tmp/fetch.rest"#,
+            "sh",
+            p,
+            &(offset + 1).to_string(),
+            &octal(&data),
+        ]);
+    }
+    let (status, _) = fetch_nars(name, size + 1);
+    assert_eq!(status, "grpc-status: 11");
+}
+
 #[test]
 fn copy_to_a_local_scratch_store() {
     let p = hello_path();
