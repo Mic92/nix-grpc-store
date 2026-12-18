@@ -248,6 +248,20 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
             options.sandboxWrite.emplace_back(next());
         } else if (arg == "--min-free") {
             options.minFree = parseSize(next());
+        } else if (arg == "--take-over") {
+            // NOLINTNEXTLINE(misc-include-cleaner): pid_t comes from <unistd.h>.
+            auto pid = parseInt<pid_t>(next());
+            // Not 0 or below: kill() reads those as groups of processes.
+            if (!pid || *pid <= 0) {
+                throw nix::Error("--take-over expects the PID of the unit's main process");
+            }
+            options.takeOverFrom = pid;
+        } else if (arg == "--max-linger") {
+            auto secs = parseInt<unsigned>(next());
+            if (!secs) {
+                throw nix::Error("--max-linger expects a non-negative integer");
+            }
+            options.maxLinger = std::chrono::seconds(*secs);
         } else {
             throw nix::Error("unknown flag '%s'", arg);
         }
