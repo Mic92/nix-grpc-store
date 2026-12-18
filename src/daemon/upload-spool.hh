@@ -31,13 +31,16 @@ struct NarTooLong : nix::Error
     using nix::Error::Error;
 };
 
-// pread keeps the offset the spool appends at.
-class RangeSource : public nix::Source
+// pread keeps the offset the spool appends at. Buffered because the NAR
+// parser reads a few bytes at a time.
+// NOLINTNEXTLINE(misc-multiple-inheritance): inherited from nix::BufferedSource
+class RangeSource : public nix::BufferedSource
 {
 public:
     RangeSource(int descriptor, SpoolRange range) : descriptor_(descriptor), pos_(range.offset), end_(range.offset + range.size) {}
 
-    auto read(char * data, std::size_t len) -> std::size_t override
+protected:
+    auto readUnbuffered(char * data, std::size_t len) -> std::size_t override
     {
         if (pos_ == end_) {
             throw NarTooLong("an uploaded NAR is longer than its declared size");
