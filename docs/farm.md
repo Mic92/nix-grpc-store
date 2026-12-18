@@ -180,7 +180,10 @@ services.nix-grpc-daemon = {
 Repeat for every node. Builders for different systems use the same
 config. `nix.settings.system-features` decides which
 `requiredSystemFeatures` a builder accepts. A derivation that needs
-`kvm` only goes to builders that list it. A builder also accepts the
+`kvm` only goes to builders that list it. As for nix-daemon, enabled
+experimental features add to them: `ca-derivations` and `recursive-nix`
+add themselves, and from Nix 2.36 `dynamic-derivations` adds
+`builder-rpc-v0`. A builder also accepts the
 systems in `nix.settings.extra-platforms` (binfmt, Rosetta) and in
 `extraSystems` (e.g. ones the nix-daemon hands to `external-builders`).
 Add each of them to the balancer's `systems`. A scheduler-only node uses
@@ -306,7 +309,21 @@ before the build, and which ones serve `builders-use-substitutes`
 downloads.
 
 The CI certificate needs the `trusted` role, since the hook uploads
-locally built, unsigned store paths.
+locally built, unsigned store paths. The farm does not build impure
+derivations: the hook refuses them.
+
+Floating content-addressed derivations build on the farm through the
+hook only: `nix build --store grpc://…` (Step 4) turns them down. The
+CI host and the builders need the `ca-derivations` experimental
+feature, and the `buildMachines` entry must list `ca-derivations`,
+which Nix requires of these derivations. Impure derivations require it
+too, so leave it out on a CI host that builds those itself. The CI host
+records the realisations of what the farm built. The farm answers no
+realisation query, so a CI host without the realisation substitutes it
+by build trace or hands the derivation to the farm again. niks3 uploads
+the build traces of floating outputs, so the cache can hold traces of
+two builds of a multi-output derivation that does not build
+reproducibly, and Nix can then substitute outputs of both.
 
 If `nix.firewall` restricts what `nix-daemon.service` may connect to,
 port 50051 is already allowed. For a balancer on another port set
@@ -356,7 +373,10 @@ and comma-joined like `features="big-parallel,kvm"`). `running`,
 `workers`, `slots` and `free` are labelled with what the builders offer,
 under their native system. So a plain x86_64 group scales on
 `{system="x86_64-linux",features=""}` and a kvm group on
-`{system="x86_64-linux",features="kvm"}` independently. `unplaceable`
+`{system="x86_64-linux",features="kvm"}` independently. What builders
+offer includes the features their experimental features add, here and
+in `nix_grpc_build_info`: a kvm group with `ca-derivations` enabled is
+`{features="ca-derivations,kvm"}`. `unplaceable`
 counts queued builds that no connected builder could take at all, so a
 group does not grow for builds it cannot run. Scale a group on `queued -
 unplaceable` for its label set. Scaling down drains the builder, see
