@@ -74,6 +74,10 @@
   "--max-jobs"
   (toString cfg.maxJobs)
 ]
+++ lib.optionals (cfg.machinesFile != null) [
+  "--machines-file"
+  cfg.machinesFile
+]
 ++ lib.optionals (cfg.lookupThreads != null) [
   "--lookup-threads"
   (toString cfg.lookupThreads)

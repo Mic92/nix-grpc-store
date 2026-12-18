@@ -72,7 +72,7 @@ void testFreeIndex()
     assert(fi.get(3) == -5 && *fi.emptiest() == 2);
     fi.set(2, 0);
     assert(!fi.emptiest());
-    fi.set(4, 100); // clamped bucket, value kept
+    fi.set(4, 100);
     assert(fi.get(4) == 100 && *fi.emptiest() == 4);
 }
 
