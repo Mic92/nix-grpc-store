@@ -198,6 +198,28 @@ def test_priority_class_is_set_per_component_and_group_only_on_request() -> None
     assert pod("priority-class", "lb")["priorityClassName"] == "farm"
 
 
+@pytest.mark.parametrize("deployment", ["worker-x86", "scheduler-0"])
+def test_api_token_is_mounted_only_for_workload_identity(deployment: str) -> None:
+    assert pod("default", deployment)["automountServiceAccountToken"] is True
+    # The niks3 token comes from a projected volume of its own.
+    spec = pod("niks3-token-only", deployment)
+    assert spec["automountServiceAccountToken"] is False
+    assert dig(named(spec["volumes"], "niks3-token"), "projected") is not None
+
+
+@pytest.mark.parametrize("name", ["default", "no-sandbox", "privileged-sandbox"])
+def test_worker_containers_cannot_escalate_unless_privileged(name: str) -> None:
+    spec = pod(name, "worker-x86")
+    for box in spec["initContainers"] + spec["containers"]:
+        sc = box.get("securityContext", {})
+        if sc.get("privileged"):
+            assert "allowPrivilegeEscalation" not in sc
+        else:
+            assert sc.get("allowPrivilegeEscalation") is False, box["name"]
+    daemon = container(name, "worker-x86", "nix-daemon")["securityContext"]
+    assert daemon.get("privileged", False) == (name == "privileged-sandbox")
+
+
 @pytest.mark.parametrize("name", ["default", "cert-manager", "in-cluster"])
 def test_worker_is_not_ready_once_its_nix_daemon_container_died(name: str) -> None:
     probe = container(name, "worker-x86", "nix-grpc-daemon")["readinessProbe"]
