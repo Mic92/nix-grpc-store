@@ -304,14 +304,14 @@ private:
     }
 
     // Writers only: a session pins disk until it expires.
-    void holdForSession(const Rpc & rpc, const std::vector<nix::StorePath> & paths)
+    void holdForSession(const Rpc & rpc, const std::vector<nix::StorePath> & paths, nixgrpc::SessionRoots::Hold why)
     {
         if (rpc.caller.role < nixgrpc::Role::write) {
             return;
         }
         auto const & meta = rpc.context->client_metadata();
         if (auto const found = meta.find("x-nix-session"); found != meta.end()) {
-            sessions.hold(std::string_view(found->second.data(), found->second.size()), paths);
+            sessions.hold(std::string_view(found->second.data(), found->second.size()), paths, why);
         }
     }
 
@@ -403,7 +403,7 @@ public:
             std::vector<std::string> valid;
             nixgrpc::Metrics::Phase phase(metrics, "QueryValidPaths", "query");
             auto const here = localStore->queryValidPaths(paths, substitute ? nix::Substitute : nix::NoSubstitute);
-                holdForSession(rpc, {here.begin(), here.end()});
+                holdForSession(rpc, {here.begin(), here.end()}, nixgrpc::SessionRoots::Hold::queried);
             for (const auto & path : here) {
                 reply->add_paths(std::string(path.to_string()));
                 valid.push_back(localStore->printStorePath(path));
@@ -532,7 +532,8 @@ public:
                 rpc,
                 imported | std::views::transform([&](const auto & path) -> nix::StorePath {
                     return localStore->parseStorePath(path);
-                }) | std::ranges::to<std::vector>());
+                }) | std::ranges::to<std::vector>(),
+                nixgrpc::SessionRoots::Hold::kept);
             phase.next("publish");
             publish(*localStore, imported, cancelled);
             phase.done();
@@ -1138,7 +1139,7 @@ public:
             for (auto & [name, path] : staticOutputs(*localStore, drv)) {
                 held.push_back(std::move(path));
             }
-            holdForSession(rpc, held);
+            holdForSession(rpc, held, nixgrpc::SessionRoots::Hold::kept);
 
             nix::remote::BuildDerivationChunk chunk;
             nixgrpc::Metrics::Inputs inputs;
@@ -1466,8 +1467,12 @@ try {
     builder.AddChannelArgument(GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS, minPingIntervalMs);
     auto const creds = nixgrpc::makeServerCredentials(options);
     std::shared_ptr<grpc::experimental::ExternalConnectionAcceptor> acceptor;
+    int port = 0;
     if (listenFds.empty()) {
-        builder.AddListeningPort(options.listen, creds);
+        // The port is this daemon's alone: with gRPC's default SO_REUSEPORT a
+        // second daemon on it would start too and take some of the connections.
+        builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
+        builder.AddListeningPort(options.listen, creds, &port);
     } else {
         options.listen = "systemd";
         acceptor = builder.experimental().AddExternalConnectionAcceptor(
@@ -1491,9 +1496,16 @@ try {
         nixgrpc::acceptInto(listenFds, acceptor);
     }
 
-    nixgrpc::logLine(
-        nixgrpc::LogLevel::info,
-        {{"event", "startup"}, {"listen", options.listen}, {"proxy_socket", options.socketPath}});
+    // The ports as bound, also for port 0, so that whoever started the daemon
+    // on port 0 can find where it listens. A unix socket has no port: gRPC
+    // gives 1 for it, which the line does not repeat.
+    std::vector<nixgrpc::LogField> startup{{"event", "startup"}, {"listen", options.listen}};
+    if (!options.listen.starts_with(unixPrefix)) {
+        startup.emplace_back("port", listenFds.empty() ? std::to_string(port) : "activated");
+    }
+    startup.emplace_back("metrics_port", std::to_string(metrics.port()));
+    startup.emplace_back("proxy_socket", options.socketPath);
+    nixgrpc::logLine(nixgrpc::LogLevel::info, startup);
     coord.start(*server);
     if (tunnelled && coord.builder) {
         startTunnels(tunnels, options, std::move(tunnelled), *coord.builder);
