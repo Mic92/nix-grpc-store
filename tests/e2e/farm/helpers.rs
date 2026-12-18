@@ -5,6 +5,8 @@ pub const LB: Node = Node("lb");
 pub const WORKER1: Node = Node("worker1");
 pub const WORKER2: Node = Node("worker2");
 pub const WORKERS: [Node; 2] = [WORKER1, WORKER2];
+/// What a low-disk test fills a worker's store with.
+pub const FILL: &str = "/nix/.rw-store/fill";
 
 pub const UNIT: &str = "nix-grpc-daemon";
 
@@ -217,14 +219,17 @@ pub fn settled() -> bool {
 }
 
 pub fn farm_ready() {
-    // A test that stopped a daemon and then failed must not fail every later one.
+    // A test that stopped a daemon or filled a store and then failed must
+    // not fail every later one.
     for w in WORKERS {
         run_t(
             w,
             &[
                 "sh",
                 "-c",
-                "systemctl is-active -q nix-grpc-daemon.service || systemctl start nix-grpc-daemon.service",
+                r#"rm -f "$1"; systemctl is-active -q nix-grpc-daemon.service || systemctl start nix-grpc-daemon.service"#,
+                "sh",
+                FILL,
             ],
             60,
         );
