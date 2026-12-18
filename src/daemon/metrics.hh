@@ -19,6 +19,7 @@ namespace nixgrpc {
 class Metrics
 {
     std::shared_ptr<prometheus::Registry> registry = std::make_shared<prometheus::Registry>();
+    std::string listen;
     std::unique_ptr<prometheus::Exposer> exposer;
 
     prometheus::Family<prometheus::Counter> * rpcs =
@@ -100,7 +101,7 @@ class Metrics
     prometheus::Family<prometheus::Gauge> * schedSystemFam =
         &prometheus::BuildGauge()
              .Name("nix_grpc_sched_system")
-             .Help("Scheduler state per system and feature set: queued, unplaceable, running, slots, free")
+             .Help("Scheduler state per system and feature set: queued, unplaceable, running, slots, free, lingering")
              .Register(*registry);
     // Touched on every scheduler message; Family::Add hashes the label map each time.
     prometheus::Gauge * schedQueuedGauge = &sched->Add({{"kind", "queued"}});
@@ -301,6 +302,11 @@ public:
     {
         schedSystemFam->Remove(gauge);
     }
+    [[nodiscard]] auto schedSystemNow(const std::string & system, const std::string & features, const std::string & kind) const
+        -> double
+    {
+        return schedSystemFam->Add({{"system", system}, {"features", features}, {"kind", kind}}).Value();
+    }
 
     void schedClients(int delta) const
     {
@@ -308,9 +314,19 @@ public:
     }
 
     // `listen` empty: keep counting but do not serve /metrics.
-    explicit Metrics(const std::string & listen)
+    explicit Metrics(std::string listen)
+        : listen(std::move(listen))
     {
-        if (!listen.empty()) {
+        serve(true);
+    }
+
+    // Off frees the port for a successor taking over, on serves again if the
+    // takeover failed. From one thread.
+    void serve(bool serving)
+    {
+        if (!serving) {
+            exposer.reset();
+        } else if (!exposer && !listen.empty()) {
             exposer = std::make_unique<prometheus::Exposer>(listen);
             exposer->RegisterCollectable(registry);
         }
