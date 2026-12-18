@@ -2,11 +2,14 @@
 // The long-running `niks3 push --stdin` child and acknowledged publishing through it.
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -14,6 +17,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -24,6 +28,9 @@
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 #include <nix/util/error.hh>
 #include <nix/util/sync.hh>
@@ -261,9 +268,12 @@ private:
                 drvPath = std::move(logs.front());
                 logs.pop_front();
             }
+            // Any failure, not only Nix's: at a limit of threads the child's
+            // reader cannot start (std::system_error), and an exception that
+            // left this thread would end the process.
             try {
                 sendLog(drvPath);
-            } catch (nix::Error & err) {
+            } catch (std::exception & err) {
                 logLine(LogLevel::info, {{"event", "build_log_push_failed"}, {"drv", drvPath}, {"why", err.what()}});
             }
         }
@@ -301,13 +311,16 @@ private:
         }
         nix::Pipe toChild;
         nix::Pipe fromChild;
+        nix::Pipe childErr;
         toChild.create();
         fromChild.create();
+        childErr.create();
         // dieWithParent (PDEATHSIG) fires when the forking gRPC thread exits.
         lck->pid = nix::startProcess(
             [&] -> void {
                 if (dup2(toChild.readSide.get(), STDIN_FILENO) == -1
-                    || dup2(fromChild.writeSide.get(), STDOUT_FILENO) == -1) {
+                    || dup2(fromChild.writeSide.get(), STDOUT_FILENO) == -1
+                    || dup2(childErr.writeSide.get(), STDERR_FILENO) == -1) {
                     throw nix::SysError("dup2");
                 }
                 nix::Strings const args(argv.begin(), argv.end());
@@ -315,10 +328,20 @@ private:
                 throw nix::SysError("exec %s", argv.front());
             },
             {.dieWithParent = false});
+        // The reader before the child is published: at a limit of threads
+        // (EAGAIN) it cannot start, and the child is reaped and the push
+        // fails to its caller; the next push starts another child.
+        try {
+            reader = std::thread([this,
+                                  acks = std::make_shared<nix::AutoCloseFD>(std::move(fromChild.readSide)),
+                                  errs = std::make_shared<nix::AutoCloseFD>(std::move(childErr.readSide))] -> void {
+                readAcks(acks->get(), ChildStderr(errs->get()));
+            });
+        } catch (...) {
+            lck->pid.kill();
+            throw;
+        }
         lck->stdinFd = std::make_shared<nix::AutoCloseFD>(std::move(toChild.writeSide));
-        reader = std::thread([this, acks = std::make_shared<nix::AutoCloseFD>(std::move(fromChild.readSide))] -> void {
-            readAcks(acks->get());
-        });
         logLine(LogLevel::info, {{"event", "niks3_push_started"}, {"pid", std::to_string(static_cast<pid_t>(lck->pid))}});
     }
 
@@ -326,11 +349,104 @@ private:
     // line fails the child, so it cannot stall the other pushes.
     static constexpr std::size_t maxAckLine = 1U << 20U;
 
-    void readAcks(int acksFd)
+    // The child's stderr is a pipe of its own, copied to ours through
+    // logText by the child's reader. Were it ours, a stderr whose reader
+    // holds it up would put the child to sleep in its write (niks3 push logs
+    // a line for each NAR it uploads before it acks), and no ack would come.
+    class ChildStderr
+    {
+    public:
+        explicit ChildStderr(int errFd)
+            : errFd(errFd)
+        {
+        }
+
+        // For poll: -1, which poll passes over, once the pipe ended.
+        [[nodiscard]] auto fd() const -> int
+        {
+            return open ? errFd : -1;
+        }
+
+        // Copies what the pipe holds now, so the read does not block. Each
+        // line it completes is logged; the rest of a line waits for its end,
+        // but at maxAckLine bytes it goes as a line of its own. Where poll
+        // said the pipe is readable, nothing held means it ended.
+        void copy()
+        {
+            int held = 0;
+            if (::ioctl(errFd, FIONREAD, &held) != 0) { // NOLINT(cppcoreguidelines-pro-type-vararg,misc-include-cleaner)
+                throw nix::SysError("reading niks3 push's stderr");
+            }
+            auto const from = pending.size();
+            pending.resize(from + static_cast<std::size_t>(held));
+            auto const got = held > 0 ? DescriptorRead{errFd}(std::span<char>(pending).subspan(from)) : std::size_t{0};
+            pending.resize(from + got);
+            open = got != 0;
+            if (auto const end = pending.rfind('\n'); end != std::string::npos) {
+                logText(pending.substr(0, end + 1));
+                pending.erase(0, end + 1);
+            }
+            for (; pending.size() >= maxAckLine; pending.erase(0, maxAckLine)) {
+                logText(pending.substr(0, maxAckLine) + '\n');
+            }
+        }
+
+        // Once the child is reaped, what it wrote is in the pipe: that is
+        // copied, and no more. A process it left running may hold the pipe
+        // and write to it as fast as it is read. A last line without its
+        // newline gets one.
+        void finish()
+        {
+            try {
+                if (open) {
+                    copy();
+                }
+            } catch (std::exception &) { // NOLINT(bugprone-empty-catch): what the pipe held is lost
+            }
+            if (!pending.empty()) {
+                logText(pending + '\n');
+            }
+        }
+
+    private:
+        int errFd;
+        bool open = true;
+        std::string pending;
+    };
+
+    // What LineReader reads the acks with: the child's stdout, and while it
+    // waits for that, the child's stderr is copied.
+    struct ChildOutput
+    {
+        int acksFd;
+        ChildStderr * errors;
+
+        auto operator()(std::span<char> into) const -> std::size_t
+        {
+            for (;;) {
+                // NOLINTNEXTLINE(misc-include-cleaner): <poll.h> has them.
+                std::array<pollfd, 2> fds{{{.fd = acksFd, .events = POLLIN, .revents = 0}, {.fd = errors->fd(), .events = POLLIN, .revents = 0}}};
+                if (::poll(fds.data(), fds.size(), -1) < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    throw nix::SysError("polling niks3 push's output");
+                }
+                if (fds.at(1).revents != 0) {
+                    errors->copy();
+                }
+                if (fds.at(0).revents != 0) {
+                    return DescriptorRead{acksFd}(into);
+                }
+            }
+        }
+    };
+
+    void readAcks(int acksFd, ChildStderr errors)
     {
         std::string why;
         try {
-            LineReader lines(DescriptorRead{acksFd}, maxAckLine);
+            LineReader lines(ChildOutput{.acksFd = acksFd, .errors = &errors}, maxAckLine);
             while (auto const line = lines.next()) {
                 auto const ack = nlohmann::json::parse(*line, nullptr, /*allow_exceptions=*/false);
                 if (!ack.is_object()) {
@@ -357,6 +473,7 @@ private:
         auto lck = state.lock();
         lck->stdinFd.reset();
         int const status = lck->pid.kill();
+        errors.finish();
         logLine(LogLevel::info, {{"event", "niks3_push_exited"}, {"status", nix::statusToString(status)}, {"why", why}});
         for (auto & [reqId, pending] : lck->waiting) {
             pending->fail(why);
