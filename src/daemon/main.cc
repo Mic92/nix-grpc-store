@@ -304,14 +304,14 @@ private:
     }
 
     // Writers only: a session pins disk until it expires.
-    void holdForSession(const Rpc & rpc, const std::vector<nix::StorePath> & paths)
+    void holdForSession(const Rpc & rpc, const std::vector<nix::StorePath> & paths, nixgrpc::SessionRoots::Hold why)
     {
         if (rpc.caller.role < nixgrpc::Role::write) {
             return;
         }
         auto const & meta = rpc.context->client_metadata();
         if (auto const found = meta.find("x-nix-session"); found != meta.end()) {
-            sessions.hold(std::string_view(found->second.data(), found->second.size()), paths);
+            sessions.hold(std::string_view(found->second.data(), found->second.size()), paths, why);
         }
     }
 
@@ -403,7 +403,7 @@ public:
             std::vector<std::string> valid;
             nixgrpc::Metrics::Phase phase(metrics, "QueryValidPaths", "query");
             auto const here = localStore->queryValidPaths(paths, substitute ? nix::Substitute : nix::NoSubstitute);
-                holdForSession(rpc, {here.begin(), here.end()});
+                holdForSession(rpc, {here.begin(), here.end()}, nixgrpc::SessionRoots::Hold::queried);
             for (const auto & path : here) {
                 reply->add_paths(std::string(path.to_string()));
                 valid.push_back(localStore->printStorePath(path));
@@ -532,7 +532,8 @@ public:
                 rpc,
                 imported | std::views::transform([&](const auto & path) -> nix::StorePath {
                     return localStore->parseStorePath(path);
-                }) | std::ranges::to<std::vector>());
+                }) | std::ranges::to<std::vector>(),
+                nixgrpc::SessionRoots::Hold::kept);
             phase.next("publish");
             publish(*localStore, imported, cancelled);
             phase.done();
@@ -1138,7 +1139,7 @@ public:
             for (auto & [name, path] : staticOutputs(*localStore, drv)) {
                 held.push_back(std::move(path));
             }
-            holdForSession(rpc, held);
+            holdForSession(rpc, held, nixgrpc::SessionRoots::Hold::kept);
 
             nix::remote::BuildDerivationChunk chunk;
             nixgrpc::Metrics::Inputs inputs;

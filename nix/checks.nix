@@ -100,6 +100,12 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     });
   };
 
+  session-cap = import ../tests/session-cap.nix {
+    inherit pkgs;
+    nix = nixPackages.nix-everything;
+    package = packages.default;
+  };
+
   # Smoke run so the fuzz targets keep compiling and do not crash on an
   # empty input. Real campaigns run locally via scripts/fuzz.sh.
   fuzz = pkgs.runCommand "nix-grpc-store-fuzz-smoke" { } ''
