@@ -47,7 +47,7 @@ spec:
       labels: {{- $sel | nindent 8 }}
     spec:
       serviceAccountName: {{ include "farm.serviceAccountName" . }}
-      automountServiceAccountToken: {{ or .Values.auth.workloadIdentity.enabled .Values.niks3.auth.serviceAccountToken.enabled }}
+      automountServiceAccountToken: {{ .Values.auth.workloadIdentity.enabled }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets: {{- toYaml . | nindent 8 }}
       {{- end }}
