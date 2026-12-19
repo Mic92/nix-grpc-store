@@ -103,17 +103,17 @@ inline auto workerLeft(const grpc::Status & status) -> bool
 // Runs `upload`, the upload of a build's inputs to its assigned worker,
 // which throws a `Failed` holding the call's `status` when the call fails.
 // Returns the status of a failure that reads as a lost connection to the
-// worker (goneAway, streamBroken), so the caller hands the build back, and
-// OK after an upload that went through. Any other failure is the worker's
-// answer, or our own, and fails the build: an upload's answers are not
-// marked (build-answer.hh), so only the connection tells.
+// worker (goneAway, streamBroken) or ends a call the worker took and lost
+// (`cut`), so the caller hands the build back, and OK after an upload that
+// went through. Any other failure is the worker's answer, or our own, and
+// fails the build.
 template<typename Failed, typename Upload>
 auto uploadOrLeft(const Upload & upload) -> grpc::Status
 {
     try {
         upload();
     } catch (const Failed & failed) {
-        if (!goneAway(failed.status) && !streamBroken(failed.status)) {
+        if (!failed.cut && !goneAway(failed.status) && !streamBroken(failed.status)) {
             throw;
         }
         return failed.status;
@@ -145,18 +145,30 @@ public:
     // The pause to sleep now.
     [[nodiscard]] auto next() -> std::chrono::milliseconds { return retryPause(retry++); }
 
+    // A call the server took and lost: the first one once the deadline is
+    // set does not count, its `span` moves the deadline. Later ones and the
+    // pauses count, so a cut that repeats costs one attempt more.
+    void exclude(std::chrono::steady_clock::duration span)
+    {
+        if (deadline && !std::exchange(excluded, true)) {
+            *deadline += span;
+        }
+    }
+
     // An attempt made progress: the server was reachable, so the next
     // failure starts the budget anew.
     void renew()
     {
         deadline.reset();
         retry = 1;
+        excluded = false;
     }
 
 private:
     std::function<std::chrono::milliseconds()> budget;
     std::optional<std::chrono::steady_clock::time_point> deadline;
     unsigned retry = 1;
+    bool excluded = false;
 };
 
 struct RetryPolicy

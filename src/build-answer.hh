@@ -1,7 +1,7 @@
 #pragma once
-// Whether a BuildDerivation status is the worker's own answer. The worker
-// marks it, the client reads it; both live here so the wire name has one
-// owner.
+// Whether a BuildDerivation or AddMultipleToStore status is the worker's
+// own answer. The worker marks it, the client reads it; both live here so
+// the wire name has one owner.
 
 #include <string>
 #include <string_view>
@@ -12,10 +12,10 @@
 
 namespace nixgrpc {
 
-// Trailing metadata on every status the worker's BuildDerivation handler
-// returns. A status without it the handler did not return: the stream
-// broke, or gRPC cut the call off, under it; or the worker predates the
-// mark.
+// Trailing metadata on every status the worker's BuildDerivation and
+// AddMultipleToStore handlers return. A status without it the handler did
+// not return: the stream broke, or gRPC cut the call off, under it; or the
+// worker predates the mark.
 inline constexpr std::string_view answeredKey = "x-nix-answered";
 
 // As the handler returns: the status it returns is an answer.

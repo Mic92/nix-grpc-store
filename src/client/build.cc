@@ -158,11 +158,12 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
     // under BuildDerivation (uploadOrLeft).
     status = nixgrpc::uploadOrLeft<GrpcStatusError>(
         [&] -> void { uploadDrvClosure(evalStore, {job.drvPath}, headers); });
-    if (status.ok()) {
-      status = tryBuildDerivation(request, headers, res, missing, bounce);
-    } else {
-      bounce = nixgrpc::bounceOf(status, false);
+    if (!status.ok()) {
+      checkInterrupt();
+      printError("%s: %s, asking the scheduler again", job.drvPath.to_string(), firstLine(status.error_message()));
+      return nixgrpc::uploadBounce(status);
     }
+    status = tryBuildDerivation(request, headers, res, missing, bounce);
   }
   // Our own cancel ends the stream CANCELLED, and a dead worker looks the same.
   if (!status.ok()) {
@@ -377,8 +378,7 @@ struct GrpcStore::Run {
       if (!status.ok()) {
         printError("%s: %s, asking the scheduler again", work.job->drvPath.to_string(),
                    GrpcStore::firstLine(status.error_message()));
-        // An upload's answer is not marked (build-answer.hh).
-        return nixgrpc::bounceOf(status, false);
+        return nixgrpc::uploadBounce(status);
       }
       return Bounced{};
     }

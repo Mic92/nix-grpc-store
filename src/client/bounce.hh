@@ -58,4 +58,12 @@ inline auto bounceOf(const grpc::Status & status, bool answered) -> exec::Bounce
     return {.refused = refused, .left = refused || goneAway(status), .held = buildGoesOn(status, answered)};
 }
 
+// How an upload of a build's inputs to its assigned worker that came back
+// from uploadOrLeft bounces its job: the worker was lost under it, and no
+// build started there, so none goes on.
+inline auto uploadBounce(const grpc::Status & status) -> exec::Bounce
+{
+    return {.refused = notTaken(status, false), .left = true};
+}
+
 } // namespace nixgrpc
