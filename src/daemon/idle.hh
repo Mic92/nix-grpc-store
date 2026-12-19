@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 
 namespace nixgrpc {
@@ -46,5 +47,12 @@ public:
         return Clock::now() - Clock::time_point(Clock::duration(lastFinished.load()));
     }
 };
+
+// Time to exit: no RPC for `timeout` and no live session, whose roots only a
+// running daemon expires.
+[[nodiscard]] inline auto idleExit(const IdleTracker & idle, size_t sessions, std::chrono::seconds timeout) -> bool
+{
+    return sessions == 0 && idle.idleFor() >= timeout;
+}
 
 } // namespace nixgrpc
