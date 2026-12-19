@@ -148,7 +148,8 @@ void Dispatcher::lookupLoop()
             logLine(LogLevel::info, {{"event", "client_failed"}, {"client", std::to_string(job.client->id)}, {"error", err.what()}});
                     const Lock lock(*this);
             if (!job.client->gone) {
-                job.client->abort();
+                job.client->gone = true; // the refusal is final: later batches are dropped
+                job.client->abort(err.what());
             }
         }
     }
@@ -563,7 +564,7 @@ void Dispatcher::placeabilityChangedLocked()
 
 // ------------------------------------------------------------------ clients
 
-auto Dispatcher::connectClient(ClientSend send, std::function<void()> abort, std::string_view owner) -> ClientPtr
+auto Dispatcher::connectClient(ClientSend send, std::function<void(std::string_view)> abort, std::string_view owner) -> ClientPtr
 {
     metrics.schedClients(1);
     auto client = std::make_shared<Client>();
