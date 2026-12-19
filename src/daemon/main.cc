@@ -1388,9 +1388,17 @@ try {
     act.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &act, nullptr);
     // Polled by the main loop so in-flight RPCs get the shutdown grace.
+    // SIGTERM and SIGINT ask the daemon to stop, whatever its parent set. A
+    // hangup drains too, since by default it would end the daemon without a
+    // drain, unless the parent ignored it, as nohup does.
     act.sa_handler = [](int) -> void { stopSignal = stopSignal + 1; };
     for (int const sig : {SIGTERM, SIGINT}) {
         sigaction(sig, &act, nullptr);
+    }
+    struct sigaction hup{};
+    sigaction(SIGHUP, nullptr, &hup);
+    if (hup.sa_handler != SIG_IGN) {
+        sigaction(SIGHUP, &act, nullptr);
     }
     // NOLINTEND(misc-include-cleaner)
 
