@@ -48,6 +48,10 @@ in
       User = "nix-grpc-daemon";
       Group = "nix-grpc-daemon";
       Restart = if socketActivated then "on-failure" else "always";
+      # The listen fds come non-blocking, so an accept() after poll() does
+      # not wait. A unit that shares the socket must set the same
+      # (systemd.service(5), NonBlocking=).
+      NonBlocking = true;
       ExecStart = lib.escapeShellArgs (import ./daemon-args.nix { inherit cfg lib pkgs; });
     }
     // lib.optionalAttrs (!socketActivated) {

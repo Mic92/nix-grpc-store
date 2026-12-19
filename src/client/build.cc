@@ -46,6 +46,8 @@
 #include <nix/util/signals.hh>
 #include <nix/util/strings.hh>
 
+#include "bounce.hh"
+#include "build-answer.hh"
 #include "channel.hh"
 #include "executor.hh"
 #include "nix-compat.hh"
@@ -104,8 +106,8 @@ void GrpcStore::uploadDrvClosure(Store & evalStore, std::vector<StorePath> drvPa
 }
 
 auto GrpcStore::tryBuildDerivation(const remote::BuildDerivationRequest & request, const Metadata & headers,
-                        std::optional<BuildResult> & res, std::string & missingInput) -> grpc::Status {
-  // ^C cancels the stream so the worker stops the build at once.
+                        std::optional<BuildResult> & res, std::string & missingInput, Bounced & bounce) -> grpc::Status {
+  // ^C cancels the call; the job's Cancel (Run::leave) has the scheduler stop the build.
   nixgrpc::Call call;
   addHeaders(call.ctx(), headers);
   auto reader = stub->BuildDerivation(&call.ctx(), request);
@@ -123,6 +125,9 @@ auto GrpcStore::tryBuildDerivation(const remote::BuildDerivationRequest & reques
   if (auto const found = trailers.find("x-nix-missing-input"); found != trailers.end()) {
     missingInput.assign(found->second.data(), found->second.size());
   }
+  bounce = nixgrpc::bounceOf(status, nixgrpc::answered(call.ctx()));
+  // The worker had the call if it sent the build's log on it.
+  bounce.took = bounce.held && act.opened();
   return status;
 }
 
@@ -146,33 +151,36 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   }
   std::optional<BuildResult> res;
   std::string missing;
-  auto status = tryBuildDerivation(request, headers, res, missing);
+  Bounced bounce;
+  auto status = tryBuildDerivation(request, headers, res, missing, bounce);
   if (status.error_code() == grpc::StatusCode::NOT_FOUND) {
-    uploadDrvClosure(evalStore, {job.drvPath}, headers);
-    status = tryBuildDerivation(request, headers, res, missing);
+    // The upload goes to the assigned worker, which may leave under it as
+    // under BuildDerivation (uploadOrLeft).
+    status = nixgrpc::uploadOrLeft<GrpcStatusError>(
+        [&] -> void { uploadDrvClosure(evalStore, {job.drvPath}, headers); });
+    if (!status.ok()) {
+      checkInterrupt();
+      printError("%s: %s, asking the scheduler again", job.drvPath.to_string(), firstLine(status.error_message()));
+      return nixgrpc::uploadBounce(status);
+    }
+    status = tryBuildDerivation(request, headers, res, missing, bounce);
   }
   // Our own cancel ends the stream CANCELLED, and a dead worker looks the same.
   if (!status.ok()) {
     checkInterrupt();
   }
-  switch (status.error_code()) {
-  case grpc::StatusCode::FAILED_PRECONDITION: // not expected there (any more), or an input missing
-    if (!missing.empty()) {
-      return MissingInput{.path = parseStorePath(missing)};
-    }
-    [[fallthrough]];
-  case grpc::StatusCode::ABORTED:             // superseded: the scheduler already sent where to go
-  case grpc::StatusCode::UNAVAILABLE:         // worker gone or failing for a while
-  case grpc::StatusCode::CANCELLED:           // worker shut down (ours was checked above)
-  case grpc::StatusCode::UNKNOWN:             // worker died mid-stream ("Stream removed"),
-  case grpc::StatusCode::INTERNAL:            //   or RST_STREAM via the balancer
+  if (status.error_code() == grpc::StatusCode::FAILED_PRECONDITION && !missing.empty()) {
+    return MissingInput{.path = parseStorePath(missing)};
+  }
+  // Not on our own credentials, which no other worker takes either
+  // (workerLeft): the build fails at once.
+  if (nixgrpc::workerLeft(status)) {
     if (status.error_code() != grpc::StatusCode::ABORTED) {
       printError("%s: %s, asking the scheduler again", job.drvPath.to_string(), firstLine(status.error_message()));
     }
-    return Bounced{.refused = status.error_code() == grpc::StatusCode::UNAVAILABLE};
-  default:
-    checkStatus(status, "BuildDerivation");
+    return bounce;
   }
+  checkStatus(status, "BuildDerivation");
   if (!res) {
     throw Error("gRPC BuildDerivation stream ended without a result");
   }
@@ -279,8 +287,7 @@ struct GrpcStore::Run {
   // Under `mutex`. Batches stay below the server's receive limit.
   void flushLocked() {
     static constexpr size_t maxBatchBytes = 4UL << 20U;
-    auto const cancels = exe.takeCancels();
-    auto const wants = exe.takeWants();
+    auto part = exe.takeBatch();
     remote::ClientMsgs batch;
     size_t bytes = 0;
     std::vector<JobId> sent;
@@ -296,10 +303,14 @@ struct GrpcStore::Run {
       bytes = 0;
       sent.clear();
     };
-    for (auto const jid : cancels) {
+    for (auto const jid : part.cancels) {
       batch.add_msgs()->mutable_cancel()->set_drv_path(std::string(byId.at(jid)->drvPath.to_string()));
     }
-    for (auto const jid : wants) {
+    if (!part.cancels.empty()) {
+      write(); // a message of their own: see Executor::takeBatch
+      part = exe.takeBatch();
+    }
+    for (auto const jid : part.wants) {
       auto * msg = batch.add_msgs();
       fillWant(msg->mutable_want(), *byId.at(jid));
       msg->mutable_want()->set_refused(exe.refused(jid));
@@ -342,7 +353,7 @@ struct GrpcStore::Run {
         work->job->result = std::move(*result);
         exe.finished(work->jid, succeeded);
       } else if (const auto * bounce = std::get_if<Bounced>(&res)) {
-        exe.bounced(work->jid, std::chrono::steady_clock::now(), bounce->refused);
+        exe.bounced(work->jid, std::chrono::steady_clock::now(), *bounce);
       }
             flushLocked();
     }
@@ -360,7 +371,15 @@ struct GrpcStore::Run {
     auto const producer = work.job->farmInputs.find(path);
     if (producer == work.job->farmInputs.end()) {
       warn("%s: worker lacks '%s', uploading it again", work.job->drvPath.to_string(), pathS);
-      store.uploadDrvClosure(evalStore, {work.job->drvPath}, store.routingFor(work.job->drv, work.where.addr, work.where.system));
+      auto const status = nixgrpc::uploadOrLeft<GrpcStatusError>([&] -> void {
+        store.uploadDrvClosure(evalStore, {work.job->drvPath},
+                               store.routingFor(work.job->drv, work.where.addr, work.where.system));
+      });
+      if (!status.ok()) {
+        printError("%s: %s, asking the scheduler again", work.job->drvPath.to_string(),
+                   GrpcStore::firstLine(status.error_message()));
+        return nixgrpc::uploadBounce(status);
+      }
       return Bounced{};
     }
     warn("%s: farm lacks '%s', building '%s' too", work.job->drvPath.to_string(), pathS,
@@ -456,12 +475,33 @@ struct GrpcStore::Run {
     }
   }
 
-  void attach(grpc::ClientReaderWriter<remote::ClientMsgs, remote::SchedMsgs> * fresh) {
+  // False after an interrupt: the run leaves, and writes nothing on a
+  // stream opened since.
+  auto attach(grpc::ClientReaderWriter<remote::ClientMsgs, remote::SchedMsgs> * fresh) -> bool {
     std::scoped_lock const lock(mutex);
+    if (isInterrupted()) {
+      return false;
+    }
     stream = fresh;
     closed = false;
     exe.connected();
     flushLocked();
+    return true;
+  }
+
+  // On SIGINT, with a live stream: every job ends, and the Cancels of
+  // those the stream follows go out before WritesDone (flushLocked, no job
+  // left), so the scheduler revokes their builds and closes the stream.
+  // Without a stream, or when the write fails, nothing more is sent. False
+  // without a stream: the call that would open one is to be cancelled.
+  auto leave() -> bool {
+    std::scoped_lock const lock(mutex);
+    if (stream == nullptr) {
+      return false;
+    }
+    exe.interrupted();
+    flushLocked();
+    return true;
   }
 
   auto detach() -> size_t {
@@ -562,15 +602,18 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
   // One long build may be all there is, so a long-lived stream counts as progress.
   static constexpr std::chrono::seconds healthyStream{30};
   grpc::Status status;
-  std::optional<nixgrpc::Backoff> backoff;
+  nixgrpc::Backoff backoff([this] -> std::chrono::milliseconds { return restartGrace(); });
   bool handover = false;
+  nixgrpc::Leave leave([&run] -> bool { return run.leave(); });
   for (;;) {
-    nixgrpc::Call call;
+    nixgrpc::Call call(leave);
     addHeaders(call.ctx(), headers);
     auto const before = run.progress();
     auto const opened = std::chrono::steady_clock::now();
     auto stream = sched->Schedule(&call.ctx());
-    run.attach(stream.get());
+    if (!run.attach(stream.get())) {
+      call.ctx().TryCancel();
+    }
     debug("grpc: Schedule stream open, %d jobs", run.jobs.size());
     auto const [answered, restarting] = readSchedule(*stream, run, call.ctx());
     status = stream->Finish();
@@ -582,17 +625,19 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
     }
     bool const recovered =
         run.progress() != before || (answered && std::chrono::steady_clock::now() - opened >= healthyStream);
-    if (!backoff || recovered) {
-      backoff.emplace(restartGrace());
+    if (recovered) {
+      backoff.renew();
     }
-    if (backoff->exhausted()) {
+    if (backoff.exhausted()) {
       return status;
     }
     // The balancer has no healthy upstream until the new leader is up, so
     // retries after an announced restart belong to the same handover.
     handover = recovered ? restarting : handover || restarting;
     logReconnect(config->authority.to_string(), status, handover);
-    std::this_thread::sleep_for(backoff->next());
+    if (leave.pause(backoff.next())) {
+      return status;
+    }
   }
 }
 

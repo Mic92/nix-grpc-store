@@ -6,24 +6,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <grpc/event_engine/event_engine.h>
-#include <grpc/grpc.h>
-#include <grpc/impl/channel_arg_names.h>
-#include <grpcpp/security/auth_context.h>
 #include <grpcpp/security/credentials.h>
-#include <grpcpp/support/config.h>
-#include <grpcpp/support/string_ref.h>
-#include <grpcpp/support/channel_arguments.h>
-#include <grpcpp/support/client_interceptor.h>
-#include <grpcpp/support/interceptor.h>
 #include <grpcpp/support/status.h>
 #include <atomic>
-#include <array>
 #include <chrono>
 #include <condition_variable>
-#include <cassert>
-#include <deque>
 #include <exception>
 #include <functional>
 #include <map>
@@ -33,7 +20,6 @@
 #include <nix/store/derived-path.hh>
 #include <nix/store/path.hh>
 #include <nix/store/store-api.hh>
-#include <nix/store/store-open.hh>
 #include <nix/store/store-reference.hh>
 #include <nix/util/configuration.hh>
 #include <nix/util/environment-variables.hh>
@@ -48,14 +34,8 @@
 #include <nix/util/types.hh>
 #include <nix/util/signals.hh>
 #include <nix/util/util.hh>
-#include <openssl/bio.h>
-#include <openssl/crypto.h>
-#include <openssl/pem.h>
-#include <openssl/types.h>
-#include <openssl/x509.h>
 #include <optional>
 #include <random>
-#include <ranges>
 #include <string>
 #include <string_view>
 #include <stop_token>
@@ -215,6 +195,22 @@ public:
     auto openStore() const -> ref<Store> override;
 };
 
+// A failed RPC that keeps its status, so a caller can tell a worker that
+// left from a real error (nixgrpc::uploadOrLeft).
+struct GrpcStatusError : Error
+{
+    grpc::Status status;
+    // The server took the call and it ended unanswered (GrpcStore::retryingTaken).
+    bool cut = false;
+
+    template<typename... Args>
+    explicit GrpcStatusError(grpc::Status status, const std::string & format, const Args &... args)
+        : Error(format, args...)
+        , status(std::move(status))
+    {
+    }
+};
+
 // NOLINTNEXTLINE(misc-multiple-inheritance): inherited from Nix's store hierarchy
 struct GrpcStore : virtual RemoteStore
 {
@@ -261,7 +257,7 @@ private:
     auto connectHint(const std::string & msg) const -> std::string
 ;
 
-    auto statusError(const grpc::Status & status, const char * opName) const -> Error
+    auto statusError(const grpc::Status & status, const char * opName) const -> GrpcStatusError
 ;
 
     void checkStatus(const grpc::Status & status, const char * opName) const
@@ -282,8 +278,7 @@ public:
       return queryValidPathsRouted(paths, maybeSubstitute, {});
     }
 
-    // RemoteStore would tunnel this. One RPC, with a fallback to the
-    // client-side walk for servers without QueryMissing.
+    // RemoteStore would tunnel this. One RPC.
     auto queryMissing(const std::vector<DerivedPath> & targets)
         -> MissingPaths override;
 
@@ -298,6 +293,10 @@ public:
         -> std::map<std::string, std::optional<StorePath>> override {
       if (evalStore != nullptr && evalStore != this) {
         return evalStore->queryStaticPartialDerivationOutputMap(path);
+      }
+      // The derivation says as much as Store would: no realisation is known here.
+      if (isTrustedClient() != Trusted) {
+        return queryStaticPartialDerivationOutputMap(path);
       }
       return RemoteStore::queryPartialDerivationOutputMap(path, nullptr);
     }
@@ -331,28 +330,42 @@ public:
     static constexpr int minReconnectBackoffMs = 2000;
     template<typename F>
     void retrying(const char * what, const F & attempt) {
-      // From the first failure, not the call's start: a long upload cut
-      // off late still gets the whole budget.
-      std::optional<nixgrpc::Backoff> backoff;
+      retryingTaken(what, [&](bool & /*accepted*/, bool & /*answered*/) -> grpc::Status { return attempt(); });
+    }
+
+    // `attempt` sets `accepted` if the server took the call and `answered`
+    // if its handler returned the status (build-answer.hh). A call taken and
+    // not answered was cut under the server: it is retried, and the first
+    // such after the first failure does not count (Backoff::exclude).
+    template<typename F>
+    void retryingTaken(const char * what, const F & attempt) {
+      nixgrpc::Backoff backoff([this] -> std::chrono::milliseconds { return retryBudget(); });
       for (;;) {
-        auto const status = attempt();
+        bool accepted = false;
+        bool answered = false;
+        auto const began = std::chrono::steady_clock::now();
+        auto const status = attempt(accepted, answered);
         checkInterrupt();
-        if (status.ok()) {
+        if (status.ok() || accepted) {
           everConnected = true;
         }
-        if (!nixgrpc::goneAway(status)) {
+        bool const cut = !status.ok() && accepted && !answered;
+        if (!nixgrpc::goneAway(status) && !cut) {
           checkStatus(status, what);
           return;
         }
-        if (!backoff) {
-          backoff.emplace(retryBudget());
+        if (cut) {
+          backoff.exclude(std::chrono::steady_clock::now() - began);
         }
-        if (backoff->exhausted()) {
-          checkStatus(status, what);
-          return;
+        if (backoff.exhausted()) {
+          throw [&] -> GrpcStatusError {
+            auto error = statusError(status, what);
+            error.cut = cut;
+            return error;
+          }();
         }
         printError("%s: %s, retrying", config->authority.to_string(), firstLine(status.error_message()));
-        std::this_thread::sleep_for(backoff->next());
+        std::this_thread::sleep_for(backoff.next());
       }
     }
 
@@ -431,6 +444,8 @@ public:
       BuildLogActivity(std::string text, std::vector<Logger::Field> fields)
           : text(std::move(text)), fields(std::move(fields)) {}
 
+      [[nodiscard]] auto opened() const -> bool { return act.has_value(); }
+
       template <typename Chunk> auto relay(const Chunk & msg) -> bool {
         if (!msg.has_log_line() && !msg.has_phase()) {
           return false;
@@ -483,7 +498,7 @@ public:
 
     // Log lines stream, the result carries the output path infos.
         auto tryBuildDerivation(const remote::BuildDerivationRequest & request, const Metadata & headers,
-                            std::optional<BuildResult> & res, std::string & missingInput) -> grpc::Status;
+                            std::optional<BuildResult> & res, std::string & missingInput, nixgrpc::exec::Bounce & bounce) -> grpc::Status;
 
     struct Job {
       StorePath drvPath;
@@ -500,9 +515,7 @@ public:
     };
     struct Run;
 
-        struct Bounced {
-      bool refused = false; // the worker answered that it cannot serve builds now, or was not reachable
-    };
+        using Bounced = nixgrpc::exec::Bounce;
         struct MissingInput {
       StorePath path;
     };
@@ -762,9 +775,10 @@ private:
         PathsSource pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs, const Metadata & headers)
 ;
 
+    // `call` is the caller's: it reads there what the worker answered.
     auto addMultipleToStoreOnce(
         std::vector<std::pair<ValidPathInfo, ReplayableNar>> & paths, Activity & act, RepairFlag repair,
-        CheckSigsFlag checkSigs, const Metadata & headers) -> grpc::Status
+        CheckSigsFlag checkSigs, const Metadata & headers, nixgrpc::Call & call) -> grpc::Status
 ;
 
 public:
