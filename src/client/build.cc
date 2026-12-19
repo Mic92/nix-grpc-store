@@ -273,6 +273,8 @@ struct GrpcStore::Run {
     want->set_cp_hint_ms(job.cpHintMs);
     want->set_build_mode(static_cast<uint32_t>(job.mode));
     want->set_system(job.drv.platform);
+    want->set_linger_s(nixgrpc::lingerSeconds());
+    want->set_lease_id(nixgrpc::leaseId());
     debug("grpc: want %s", job.drvPath.to_string());
   }
 
@@ -594,6 +596,36 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
     logReconnect(config->authority.to_string(), status, handover);
     std::this_thread::sleep_for(backoff->next());
   }
+}
+
+auto GrpcStore::releaseLease(const std::string & lease) -> uint32_t {
+  std::optional<uint32_t> builds;
+  retrying("Release", [&] -> grpc::Status {
+    nixgrpc::Call call;
+    auto stream = sched->Schedule(&call.ctx());
+    remote::ClientMsgs msgs;
+    msgs.add_msgs()->mutable_release()->set_lease_id(lease);
+    // Half-closed, the stream ends once the scheduler answered, or at once
+    // if it does not know Release.
+    if (stream->Write(msgs)) {
+      stream->WritesDone();
+    }
+    remote::SchedMsgs answer;
+    while (stream->Read(&answer)) {
+      for (const auto & msg : answer.msgs()) {
+        // The first answer counts: a retry after it finds the lease ended.
+        if (msg.has_released() && !builds) {
+          builds = msg.released().builds();
+        }
+      }
+    }
+    return stream->Finish();
+  });
+  if (!builds) {
+    throw Error("scheduler at '%s' does not know Release: it ended the stream without an answer",
+                config->authority.to_string());
+  }
+  return *builds;
 }
 
 void GrpcStore::runJobs(std::map<StorePath, Job> & jobs, Store & evalStore) {

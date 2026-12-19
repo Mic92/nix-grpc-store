@@ -173,6 +173,24 @@ message Want {
   // The assignment this client got for the drv and whose worker would not
   // serve it. The scheduler places the drv on another worker.
   uint64 refused = 11;
+  // Seconds the scheduler keeps this client's builds once its stream ended,
+  // because it will ask for them again; this stream's latest Want says.
+  // With no client left, a kept build waits in no queue and the next Want
+  // has its place back; an assigned one stays assigned, at least as long
+  // as any build is held for a client's return (its builder still ends
+  // the build once the last call for it ended). Honoured only from a
+  // trusted caller. A trusted caller's Cancel ends its own lease on that
+  // build, the keeping for no lease_id and the hold for a return; any
+  // other caller's Cancel ends only its own interest in the build, so a
+  // Cancel by the last client ends the build unless something it may not
+  // end keeps it. 0: nothing is kept.
+  uint32 linger_s = 9;
+  // The lease linger_s keeps builds for: one id for every client of a chain
+  // of clients. A lease keeps a build until Release, or until the last of
+  // its clients' lingers is over, each counted from when that client left.
+  // Empty: no Release ends it. Without linger_s the client holds no lease.
+  // At most 128 bytes, or nothing is kept.
+  string lease_id = 10;
 }
 
 message Cancel {
@@ -183,7 +201,21 @@ message ClientMsg {
   oneof msg {
     Want want = 1;
     Cancel cancel = 2;
+    Release release = 3;
   }
+}
+
+// The chain is over: end this lease on every build it keeps. Builds that
+// a client of it still follows are not affected, and a build its last
+// client just left is still held for that client's return. A later Want
+// naming the id keeps builds again. Answered by Released; a scheduler that
+// predates it ends the stream without an answer once the client
+// half-closes. From a caller that is not trusted the stream ends with
+// PERMISSION_DENIED, logged and counted as any access denial. A Release is
+// sent alone: a batch with anything else ends the stream with
+// INVALID_ARGUMENT.
+message Release {
+  string lease_id = 1;
 }
 
 message Assigned {
@@ -216,6 +248,12 @@ message Placeable {
   string drv_path = 1;
 }
 
+// A Release applied: the lease kept this many builds.
+message Released {
+  string lease_id = 1;
+  uint32 builds = 2;
+}
+
 message SchedMsg {
   oneof msg {
     Assigned assigned = 1;
@@ -223,6 +261,7 @@ message SchedMsg {
     Unplaceable unplaceable = 3;
     Restarting restarting = 4;
     Placeable placeable = 5;
+    Released released = 6;
   }
 }
 
