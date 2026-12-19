@@ -200,6 +200,8 @@ public:
 struct GrpcStatusError : Error
 {
     grpc::Status status;
+    // The server took the call and it ended unanswered (GrpcStore::retryingTaken).
+    bool cut = false;
 
     template<typename... Args>
     explicit GrpcStatusError(grpc::Status status, const std::string & format, const Args &... args)
@@ -328,20 +330,39 @@ public:
     static constexpr int minReconnectBackoffMs = 2000;
     template<typename F>
     void retrying(const char * what, const F & attempt) {
+      retryingTaken(what, [&](bool & /*accepted*/, bool & /*answered*/) -> grpc::Status { return attempt(); });
+    }
+
+    // `attempt` sets `accepted` if the server took the call and `answered`
+    // if its handler returned the status (build-answer.hh). A call taken and
+    // not answered was cut under the server: it is retried, and the first
+    // such after the first failure does not count (Backoff::exclude).
+    template<typename F>
+    void retryingTaken(const char * what, const F & attempt) {
       nixgrpc::Backoff backoff([this] -> std::chrono::milliseconds { return retryBudget(); });
       for (;;) {
-        auto const status = attempt();
+        bool accepted = false;
+        bool answered = false;
+        auto const began = std::chrono::steady_clock::now();
+        auto const status = attempt(accepted, answered);
         checkInterrupt();
-        if (status.ok()) {
+        if (status.ok() || accepted) {
           everConnected = true;
         }
-        if (!nixgrpc::goneAway(status)) {
+        bool const cut = !status.ok() && accepted && !answered;
+        if (!nixgrpc::goneAway(status) && !cut) {
           checkStatus(status, what);
           return;
         }
+        if (cut) {
+          backoff.exclude(std::chrono::steady_clock::now() - began);
+        }
         if (backoff.exhausted()) {
-          checkStatus(status, what);
-          return;
+          throw [&] -> GrpcStatusError {
+            auto error = statusError(status, what);
+            error.cut = cut;
+            return error;
+          }();
         }
         printError("%s: %s, retrying", config->authority.to_string(), firstLine(status.error_message()));
         std::this_thread::sleep_for(backoff.next());
@@ -754,9 +775,10 @@ private:
         PathsSource pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs, const Metadata & headers)
 ;
 
+    // `call` is the caller's: it reads there what the worker answered.
     auto addMultipleToStoreOnce(
         std::vector<std::pair<ValidPathInfo, ReplayableNar>> & paths, Activity & act, RepairFlag repair,
-        CheckSigsFlag checkSigs, const Metadata & headers) -> grpc::Status
+        CheckSigsFlag checkSigs, const Metadata & headers, nixgrpc::Call & call) -> grpc::Status
 ;
 
 public:

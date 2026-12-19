@@ -511,13 +511,22 @@ public:
         AddMultipleReader * reader,
         nix::remote::AddMultipleReply * /*reply*/) -> grpc::Status override
     {
-        return guarded([&] -> grpc::Status {
+        auto const status = guarded([&] -> grpc::Status {
             auto const rpc = begin(*context, "AddMultipleToStore", nixgrpc::Role::write);
             auto localStore = local.scoped();
 
             nix::remote::AddMultipleChunk first;
             if (!reader->Read(&first)) {
                 return {grpc::StatusCode::INVALID_ARGUMENT, "empty AddMultipleToStore stream"};
+            }
+            // Importing and publishing can take minutes. A client that asks
+            // is told now that its upload was taken, and does not count
+            // that time if the call is cut off. Only if it asks: after
+            // early headers a balancer reports a cut in other words, which
+            // a client that does not know them does not retry.
+            if (context->client_metadata().contains("x-nix-tell-accepted")) {
+                context->AddInitialMetadata("x-nix-accepted", "1");
+                reader->SendInitialMetadata();
             }
             auto repair = first.repair() ? nix::Repair : nix::NoRepair;
             // The nix-daemon downgrades this to CheckSigs if we are not a
@@ -551,6 +560,10 @@ public:
             metrics.countNarBytes("in", rpc.caller.name, stats.narBytes);
             return grpc::Status::OK;
         });
+        // So the client tells this answer from a call cut under it, and
+        // counts its time (GrpcStore::retryingTaken).
+        nixgrpc::markAnswered(*context);
+        return status;
     }
 
     auto QueryPathInfos(
