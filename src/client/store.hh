@@ -6,24 +6,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <grpc/event_engine/event_engine.h>
-#include <grpc/grpc.h>
-#include <grpc/impl/channel_arg_names.h>
-#include <grpcpp/security/auth_context.h>
 #include <grpcpp/security/credentials.h>
-#include <grpcpp/support/config.h>
-#include <grpcpp/support/string_ref.h>
-#include <grpcpp/support/channel_arguments.h>
-#include <grpcpp/support/client_interceptor.h>
-#include <grpcpp/support/interceptor.h>
 #include <grpcpp/support/status.h>
 #include <atomic>
-#include <array>
 #include <chrono>
 #include <condition_variable>
-#include <cassert>
-#include <deque>
 #include <exception>
 #include <functional>
 #include <map>
@@ -33,7 +20,6 @@
 #include <nix/store/derived-path.hh>
 #include <nix/store/path.hh>
 #include <nix/store/store-api.hh>
-#include <nix/store/store-open.hh>
 #include <nix/store/store-reference.hh>
 #include <nix/util/configuration.hh>
 #include <nix/util/environment-variables.hh>
@@ -48,14 +34,8 @@
 #include <nix/util/types.hh>
 #include <nix/util/signals.hh>
 #include <nix/util/util.hh>
-#include <openssl/bio.h>
-#include <openssl/crypto.h>
-#include <openssl/pem.h>
-#include <openssl/types.h>
-#include <openssl/x509.h>
 #include <optional>
 #include <random>
-#include <ranges>
 #include <string>
 #include <string_view>
 #include <stop_token>
@@ -282,8 +262,7 @@ public:
       return queryValidPathsRouted(paths, maybeSubstitute, {});
     }
 
-    // RemoteStore would tunnel this. One RPC, with a fallback to the
-    // client-side walk for servers without QueryMissing.
+    // RemoteStore would tunnel this. One RPC.
     auto queryMissing(const std::vector<DerivedPath> & targets)
         -> MissingPaths override;
 
@@ -298,6 +277,10 @@ public:
         -> std::map<std::string, std::optional<StorePath>> override {
       if (evalStore != nullptr && evalStore != this) {
         return evalStore->queryStaticPartialDerivationOutputMap(path);
+      }
+      // The derivation says as much as Store would: no realisation is known here.
+      if (isTrustedClient() != Trusted) {
+        return queryStaticPartialDerivationOutputMap(path);
       }
       return RemoteStore::queryPartialDerivationOutputMap(path, nullptr);
     }
@@ -331,9 +314,7 @@ public:
     static constexpr int minReconnectBackoffMs = 2000;
     template<typename F>
     void retrying(const char * what, const F & attempt) {
-      // From the first failure, not the call's start: a long upload cut
-      // off late still gets the whole budget.
-      std::optional<nixgrpc::Backoff> backoff;
+      nixgrpc::Backoff backoff([this] -> std::chrono::milliseconds { return retryBudget(); });
       for (;;) {
         auto const status = attempt();
         checkInterrupt();
@@ -344,15 +325,12 @@ public:
           checkStatus(status, what);
           return;
         }
-        if (!backoff) {
-          backoff.emplace(retryBudget());
-        }
-        if (backoff->exhausted()) {
+        if (backoff.exhausted()) {
           checkStatus(status, what);
           return;
         }
         printError("%s: %s, retrying", config->authority.to_string(), firstLine(status.error_message()));
-        std::this_thread::sleep_for(backoff->next());
+        std::this_thread::sleep_for(backoff.next());
       }
     }
 
