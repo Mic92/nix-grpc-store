@@ -500,9 +500,7 @@ public:
     };
     struct Run;
 
-        struct Bounced {
-      bool refused = false; // the worker answered that it cannot serve builds now, or was not reachable
-    };
+        using Bounced = nixgrpc::exec::Bounce;
         struct MissingInput {
       StorePath path;
     };
