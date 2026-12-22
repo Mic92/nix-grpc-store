@@ -76,8 +76,12 @@ let
         common
         module
       ];
-      # For the floating derivations in the recovery test and farm::ca.
-      nix.settings.experimental-features = [ "ca-derivations" ];
+      # For the recovery test and farm::ca. With dynamic-derivations a
+      # builder offers builder-rpc-v0.
+      nix.settings.experimental-features = [
+        "ca-derivations"
+        "dynamic-derivations"
+      ];
       # Without cache.nixos.org, which the VM cannot reach.
       nix.settings.substituters = lib.mkForce [ config.services.nix-grpc-daemon.niks3.cacheUrl ];
       services.nix-grpc-daemon = {
