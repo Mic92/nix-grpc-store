@@ -14,7 +14,11 @@
 #include <nlohmann/json.hpp>
 
 #include <nix/store/globals.hh>
+#if __has_include(<nix/store/named-key.hh>)
+#include <nix/store/named-key.hh>
+#else
 #include <nix/store/keys.hh>
+#endif
 #include <nix/store/path-info.hh>
 #include <nix/store/path.hh>
 #include <nix/store/store-api.hh>
