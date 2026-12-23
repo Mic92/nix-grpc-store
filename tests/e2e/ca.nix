@@ -59,6 +59,14 @@ rec {
   } "echo BUILDING-checked-${tag} >&2; read x < ${a}; echo checked > $out";
   readsChecked = ca "ca-reads-checked-${tag}" "read x < ${checked}; echo reads-$x > $out";
 
+  # Each on another builder, so the builder of lostUser fetches lost.
+  lost = mk "ca-lost-${tag}" (
+    floating // { requiredSystemFeatures = [ "vip" ]; }
+  ) "echo lost-${tag} > $out";
+  lostUser = mk "ca-lost-user-${tag}" (
+    floating // { requiredSystemFeatures = [ "w2" ]; }
+  ) "read x < ${lost}; echo user-$x > $out";
+
   broken = ca "ca-broken-${tag}" "echo BOOM-${tag} >&2; exit 1";
   afterBroken = ca "ca-after-broken-${tag}" "read x < ${broken}; echo $x > $out";
 }

@@ -286,6 +286,17 @@ auto GrpcStore::addMultipleToStoreOnce(
     addHeaders(call.ctx(), headers);
     remote::AddMultipleReply reply;
     auto writer = stub->AddMultipleToStore(&call.ctx(), &reply);
+    auto const finish = [&] -> grpc::Status {
+      auto status = writer->Finish();
+      if (status.error_code() == grpc::StatusCode::FAILED_PRECONDITION) {
+        const auto & trailers = call.ctx().GetServerTrailingMetadata();
+        if (auto const found = trailers.find("x-nix-missing-input"); found != trailers.end()) {
+          throw LostInput(parseStorePath(std::string_view(found->second.data(), found->second.size())),
+                          status.error_message());
+        }
+      }
+      return status;
+    };
 
     try {
         // Flags travel on the first message; everything after is one zstd
@@ -312,7 +323,7 @@ auto GrpcStore::addMultipleToStoreOnce(
         writer->WritesDone();
     } catch (nixgrpc::StreamClosed &) {
         // No cancel: it could replace the server's status with CANCELLED.
-        auto status = writer->Finish();
+        auto status = finish();
         if (status.ok()) {
           throw;
         }
@@ -321,13 +332,13 @@ auto GrpcStore::addMultipleToStoreOnce(
         // The server may still be reading. A status other than our cancel
         // explains the failure better.
         call.ctx().TryCancel();
-        auto status = writer->Finish();
+        auto status = finish();
         if (status.ok() || status.error_code() == grpc::StatusCode::CANCELLED) {
           throw;
         }
         return status;
     }
-    return writer->Finish();
+    return finish();
 }
 
 } // namespace nix

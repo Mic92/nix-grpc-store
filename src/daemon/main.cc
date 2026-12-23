@@ -144,6 +144,34 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
         using nix::Error::Error;
     };
 
+    // An upload names a reference that the cache lists and cannot give.
+    struct MissingRef : nix::Error
+    {
+        std::string path;
+        MissingRef(std::string path, const nix::Error & why)
+            : nix::Error("%s", why.what())
+            , path(std::move(path))
+        {
+        }
+    };
+
+    void completeRefs(nix::Store & localStore, const nix::ValidPathInfo & info) const
+    {
+        try {
+            coord.cache.completeRefs(localStore, info);
+        } catch (nix::Error & err) {
+            if (nixgrpc::LocalStore::lost(err)) {
+                throw;
+            }
+            for (const auto & ref : info.references) {
+                if (ref != info.path && !localStore.isValidPath(ref)) {
+                    throw MissingRef(localStore.printStorePath(ref), err);
+                }
+            }
+            throw;
+        }
+    }
+
     // Publishing makes our paths everyone's. Without it the client may not rely on them.
     // Returns the paths the cache took from us.
     auto publish(
@@ -193,10 +221,37 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
             // reproducible: nodes answer as one store, so this one has to
             // hold the published copy too.
             if (coord.cache.hasRemote() && !taken.contains(path)) {
-                adoptPublished(localStore, storePath);
+                try {
+                    adoptPublished(localStore, storePath);
+                } catch (Unavailable &) {
+                    // The cache lists the path without its NAR. A static path gets a
+                    // Want with cacheLost for that, and a floating one has no Want
+                    // that the cache answers. A content-addressed output is the
+                    // published copy, so the cache takes it again.
+                    if (verify || !localStore.queryPathInfo(storePath)->isContentAddressed(localStore)) {
+                        throw;
+                    }
+                    if (auto why = republish(localStore, path, cancelled)) {
+                        return why;
+                    }
+                }
             }
             outputs.emplace_back(path, localStore.queryPathInfo(storePath)->narSize);
         }
+        return std::nullopt;
+    }
+
+    auto republish(nix::Store & localStore, const std::string & path, const nixgrpc::Cancelled & cancelled)
+        -> std::optional<std::string>
+    {
+        try {
+            publish(localStore, {path}, cancelled, true);
+        } catch (Unavailable & err) {
+            metrics.event("publish_failed");
+            return err.what();
+        }
+        metrics.event("lost_copy_published");
+        nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "lost_copy_published"}, {"path", path}});
         return std::nullopt;
     }
 
@@ -482,7 +537,7 @@ public:
                 }
             }
             auto reader = spool.reader(item.nar);
-            coord.cache.completeRefs(localStore, *item.info);
+            completeRefs(localStore, *item.info);
             localStore.addToStore(*item.info, reader, repair, checkSigs);
             imported.push_back(localStore.printStorePath(item.info->path));
             item.promise.set_value();
@@ -527,7 +582,16 @@ public:
             nixgrpc::Metrics::Phase phase(metrics, "AddMultipleToStore", "recv");
             std::vector<std::string> imported;
             auto const cancelled = [&] -> bool { return context->IsCancelled() || stopSignal != 0; };
-            auto const stats = importUploads(*localStore, source, repair, checkSigs, cancelled, imported);
+            nixgrpc::ImportStats stats;
+            try {
+                stats = importUploads(*localStore, source, repair, checkSigs, cancelled, imported);
+            } catch (MissingRef & missing) {
+                // As BuildDerivation for an input: the client builds what makes it.
+                metrics.event("input_not_substitutable");
+                context->AddTrailingMetadata("x-nix-missing-input", missing.path);
+                return grpc::Status{
+                    grpc::StatusCode::FAILED_PRECONDITION, workerName + ": input not substitutable: " + missing.what()};
+            }
             holdForSession(
                 rpc,
                 imported | std::views::transform([&](const auto & path) -> nix::StorePath {

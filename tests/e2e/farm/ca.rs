@@ -379,3 +379,40 @@ fn the_farm_store_takes_a_realisation_from_a_cache_as_nix_does() {
     let off = run(&["trusted-public-keys", &key, "substitute", "false"]);
     assert!(off.contains("building '"), "{off}");
 }
+
+/// The cache names the output of `lost` and lists it, and has no NAR of it.
+/// With a realisation from the cache, the builder of `lostUser` cannot
+/// fetch it, so the client builds `lost` again. Without one a builder gets
+/// `lost`, and publishes its copy again.
+#[test]
+fn a_floating_input_whose_nar_the_cache_lost_is_built_again() {
+    farm_ready();
+    let expr = ca_expr();
+    for (tag, substitute) in [("ln", "true"), ("lf", "false")] {
+        let options = [
+            "--argstr", "tag", tag,
+            "--option", "substituters", "http://lb:5751",
+            "--option", "require-sigs", "false",
+            "--option", "narinfo-cache-negative-ttl", "0",
+            "--option", "substitute", substitute,
+        ];
+        let mut what = vec!["-f", expr, "lost"];
+        what.extend(options);
+        let lost = built(&what);
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        lose_nar(&lost[0]);
+        let republished = || WORKERS.into_iter().map(|w| events(w, "lost_copy_published")).sum::<i64>();
+        let before = republished();
+
+        what[2] = "lostUser";
+        let out = store_build(&what);
+        assert_eq!(out.code, 0, "{}", out.combined());
+        if substitute == "true" {
+            let again = format!("-ca-lost-{tag}.drv' again");
+            assert!(out.stderr.contains(&again), "{}", out.stderr);
+        } else {
+            assert!(republished() > before, "{}", out.stderr);
+        }
+        assert_eq!(farm_cat(out.stdout.trim()), format!("user-lost-{tag}"));
+    }
+}

@@ -38,6 +38,7 @@
 #include <nix/util/signature/local-keys.hh>
 #include <nix/util/types.hh>
 
+#include "executor.hh"
 #include "nix-compat.hh"
 
 namespace nix {
@@ -81,6 +82,7 @@ struct GrpcStore::Resolver {
     bool asked = false;     // the farm, for its static outputs
     bool valid = false;     // `result` is the farm's word, and no build
     bool sought = false;    // a realisation of the past, once
+    bool lost = false;      // no builder can fetch an output the farm lists: build it again, once
     std::optional<BuildResult> result; // of the resolved derivation
   };
 
@@ -445,6 +447,8 @@ struct GrpcStore::Resolver {
       origins[resolvedPath].insert(drvPath);
       auto const [job, fresh] = jobs.try_emplace(
           resolvedPath, Job{.drvPath = resolvedPath, .drv = std::move(resolved), .mode = inputMode()});
+      job->second.resolved = true;
+      job->second.cacheLost = job->second.cacheLost || cur.lost;
       if (cur.requested) {
         job->second.mode = mode;
       }
@@ -455,10 +459,13 @@ struct GrpcStore::Resolver {
     return origins;
   }
 
-  void keepStatics(const Round & round, std::map<StorePath, Job> & jobs) {
+  void keepStatics(const Round & round, std::map<StorePath, Job> & jobs, bool again) {
     for (const auto & [drvPath, outputs] : round.statics) {
       // No job: the farm has the outputs.
       if (auto const job = jobs.find(drvPath); job != jobs.end()) {
+        if (again && job->second.outcome == nixgrpc::exec::Outcome::cancelled) {
+          continue;
+        }
         auto & res = staticResults.insert_or_assign(drvPath, job->second.result.value_or(cancelled())).first->second;
         if (!nixcompat::succeeded(res)) {
           failed = true;
@@ -505,14 +512,50 @@ struct GrpcStore::Resolver {
     }
     setCpHints(jobs);
     store.runJobs(jobs, evalStore);
-    keepStatics(round, jobs);
+    using nixgrpc::exec::Outcome;
+    bool again = false;
+    for (auto & [drvPath, job] : jobs) {
+      if (job.lostInput && forget(*job.lostInput)) {
+        again = true;
+      } else {
+        job.lostInput.reset();
+      }
+    }
+    keepStatics(round, jobs, again);
     for (const auto & [resolvedPath, drvPaths] : origins) {
-      auto result = jobs.at(resolvedPath).result.value_or(cancelled());
+      const auto & job = jobs.at(resolvedPath);
+      // The next round builds the lost input, then this job and what its failure cancelled.
+      if (again && (job.lostInput || job.outcome == Outcome::cancelled)) {
+        continue;
+      }
+      auto result = job.result.value_or(cancelled());
       auto const built = nixcompat::builtOutputPaths(result);
       for (const auto & drvPath : drvPaths) {
         keep(drvPath, resolvedPath, result, built);
       }
     }
+  }
+
+  // No builder could fetch `path`. The farm can list an output whose NAR the
+  // cache lost: the derivation that named it gets a build, once, and its
+  // builder publishes the output again. Whether there is such a derivation.
+  auto forget(const StorePath & path) -> bool {
+    bool found = false;
+    for (auto & [drvPath, cur] : nodes) {
+      if (cur.lost || !cur.result || !nixcompat::succeeded(*cur.result)
+          || std::ranges::none_of(cur.outputs, [&](const auto & out) -> bool { return out.second == path; })) {
+        continue;
+      }
+      warn("the farm lacks '%s', building '%s' again", store.printStorePath(path), drvPath.to_string());
+      cur.lost = true;
+      cur.valid = false;
+      cur.result.reset();
+      for (auto & [name, out] : cur.outputs) {
+        out = staticOutput(drvPath, name);
+      }
+      found = true;
+    }
+    return found;
   }
 
   auto realised(const StorePath & resolvedPath, const std::string & output) -> std::optional<StorePath> {

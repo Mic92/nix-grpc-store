@@ -166,7 +166,11 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   std::string missing;
   auto status = tryBuildDerivation(request, headers, res, missing);
   if (status.error_code() == grpc::StatusCode::NOT_FOUND) {
-    uploadDrvClosure(evalStore, {job.drvPath}, headers);
+    try {
+      uploadDrvClosure(evalStore, {job.drvPath}, headers);
+    } catch (LostInput & lost) {
+      return MissingInput{.path = lost.path};
+    }
     status = tryBuildDerivation(request, headers, res, missing);
   }
   // Our own cancel ends the stream CANCELLED, and a dead worker looks the same.
@@ -369,14 +373,25 @@ struct GrpcStore::Run {
   // A drv output becomes a job in this run, a source or .drv is uploaded again.
   auto recover(const Work & work, const StorePath & path) -> Attempt {
     auto const pathS = store.printStorePath(path);
+    auto const lost = [&] -> Attempt {
+      work.job->lostInput = path;
+      return nixcompat::failed(nixcompat::FailureStatus::MiscFailure, fmt("input '%s' is missing on the farm", pathS));
+    };
     {
       std::scoped_lock const lock(mutex);
       if (!recovered.emplace(work.jid, path).second) {
+        if (work.job->resolved) {
+          return lost();
+        }
         throw Error("input '%s' is missing on the farm", pathS);
       }
     }
     auto const producer = work.job->farmInputs.find(path);
     if (producer == work.job->farmInputs.end()) {
+      // A build made it, and the client has no copy to upload.
+      if (work.job->resolved && !evalStore.isValidPath(path)) {
+        return lost();
+      }
       warn("%s: worker lacks '%s', uploading it again", work.job->drvPath.to_string(), pathS);
       store.uploadDrvClosure(evalStore, {work.job->drvPath}, store.routingFor(work.job->drv, work.where.addr, work.where.system));
       return Bounced{};
@@ -506,7 +521,11 @@ struct GrpcStore::Run {
     for (JobId jid = 0; jid < byId.size(); jid++) {
       auto & job = *byId.at(jid);
       const auto * done = std::get_if<nixgrpc::exec::state::Done>(&exe.at(jid));
-      if (job.result || done == nullptr) {
+      if (done == nullptr) {
+        continue;
+      }
+      job.outcome = done->outcome;
+      if (job.result) {
         continue;
       }
       switch (done->outcome) {

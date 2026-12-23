@@ -507,6 +507,11 @@ public:
       // Set on recovered jobs: the cache lists the outputs but a worker couldn't fetch them.
       bool cacheLost = false;
       std::optional<BuildResult> result;
+      std::optional<nixgrpc::exec::Outcome> outcome;
+      // Of a Resolver, which builds the derivation of an input that no builder can fetch.
+      bool resolved = false;
+      // The input that failed a `resolved` job.
+      std::optional<StorePath> lostInput;
     };
     struct Run;
 
@@ -517,6 +522,13 @@ public:
       StorePath path;
     };
     using Attempt = std::variant<BuildResult, Bounced, MissingInput>;
+    // A builder refused an upload: it cannot fetch `path`, which the upload names as present.
+    struct LostInput : Error {
+      StorePath path;
+      LostInput(StorePath path, const std::string & why)
+          : Error("%s", why)
+          , path(std::move(path)) {}
+    };
 
     // One BuildDerivation against the assigned worker. NOT_FOUND: upload the
     // drv closure there and ask again.
