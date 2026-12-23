@@ -354,7 +354,7 @@ void aCancelDoesNotPassItsJobsWantInLookup()
         hel->set_max_jobs(2);
         disp.workerMsgs(worker, msgs);
     }
-    auto const client = disp.connectClient([](const nix::remote::SchedMsg & /*msg*/) -> bool { return true; }, [] -> void {});
+    auto const client = disp.connectClient([](const nix::remote::SchedMsg & /*msg*/) -> bool { return true; }, {});
     // The cache key of a Want is its name.
     auto const wants = [&](const std::string & drv) -> void {
         nix::remote::ClientMsgs msgs;
