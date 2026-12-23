@@ -562,6 +562,7 @@ public:
 
     // A resolved derivation names built inputs that only the farm holds, so
     // no eval store can take it. It is kept here and uploaded from here.
+    // NOLINTNEXTLINE(bugprone-exception-escape): with libc++ the implicit move copies the strings of ValidPathInfo.
     struct Unstored {
       ValidPathInfo info;
       std::string nar;
