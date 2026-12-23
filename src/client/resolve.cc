@@ -531,13 +531,15 @@ struct GrpcStore::Resolver {
       auto result = job.result.value_or(cancelled());
       auto const built = nixcompat::builtOutputPaths(result);
       // The job has the static inputs of one of them only. If such an input
-      // failed, the next round builds the job for the others.
+      // failed the job, the next round builds it for those without a failed
+      // input. If the job was built, the next round fails those with one.
+      bool const done = nixcompat::succeeded(result);
       bool const blamed = job.outcome == Outcome::dependencyFailed
                           && std::ranges::any_of(drvPaths, [&](const StorePath & drvPath) -> bool {
                                return staticFailed(nodes.at(drvPath));
                              });
       for (const auto & drvPath : drvPaths) {
-        if (!blamed || staticFailed(nodes.at(drvPath))) {
+        if ((!done && !blamed) || staticFailed(nodes.at(drvPath)) != done) {
           keep(drvPath, resolvedPath, result, built);
         }
       }
