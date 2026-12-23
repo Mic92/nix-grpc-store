@@ -296,14 +296,15 @@ public:
     // RemoteStore would tunnel this even with an eval store at hand.
     auto queryPartialDerivationOutputMap(const StorePath & path, Store * evalStore)
         -> std::map<std::string, std::optional<StorePath>> override {
-      auto outputs = (evalStore == nullptr || evalStore == this) && isTrustedClient() == Trusted
+      auto & drvStore = evalStore != nullptr ? *evalStore : *this;
+      auto outputs = &drvStore == this && isTrustedClient() == Trusted
                          ? RemoteStore::queryPartialDerivationOutputMap(path, nullptr)
-                         // Store's answer names every output of the derivation, with the path
-                         // its realisation gives or none; a local evaluation store's static map
-                         // leaves out floating ones, which reads as nothing to build.
-                         // NOLINTNEXTLINE(bugprone-parent-virtual-call)
-                         : Store::queryPartialDerivationOutputMap(path, evalStore);
-      // Nix before 2.35 reads the outputs of what it just built from here.
+                         // Every output the derivation names, with its path or none. A local
+                         // evaluation store's own map leaves out floating ones, which reads as
+                         // nothing to build. Not Store's partial map: before Nix 2.35 it reads
+                         // the derivation's inputs from here, which may lack them.
+                         : drvStore.Store::queryStaticPartialDerivationOutputMap(path);
+      // Nix reads the outputs of what it just built from here.
       for (auto & [name, out] : outputs) {
         if (!out) {
           out = builtOutput(path, name);
