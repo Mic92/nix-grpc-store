@@ -1464,6 +1464,9 @@ try {
     builder.SetResourceQuota(quota);
     builder.SetMaxReceiveMessageSize(maxReceiveBytes);
     builder.SetMaxSendMessageSize(-1);
+    // By default gRPC sets SO_REUSEPORT: a second daemon on the port would
+    // start too and take some of the connections.
+    builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
     // A balancer keeps idle upstream connections alive with pings.
     builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
     // Builds keep streams silent for hours: drop clients that vanished without a FIN.
