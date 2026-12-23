@@ -221,17 +221,13 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
             // reproducible: nodes answer as one store, so this one has to
             // hold the published copy too.
             if (coord.cache.hasRemote() && !taken.contains(path)) {
-                try {
+                if (!localStore.queryPathInfo(storePath)->isContentAddressed(localStore)) {
                     adoptPublished(localStore, storePath);
-                } catch (Unavailable &) {
-                    // The cache lists the path without its NAR. A static path gets a
-                    // Want with cacheLost for that, and a floating one has no Want
-                    // that the cache answers. A content-addressed output is the
-                    // published copy, so the cache takes it again.
-                    if (verify || !localStore.queryPathInfo(storePath)->isContentAddressed(localStore)) {
-                        throw;
-                    }
-                    if (auto why = republish(localStore, path, cancelled)) {
+                } else if (!verify) {
+                    // Already the published copy, and a repair would take it away
+                    // from the builds that read it now. But the cache can list it
+                    // without its NAR, and no Want reports that for a floating path.
+                    if (auto why = publishIfLost(localStore, path, cancelled)) {
                         return why;
                     }
                 }
@@ -241,7 +237,8 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
         return std::nullopt;
     }
 
-    auto republish(nix::Store & localStore, const std::string & path, const nixgrpc::Cancelled & cancelled)
+    // `path` is content-addressed, and the cache lists it.
+    auto publishIfLost(nix::Store & localStore, const std::string & path, const nixgrpc::Cancelled & cancelled)
         -> std::optional<std::string>
     {
         try {
@@ -250,8 +247,8 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
             metrics.event("publish_failed");
             return err.what();
         }
-        metrics.event("lost_copy_published");
-        nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "lost_copy_published"}, {"path", path}});
+        metrics.event("published_copy_checked");
+        nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "published_copy_checked"}, {"path", path}});
         return std::nullopt;
     }
 

@@ -401,8 +401,7 @@ fn a_floating_input_whose_nar_the_cache_lost_is_built_again() {
         let lost = built(&what);
         assert_eq!(lost.len(), 1, "{lost:?}");
         lose_nar(&lost[0]);
-        let republished = || WORKERS.into_iter().map(|w| events(w, "lost_copy_published")).sum::<i64>();
-        let before = republished();
+        assert!(!cache_has_nar(&lost[0]));
 
         what[2] = "lostUser";
         let out = store_build(&what);
@@ -411,10 +410,27 @@ fn a_floating_input_whose_nar_the_cache_lost_is_built_again() {
             let again = format!("-ca-lost-{tag}.drv' again");
             assert!(out.stderr.contains(&again), "{}", out.stderr);
         } else {
-            assert!(republished() > before, "{}", out.stderr);
+            assert!(cache_has_nar(&lost[0]), "{}", out.stderr);
         }
         assert_eq!(farm_cat(out.stdout.trim()), format!("user-lost-{tag}"));
     }
+}
+
+/// The cache has the output already, so to fetch it gives the same bytes and
+/// takes the path away from the builds that read it at that time.
+#[test]
+fn a_builder_keeps_a_floating_output_that_the_cache_has() {
+    farm_ready();
+    let expr = ca_expr();
+    let what = ["-f", expr, "lost", "--argstr", "tag", "kp", "--option", "substitute", "false"];
+    let path = built(&what).remove(0);
+    let inode = || succeed(WORKER1, &["stat", "-c", "%i", &path]);
+    let first = inode();
+
+    let again = store_build(&what);
+    assert_eq!(again.code, 0, "{}", again.combined());
+    assert!(again.stderr.contains("-ca-lost-kp.drv"), "{}", again.stderr);
+    assert_eq!(inode(), first);
 }
 
 /// `readsBad` and `readsGood` resolve to one derivation, and the job for it
