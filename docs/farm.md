@@ -313,8 +313,7 @@ locally built, unsigned store paths. The farm does not build impure
 derivations: the hook refuses them.
 
 Floating content-addressed derivations build on the farm through the
-hook only: `nix build --store grpc://…` (Step 4) turns them down. The
-CI host and the builders need the `ca-derivations` experimental
+hook. The CI host and the builders need the `ca-derivations` experimental
 feature, and the `buildMachines` entry must list `ca-derivations`,
 which Nix requires of these derivations. Impure derivations require it
 too, so leave it out on a CI host that builds those itself. The CI host
@@ -349,6 +348,17 @@ $ nix build --store 'grpc://farm.example.com:50051?token-file=./jwt' --eval-stor
 `--eval-store auto` keeps evaluation and the `.drv` files on the
 laptop. Nix hands the whole dependency graph to the farm in one go, so
 independent derivations build on different builders in parallel.
+
+With the `ca-derivations` experimental feature on the laptop and the
+builders, this also builds floating content-addressed derivations and
+the derivations above them, and with `dynamic-derivations` it builds
+dynamic derivations. The paths of such a derivation depend on the
+outputs of its inputs, so the client sends these closures in rounds:
+each round builds the derivations whose inputs the round before built.
+The farm answers no realisation query, so each run hands a floating
+derivation to a builder again. A builder that has its realisation
+answers without a build. `--dry-run` names only the derivations asked
+for, because what is below them shows only as they build.
 
 The outputs end up in the cache. To fetch them into the local store:
 
