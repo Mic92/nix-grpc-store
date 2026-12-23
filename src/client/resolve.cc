@@ -23,6 +23,7 @@
 #include <nix/store/path-info.hh>
 #include <nix/store/path.hh>
 #include <nix/store/store-api.hh>
+#include <nix/store/store-open.hh>
 #include <nix/util/archive.hh>
 #include <nix/util/configuration.hh>
 #include <nix/util/error.hh>
@@ -77,6 +78,7 @@ struct GrpcStore::Resolver {
     bool requested = false;
     bool asked = false;     // the farm, for its static outputs
     bool valid = false;     // `result` is the farm's word, and no build
+    bool sought = false;    // a realisation of the past, once
     std::optional<BuildResult> result; // of the resolved derivation
   };
 
@@ -509,12 +511,90 @@ struct GrpcStore::Resolver {
     }
   }
 
+  auto realised(const StorePath & resolvedPath, const std::string & output) -> std::optional<StorePath> {
+    if (auto path = nixcompat::realisedOutput(evalStore, resolvedPath, output)) {
+      return path;
+    }
+    for (auto & sub : getDefaultSubstituters()) {
+      try {
+        if (auto path = nixcompat::realisedOutput(*sub, resolvedPath, output)) {
+          return path;
+        }
+      } catch (Error & e) {
+        // A cache that does not answer costs a build, and no failure.
+        debug("grpc: a substituter gave no realisation of %s: %s", resolvedPath.to_string(), e.what());
+      }
+    }
+    return std::nullopt;
+  }
+
+  // Nix's goals ask for the realisation of a resolved derivation before they
+  // build it. Without that, each run sends every floating derivation of a
+  // closure to a builder again, one round for each level of the closure.
+  // Whether a derivation of `round` has its outputs from a build of the past.
+  auto settle(const Round & round) -> bool {
+    struct Known {
+      StorePath drvPath;
+      StorePath resolvedPath;
+      std::map<std::string, StorePath> outputs;
+    };
+    std::vector<Known> known;
+    StorePathSet inputs;
+    StorePathSet requested;
+    for (const auto & drvPath : round.ready) {
+      auto & cur = nodes.at(drvPath);
+      // A check or a repair builds what it names.
+      if (cur.sought || !cur.resolve || (cur.requested && mode != bmNormal)) {
+        continue;
+      }
+      cur.sought = true;
+      Known found{.drvPath = drvPath, .resolvedPath = resolve(drvPath, cur).first, .outputs = {}};
+      for (const auto & [name, out] : cur.outputs) {
+        auto path = realised(found.resolvedPath, name);
+        if (!path) {
+          break;
+        }
+        found.outputs.emplace(name, std::move(*path));
+      }
+      if (found.outputs.size() != cur.outputs.size()) {
+        continue;
+      }
+      for (const auto & [name, path] : found.outputs) {
+        (cur.requested ? requested : inputs).insert(path);
+      }
+      known.push_back(std::move(found));
+    }
+    if (known.empty()) {
+      return false;
+    }
+    // As missingInputDrvs: only what a request names is made valid now. The
+    // builder of a job gets the inputs that the job reads.
+    auto valid = inputs.empty() ? StorePathSet{} : store.queryValidPaths(inputs, NoSubstitute);
+    if (!requested.empty()) {
+      valid.merge(store.queryValidPaths(requested, Substitute));
+    }
+    bool settled = false;
+    for (const auto & found : known) {
+      if (!std::ranges::all_of(found.outputs, [&](const auto & out) -> bool { return valid.contains(out.second); })) {
+        continue;
+      }
+      keep(found.drvPath, found.resolvedPath, nixcompat::alreadyValid(found.resolvedPath, found.outputs),
+           found.outputs);
+      nodes.at(found.drvPath).valid = true;
+      settled = true;
+    }
+    return settled;
+  }
+
   void run(const std::vector<DerivedPath> & reqs) {
     for (;;) {
       checkInterrupt();
       auto const round = plan(reqs);
       if (round.ready.empty() && round.statics.empty()) {
         return;
+      }
+      if (settle(round)) {
+        continue;
       }
       std::map<StorePath, Job> jobs;
       try {

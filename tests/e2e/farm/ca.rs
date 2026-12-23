@@ -321,3 +321,27 @@ fn a_check_in_the_farm_store_builds_a_request_that_another_request_reads() {
     assert_eq!(second.code, 0, "{}", second.combined());
     assert!(second.stderr.contains(&format!("BUILDING-checked-{tag}")), "{}", second.stderr);
 }
+
+#[test]
+fn a_second_build_in_the_farm_store_asks_no_builder_for_what_the_cache_knows() {
+    farm_ready();
+    let tag = "rl";
+    let expr = ca_expr();
+    // The client of this farm has no substituter: the cache names what a build of the past made.
+    // Nix keeps for an hour that the cache had no realisation before the first build.
+    let what = [
+        "-f", expr, "b", "--argstr", "tag", tag,
+        "--option", "substituters", "http://lb:5751",
+        "--option", "require-sigs", "false",
+        "--option", "narinfo-cache-negative-ttl", "0",
+    ];
+    let first = store_build(&what);
+    assert_eq!(first.code, 0, "{}", first.combined());
+    assert!(first.stderr.contains("building '"), "{}", first.stderr);
+
+    let second = store_build(&what);
+    assert_eq!(second.code, 0, "{}", second.combined());
+    assert_eq!(second.stdout, first.stdout);
+    assert!(!second.stderr.contains("building '"), "{}", second.stderr);
+    assert_eq!(farm_cat(second.stdout.trim()), format!("b-a-{tag}"));
+}

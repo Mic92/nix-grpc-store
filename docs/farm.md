@@ -355,9 +355,14 @@ the derivations above them, and with `dynamic-derivations` it builds
 dynamic derivations. The paths of such a derivation depend on the
 outputs of its inputs, so the client sends these closures in rounds:
 each round builds the derivations whose inputs the round before built.
-The farm answers no realisation query, so each run hands a floating
-derivation to a builder again. A builder that has its realisation
-answers without a build. `--dry-run` names only the derivations asked
+Before a round the client asks its evaluation store and its substituters
+for the realisation of each derivation that is ready, as Nix does, and
+skips those whose outputs the farm has. Make the cache of the farm a
+substituter of the laptop for that. Without a realisation a builder gets
+the derivation again, and one that has it answers without a build. Nix
+before 2.35 names a realisation with a hash that the client does not
+make, so there each run asks the builders. `--dry-run` names only the
+derivations asked
 for, because what is below them shows only as they build.
 
 The outputs end up in the cache. To fetch them into the local store:

@@ -271,6 +271,23 @@ inline auto failed(FailureStatus status, const std::string &msg) -> nix::BuildRe
   return res;
 }
 
+// The output that a build of the past made for `drvPath`, if `store` knows
+// one. Before 2.35 the key is a hash of the derivation, which nothing here
+// makes: no answer.
+inline auto realisedOutput(nix::Store &store, const nix::StorePath &drvPath,
+                           const std::string &name) -> std::optional<nix::StorePath> {
+#if NIX_COMPAT_AT_LEAST(2, 35)
+  if (auto const found = store.queryRealisation(nix::DrvOutput{.drvPath = drvPath, .outputName = name})) {
+    return found->outPath;
+  }
+#else
+  (void)store;
+  (void)drvPath;
+  (void)name;
+#endif
+  return std::nullopt;
+}
+
 // AlreadyValid with builtOutputs filled in, which `nix build` reads to map
 // results to paths. Only outPath matters to it. The DrvOutput key changed
 // from a hash to the drv path in 2.35.
