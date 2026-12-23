@@ -201,12 +201,13 @@ struct GrpcStatusError : Error
 {
     grpc::Status status;
     // The server took the call and it ended unanswered (GrpcStore::retryingTaken).
-    bool cut = false;
+    bool cut;
 
     template<typename... Args>
-    explicit GrpcStatusError(grpc::Status status, const std::string & format, const Args &... args)
+    explicit GrpcStatusError(bool cut, grpc::Status status, const std::string & format, const Args &... args)
         : Error(format, args...)
         , status(std::move(status))
+        , cut(cut)
     {
     }
 };
@@ -257,7 +258,7 @@ private:
     auto connectHint(const std::string & msg) const -> std::string
 ;
 
-    auto statusError(const grpc::Status & status, const char * opName) const -> GrpcStatusError
+    auto statusError(const grpc::Status & status, const char * opName, bool cut = false) const -> GrpcStatusError
 ;
 
     void checkStatus(const grpc::Status & status, const char * opName) const
@@ -358,11 +359,7 @@ public:
           backoff.exclude(std::chrono::steady_clock::now() - began);
         }
         if (backoff.exhausted()) {
-          throw [&] -> GrpcStatusError {
-            auto error = statusError(status, what);
-            error.cut = cut;
-            return error;
-          }();
+          throw statusError(status, what, cut);
         }
         printError("%s: %s, retrying", config->authority.to_string(), firstLine(status.error_message()));
         std::this_thread::sleep_for(backoff.next());
