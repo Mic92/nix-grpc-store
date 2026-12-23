@@ -85,7 +85,8 @@ auto SchedulerService::Schedule(grpc::CallbackServerContext * context)
         return new RejectReactor<ClientMsgs, SchedMsgs>(status); // NOLINT(cppcoreguidelines-owning-memory)
     }
     // A message the Dispatcher refuses is denied here as a method would be.
-    auto authorize = [auth = auth, caller](std::string_view method) -> grpc::Status {
+    // `caller = caller` drops the const, so that moving the lambda moves it.
+    auto authorize = [auth = auth, caller = caller](std::string_view method) -> grpc::Status {
         return auth->authorize(caller, method, Role::trusted);
     };
     // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
