@@ -41,7 +41,15 @@
 #else
 #define NIX_COMPAT_TEMPLATED_DRV 0
 #endif
+
+// 2.37 moved the options into namespace derivation.
+#if __has_include(<nix/store/derivation/options.hh>)
+#include <nix/store/derivation/options.hh>
+#define NIX_COMPAT_HAS_DERIVATION_OPTIONS_NS 1
+#else
 #include <nix/store/derivation-options.hh>
+#define NIX_COMPAT_HAS_DERIVATION_OPTIONS_NS 0
+#endif
 
 #if __has_include(<nix/store/substituter.hh>)
 #include <nix/store/substituter.hh> // IWYU pragma: export
@@ -154,13 +162,18 @@ inline auto succeeded(nix::BuildResult &res) -> bool {
   return res.tryGetSuccess() != nullptr;
 }
 
+// 2.37 put the signatures into NamedSignatures.
 inline void addSignatures(nix::Store &store, const nix::StorePath &path,
                           const std::set<std::string> &sigs) {
+#if __has_include(<nix/store/named-key.hh>)
+  store.addSignatures(path, nix::NamedSignatures::parse(nix::StringSet(sigs.begin(), sigs.end())));
+#else
   std::set<nix::Signature> parsed;
   for (const auto &sig : sigs) {
     parsed.insert(nix::Signature::parse(sig));
   }
   store.addSignatures(path, parsed);
+#endif
 }
 
 using FailureStatus = nix::BuildResult::Failure::Status;
@@ -326,7 +339,11 @@ template <typename F> void forInputOutputs(const nix::Derivation &drv, const F &
 inline auto requiredSystemFeatures(const nix::StoreDirConfig &store,
                                    const nix::BasicDerivation &drv) -> nix::StringSet {
   const auto *attrs = drv.structuredAttrs ? &*drv.structuredAttrs : nullptr;
+#if NIX_COMPAT_HAS_DERIVATION_OPTIONS_NS
+  auto const options = nix::derivation::optionsFromStructuredAttrs(store, drv.env, attrs, /*shouldWarn=*/false);
+#else
   auto const options = nix::derivationOptionsFromStructuredAttrs(store, drv.env, attrs, /*shouldWarn=*/false);
+#endif
   return options.getRequiredSystemFeatures(drv);
 }
 
