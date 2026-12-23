@@ -67,8 +67,27 @@ auto staleCallIsRefusedAtOnce() -> bool
     return call.wait_for(atOnce) == std::future_status::ready && !call.get();
 }
 
+// A broken call does not end its build, whoever made it: only the
+// scheduler does, by a Revoke.
+auto aBrokenCallEndsNoBuild() -> bool
+{
+    nixgrpc::Metrics metrics{""};
+    Builder builder({.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 1}, metrics);
+    builder.onExpect(expectOf(1));
+    auto const first = builder.admit("a.drv");
+    if (!first) {
+        return false;
+    }
+    auto const second = builder.admit("a.drv");
+    return second && second->attach && !first->shared->uncalled(true);
+}
+
 auto run() -> int
 {
+    if (!aBrokenCallEndsNoBuild()) {
+        std::println("FAIL a broken call ends the build of a caller that does not cancel at the scheduler");
+        return EXIT_FAILURE;
+    }
     if (!earlyCallWaits()) {
         std::println("FAIL a call that arrives before its assignment is not served once the assignment arrives");
         return EXIT_FAILURE;
