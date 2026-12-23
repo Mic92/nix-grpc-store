@@ -345,3 +345,37 @@ fn a_second_build_in_the_farm_store_asks_no_builder_for_what_the_cache_knows() {
     assert!(!second.stderr.contains("building '"), "{}", second.stderr);
     assert_eq!(farm_cat(second.stdout.trim()), format!("b-a-{tag}"));
 }
+
+/// As Nix's goals, the client takes a realisation from a cache only with a
+/// signature by a trusted key, and from no cache without `substitute`.
+#[test]
+fn the_farm_store_takes_a_realisation_from_a_cache_as_nix_does() {
+    farm_ready();
+    let tag = "rt";
+    let expr = ca_expr();
+    let key = env("NGS_SIGNING_PUBKEY");
+    let run = |options: &[&str]| {
+        let mut what = vec![
+            "-f", expr, "b", "--argstr", "tag", tag,
+            "--option", "substituters", "http://lb:5751",
+            "--option", "narinfo-cache-negative-ttl", "0",
+        ];
+        for pair in options.chunks(2) {
+            what.extend(["--option", pair[0], pair[1]]);
+        }
+        let out = store_build(&what);
+        assert_eq!(out.code, 0, "{}", out.combined());
+        out.stderr
+    };
+    assert!(run(&["trusted-public-keys", &key]).contains("building '"));
+
+    let signed = run(&["trusted-public-keys", &key]);
+    assert!(!signed.contains("building '"), "{signed}");
+
+    let unsigned = run(&["trusted-public-keys", ""]);
+    assert!(unsigned.contains("building '"), "{unsigned}");
+    assert!(unsigned.contains("that no key in 'trusted-public-keys' signed"), "{unsigned}");
+
+    let off = run(&["trusted-public-keys", &key, "substitute", "false"]);
+    assert!(off.contains("building '"), "{off}");
+}

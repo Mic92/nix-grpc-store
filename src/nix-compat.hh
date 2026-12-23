@@ -271,19 +271,29 @@ inline auto failed(FailureStatus status, const std::string &msg) -> nix::BuildRe
   return res;
 }
 
+struct PastOutput {
+  nix::StorePath path;
+  bool trusted = true;
+};
+
 // The output that a build of the past made for `drvPath`, if `store` knows
-// one. Before 2.35 the key is a hash of the derivation, which nothing here
-// makes: no answer.
-inline auto realisedOutput(nix::Store &store, const nix::StorePath &drvPath,
-                           const std::string &name) -> std::optional<nix::StorePath> {
+// one. With `keys`, `store` is a substituter: as for Nix's substitution
+// goal, one of them must have signed the answer, unless the store is trusted
+// or `require-sigs` is off. Before 2.35 the key is a hash of the derivation,
+// which nothing here makes: no answer.
+inline auto realisedOutput(nix::Store &store, const nix::StorePath &drvPath, const std::string &name,
+                           const nix::PublicKeys *keys = nullptr) -> std::optional<PastOutput> {
 #if NIX_COMPAT_AT_LEAST(2, 35)
-  if (auto const found = store.queryRealisation(nix::DrvOutput{.drvPath = drvPath, .outputName = name})) {
-    return found->outPath;
+  nix::DrvOutput const output{.drvPath = drvPath, .outputName = name};
+  if (auto const found = store.queryRealisation(output)) {
+    bool const checked = keys != nullptr && !store.config.isTrusted && nix::settings.requireSigs;
+    return PastOutput{.path = found->outPath, .trusted = !checked || found->checkSignatures(output, *keys) > 0};
   }
 #else
   (void)store;
   (void)drvPath;
   (void)name;
+  (void)keys;
 #endif
   return std::nullopt;
 }
@@ -589,6 +599,17 @@ inline auto keepGoing() -> bool {
       return settings.getWorkerSettings().keepGoing;
     } else {
       return settings.keepGoing;
+    }
+  };
+  return get(nix::settings);
+}
+
+inline auto useSubstitutes() -> bool {
+  constexpr auto get = []<typename S>(S &settings) -> bool {
+    if constexpr (requires { settings.getWorkerSettings(); }) {
+      return settings.getWorkerSettings().useSubstitutes;
+    } else {
+      return settings.useSubstitutes;
     }
   };
   return get(nix::settings);

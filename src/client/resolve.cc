@@ -19,6 +19,7 @@
 #include <nix/store/content-address.hh>
 #include <nix/store/derivations.hh>
 #include <nix/store/derived-path.hh>
+#include <nix/store/keys.hh>
 #include <nix/store/outputs-spec.hh>
 #include <nix/store/path-info.hh>
 #include <nix/store/path.hh>
@@ -34,6 +35,7 @@
 #include <nix/util/repair-flag.hh>
 #include <nix/util/serialise.hh>
 #include <nix/util/signals.hh>
+#include <nix/util/signature/local-keys.hh>
 #include <nix/util/types.hh>
 
 #include "nix-compat.hh"
@@ -97,6 +99,8 @@ struct GrpcStore::Resolver {
   std::set<std::pair<StorePath, std::string>> held; // static outputs the farm has
   std::map<StorePath, BuildResult> staticResults;
   StorePathSet fetched;
+  std::optional<PublicKeys> keys;
+  StringSet unsignedFrom;
   bool failed = false;
   // loadJobs takes a static derivation with all that is below it. A
   // fixed-output derivation is static whatever it reads, so that can fail:
@@ -512,13 +516,30 @@ struct GrpcStore::Resolver {
   }
 
   auto realised(const StorePath & resolvedPath, const std::string & output) -> std::optional<StorePath> {
-    if (auto path = nixcompat::realisedOutput(evalStore, resolvedPath, output)) {
-      return path;
+    if (auto past = nixcompat::realisedOutput(evalStore, resolvedPath, output)) {
+      return std::move(past->path);
+    }
+    // As Nix's substitution goal: no substituter without `substitute`.
+    if (!nixcompat::useSubstitutes()) {
+      return std::nullopt;
+    }
+    if (!keys) {
+      keys = getDefaultPublicKeys();
     }
     for (auto & sub : getDefaultSubstituters()) {
       try {
-        if (auto path = nixcompat::realisedOutput(*sub, resolvedPath, output)) {
-          return path;
+        auto past = nixcompat::realisedOutput(*sub, resolvedPath, output, &*keys);
+        if (!past) {
+          continue;
+        }
+        if (past->trusted) {
+          return std::move(past->path);
+        }
+        auto const from = sub->config.getHumanReadableURI();
+        debug("grpc: no trusted key signed the realisation of %s from %s", resolvedPath.to_string(), from);
+        if (unsignedFrom.insert(from).second) {
+          warn("ignoring build trace entries from '%s' that no key in 'trusted-public-keys' signed, the first for '%s'",
+               from, resolvedPath.to_string());
         }
       } catch (Error & e) {
         // A cache that does not answer costs a build, and no failure.

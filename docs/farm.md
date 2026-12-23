@@ -358,7 +358,10 @@ each round builds the derivations whose inputs the round before built.
 Before a round the client asks its evaluation store and its substituters
 for the realisation of each derivation that is ready, as Nix does, and
 skips those whose outputs the farm has. Make the cache of the farm a
-substituter of the laptop for that. Without a realisation a builder gets
+substituter of the laptop for that, with its key in
+`trusted-public-keys`: as Nix, the client takes a realisation from a
+substituter only with a signature by a trusted key, and from none with
+`substitute = false`. Without a realisation a builder gets
 the derivation again, and one that has it answers without a build. Nix
 before 2.35 names a realisation with a hash that the client does not
 make, so there each run asks the builders. `--dry-run` names only the
