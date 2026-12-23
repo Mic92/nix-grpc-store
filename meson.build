@@ -151,7 +151,7 @@ else
 endif
 
 shared_module('nix-grpc-store',
-  sources : ['src/client/store.cc', 'src/client/build.cc', 'src/client/transfer.cc', 'src/client/channel.cc', gen],
+  sources : ['src/client/store.cc', 'src/client/build.cc', 'src/client/resolve.cc', 'src/client/transfer.cc', 'src/client/channel.cc', gen],
   include_directories : [gen_inc, src_inc],
   cpp_pch : do_pch ? ['pch/client_pch.hh'] : [],
   # nix_plugin_entry() skips registering the store when the running Nix

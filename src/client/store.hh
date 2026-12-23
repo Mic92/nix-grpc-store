@@ -527,6 +527,10 @@ public:
     auto buildOne(const StorePath & drvPath, const BasicDerivation & drv, BuildMode buildMode,
                   Store * evalStore) -> BuildResult;
 
+    // A derivation without the static paths that basicForFarm needs.
+    struct NotStatic : Error {
+      using Error::Error;
+    };
     auto basicForFarm(Store & evalStore, const StorePath & drvPath, const Derivation & full)
         -> BasicDerivation;
         auto farmJob(Store & evalStore, const StorePath & drvPath, const Derivation & full,
@@ -536,6 +540,34 @@ public:
                           nix::Store & evalStore) -> nix::StorePathSet;
     void loadJobs(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore,
                   std::map<StorePath, Job> & jobs);
+    static void setCpHints(std::map<StorePath, Job> & jobs);
+
+    // Builds closures in which a build gives some input or output paths:
+    // floating content-addressed, deferred and dynamic derivations.
+    struct Resolver;
+    // Builds `reqs` if they need a Resolver. nullptr: they do not, as far as
+    // their own inputs show. `deep` looks at their whole closure.
+    auto resolverFor(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore, bool deep)
+        -> std::shared_ptr<Resolver>;
+    static auto resolvedResult(Resolver & resolver, const DerivedPath::Built & req) -> BuildResult;
+    // Builds `reqs`. The results are in `jobs`, or in the Resolver if it returns one.
+    auto buildRequests(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore,
+                       std::map<StorePath, Job> & jobs) -> std::shared_ptr<Resolver>;
+
+    // A resolved derivation names built inputs that only the farm holds, so
+    // no eval store can take it. It is kept here and uploaded from here.
+    struct Unstored {
+      ValidPathInfo info;
+      std::string nar;
+      StorePathSet sources; // the references that the eval store holds
+    };
+    // Returns the store path of `drv`, and keeps it unless the eval store has it.
+    auto keepUnstored(Store & evalStore, const BasicDerivation & drv) -> StorePath;
+    auto unstored(const StorePath & drvPath) -> const Unstored *;
+
+    // Outputs a build named, under the derivation as requested and as resolved.
+    void rememberOutput(const StorePath & drvPath, const std::string & output, const StorePath & path);
+    auto builtOutput(const StorePath & drvPath, const std::string & output) -> std::optional<StorePath>;
 
     void throwOnFailedBuilds(std::vector<KeyedBuildResult> & results);
 
@@ -547,6 +579,10 @@ private:
     }();
 
     using PathInfoMap = std::map<StorePath, std::shared_ptr<const ValidPathInfo>>;
+
+    std::mutex resolvedMutex;
+    std::map<StorePath, Unstored> unstoredDrvs; // never erased: uploads keep pointers
+    std::map<std::pair<StorePath, std::string>, StorePath> builtOutputs;
 
     std::atomic<bool> everConnected = false;
     std::once_flag trustedOnce;
