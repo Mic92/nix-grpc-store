@@ -163,8 +163,8 @@ void connectFailureIsRetried()
     assert(fix.service.calls() == 3);
 }
 
-// After a mid-stream break, finished paths are kept and only the paths with
-// nothing received yet are asked for again.
+// After a mid-stream break, finished paths are kept and only the others are
+// asked for again.
 void midStreamBreakRefetchesUntouchedPaths()
 {
     Fixture fix([](int call, const auto & request, auto & writer) -> grpc::Status {
@@ -186,6 +186,30 @@ void midStreamBreakRefetchesUntouchedPaths()
     assert(requests.at(1) == std::vector<std::string>{std::string(pathB().to_string())});
 }
 
+// The reader may have the start of a path cut off mid-NAR, so another NAR
+// must not supply the rest.
+void cutPathRejoinsOnlyItsOwnBytes()
+{
+    std::string const nar = "start and rest";
+    std::string const other = "START and rest";
+    for (auto const & again : {nar, other}) {
+        Fixture fix([&](int call, const auto &, auto & writer) -> grpc::Status {
+            if (call == 0) {
+                sendNar(writer, 0, nar.substr(0, nar.size() / 2), false);
+                return {grpc::StatusCode::UNAVAILABLE, "Stream removed (Socket closed)"};
+            }
+            sendNar(writer, 0, again);
+            return grpc::Status::OK;
+        });
+        auto fetcher = fix.fetcher(anyUnavailable());
+        if (again == nar) {
+            assert(fetch(*fetcher, pathA()) == nar);
+        } else {
+            assert(fetchFails(*fetcher, pathA()));
+        }
+    }
+}
+
 void nonRetryableFailsAtOnce()
 {
     Fixture fix([](int, const auto &, auto &) -> grpc::Status {
@@ -203,7 +227,7 @@ constexpr size_t siblings = 20000;
 // `first`, after starting every NAR but B's if `cutOff`. Later calls deliver.
 // Once A failed, path `next` of the order must be fetched again. The siblings
 // keep the session busy failing paths while `next` is asked for.
-void freshAfterFailure(const grpc::Status & first, bool cutOff, nixgrpc::RetryPolicy retry, size_t next)
+void freshAfterFailure(const grpc::Status & first, bool cutOff, size_t next)
 {
     Fixture fix([&](int call, const auto & request, auto & writer) -> grpc::Status {
         for (int i = 0; i < request.paths_size(); ++i) {
@@ -215,7 +239,7 @@ void freshAfterFailure(const grpc::Status & first, bool cutOff, nixgrpc::RetryPo
         }
         return call > 0 ? grpc::Status::OK : first;
     });
-    auto fetcher = fix.fetcher(std::move(retry));
+    auto fetcher = fix.fetcher();
     std::vector<nix::StorePath> order{pathA()};
     for (size_t i = 0; i < siblings; ++i) {
         auto const hash = std::to_string(i);
@@ -233,10 +257,9 @@ void freshAfterFailure(const grpc::Status & first, bool cutOff, nixgrpc::RetryPo
 void failedFetchIsRetried()
 {
     grpc::Status const denied{grpc::StatusCode::PERMISSION_DENIED, "no"};
-    freshAfterFailure(denied, false, {}, 0);
-    freshAfterFailure(denied, false, {}, siblings + 1);
-    freshAfterFailure(denied, true, {}, siblings + 1);
-    freshAfterFailure({grpc::StatusCode::UNAVAILABLE, "Stream removed (Socket closed)"}, true, anyUnavailable(), siblings);
+    freshAfterFailure(denied, false, 0);
+    freshAfterFailure(denied, false, siblings + 1);
+    freshAfterFailure(denied, true, siblings + 1);
 }
 
 // A path recorded twice before any fetch is asked for once.
@@ -286,6 +309,7 @@ try {
     failedFetchIsRetried();
     connectFailureIsRetried();
     midStreamBreakRefetchesUntouchedPaths();
+    cutPathRejoinsOnlyItsOwnBytes();
     nonRetryableFailsAtOnce();
     rerecordedPathIsFetchedOnce();
     finishedSessionsGo();
