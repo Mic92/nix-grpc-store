@@ -12,6 +12,7 @@
 
 #include <nix/util/error.hh>
 
+#include "options.hh"
 #include "socket-activation.hh"
 
 namespace nixgrpc {
@@ -37,6 +38,7 @@ auto Generation::listenFds() const -> const std::vector<int> &
     return state->listenFds;
 }
 
+// NOLINTBEGIN(readability-convert-member-functions-to-static): generation-linux.cc uses the object.
 auto Generation::offerPath() const -> std::optional<std::string>
 {
     return std::nullopt;
@@ -82,5 +84,6 @@ void Generation::endCalls(grpc::Server & server, std::chrono::seconds grace)
 {
     server.Shutdown(std::chrono::system_clock::now() + grace);
 }
+// NOLINTEND(readability-convert-member-functions-to-static)
 
 } // namespace nixgrpc
