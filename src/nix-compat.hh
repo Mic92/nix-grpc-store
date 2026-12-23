@@ -38,6 +38,7 @@
 // Late 2.36 templated Derivation over its inputs: `inputs` replaces
 // `inputSrcs`/`inputDrvs` and tryResolve became a free function.
 #if __has_include(<nix/store/derivation/resolution.hh>)
+#include <nix/store/derivation/resolution.hh>
 #define NIX_COMPAT_TEMPLATED_DRV 1
 #else
 #define NIX_COMPAT_TEMPLATED_DRV 0
@@ -130,6 +131,26 @@ inline void forBuiltOutputs(R &res, const F &fun) {
       }
     }
   }
+}
+
+// The outputs of a successful result by name. Same variant split as
+// forBuiltOutputs.
+template <typename R>
+inline auto builtOutputPaths(R &res) -> std::map<std::string, nix::StorePath> {
+  std::map<std::string, nix::StorePath> paths;
+  const auto collect = [&](const auto &built) -> void {
+    for (const auto &[name, realisation] : built) {
+      paths.emplace(name, realisation.outPath);
+    }
+  };
+  if constexpr (requires { res.tryGetSuccess(); }) {
+    if (const auto *success = res.tryGetSuccess()) {
+      collect(success->builtOutputs);
+    }
+  } else if (res.success()) {
+    collect(res.builtOutputs);
+  }
+  return paths;
 }
 
 // Same variant split as forBuiltOutputs.
@@ -416,6 +437,59 @@ template <typename F> void forInputOutputs(const nix::Derivation &drv, const F &
       visit(drvPath, output);
     }
   }
+#endif
+}
+
+// Calls visit(drvPath, outputName) for each input derivation output that
+// `drv` uses. `drvPath` is itself built for a dynamic derivation.
+template <typename F> void forBuiltInputs(const nix::Derivation &drv, const F &visit) {
+#if NIX_COMPAT_TEMPLATED_DRV
+  for (const auto &input : drv.inputs) {
+    if (const auto *built = std::get_if<nix::SingleDerivedPath::Built>(&input.raw())) {
+      visit(*built->drvPath, built->output);
+    }
+  }
+#else
+  using Node = nix::DerivedPathMap<nix::StringSet>::ChildNode;
+  const auto walk = [&](const auto &self, const nix::SingleDerivedPath &drvPath, const Node &node) -> void {
+    for (const auto &output : node.value) {
+      visit(drvPath, output);
+    }
+    for (const auto &[output, child] : node.childMap) {
+      self(self, nix::SingleDerivedPath::Built{nix::make_ref<const nix::SingleDerivedPath>(drvPath), output}, child);
+    }
+  };
+  for (const auto &[drvPath, node] : drv.inputDrvs.map) {
+    walk(walk, nix::SingleDerivedPath::Opaque{drvPath}, node);
+  }
+#endif
+}
+
+// What nix's DerivationResolutionGoal builds: `drv` with each input
+// derivation output replaced by the path `outputOf(drvPath, outputName)`
+// gives, the placeholders rewritten and deferred outputs given their paths.
+// Returns nullopt when `outputOf` lacks a path.
+template <typename OutputOf>
+auto tryResolve(const nix::Derivation &drv, nix::Store &store, const OutputOf &outputOf)
+    -> std::optional<nix::BasicDerivation> {
+  const auto query = [&](const nix::ref<const nix::SingleDerivedPath> &drvPath,
+                         const std::string &output) -> std::optional<nix::StorePath> {
+    return outputOf(*drvPath, output);
+  };
+#if NIX_COMPAT_TEMPLATED_DRV
+  return nix::derivation::tryResolve(drv, store, query);
+#else
+  return drv.tryResolve(store, query);
+#endif
+}
+
+// The text of the store object that holds a resolved derivation.
+inline auto unparseResolved(const nix::StoreDirConfig &store, const nix::BasicDerivation &drv)
+    -> std::string {
+#if NIX_COMPAT_TEMPLATED_DRV
+  return nix::derivation::unparse(nix::derivation::unresolve(drv), store);
+#else
+  return nix::Derivation(drv).unparse(store, /*maskOutputs=*/false);
 #endif
 }
 
