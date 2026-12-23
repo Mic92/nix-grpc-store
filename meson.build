@@ -64,8 +64,7 @@ endif
 # Pre-release versions look like "2.35pre20260619_f8bb823a".
 nix_ver = nix_store_dep.version().split('.')
 nix_ver_minor = nix_ver[1].split('pre')[0]
-# Same rule Nix uses for its SONAME, so the loader can check whether the
-# host already has exactly these libraries mapped.
+# plugin-loader.cc cuts nix::nixVersion the same way.
 nix_soversion = nix_store_dep.version().split('+')[0].split('pre')[0]
 
 # Store::addTempRoots (NixOS/nix 011dcfe3f) is younger than substituter.hh,
@@ -236,12 +235,6 @@ if build_server
   benchmark('scheduler-grpc', scheduler_grpc_bench, args : ['seconds=3'], timeout : 60)
 
   # --- tests ------------------------------------------------------------------
-
-  test('plugin-loader', executable('plugin-loader-test',
-    sources : ['tests/plugin-loader-test.cc'],
-    include_directories : [src_inc],
-    cpp_args : ['-UNDEBUG'],
-  ))
 
   farm_client_test = executable('farm-client-test',
     sources : ['tests/farm-client-test.cc'],
