@@ -1,75 +1,33 @@
-// Dispatcher plugin loaded via nix.conf `plugin-files`. It dlopen()s the
-// nix-grpc-store build from ../nix-grpc-store-versions/<soversion>/ whose
-// libnixstore is the one already mapped into this process. If no build
-// matches, it warns and leaves grpc:// stores unregistered.
-//
-// Loading a build for any other SONAME would pull a second copy of the
-// Nix libraries into the process, which appears to work and then
-// double-frees their globals at exit. It must not use any Nix API.
+// Dispatcher plugin loaded via nix.conf `plugin-files`. It loads the build for
+// the running Nix from ../nix-grpc-store-versions/<version>/. If there is
+// none, it warns and leaves grpc:// stores unregistered. The Nix ABI changes
+// with every version, so this file must not use any Nix API.
 
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
 #include <filesystem>
 #include <string>
-#include <system_error>
-
-#ifdef __APPLE__
-#include "plugin-loader-path.hh"
-
-#include <cstdint>
-#include <mach-o/dyld.h>
-#endif
 
 namespace {
 
-auto nixStoreSoname(const std::string &soversion) -> std::string {
+// Mangled name of the std::string nix::nixVersion. It is exported by
+// libnixstore, or by the program itself since Nix 2.37.
 #ifdef __APPLE__
-  return "libnixstore." + soversion + ".dylib";
+constexpr const char *kNixVersionSymbol = "_ZN3nix10nixVersionE";
 #else
-  return "libnixstore.so." + soversion;
-#endif
-}
-
-#ifndef __APPLE__
-auto hostHasVersionedLibrary(const std::string &soname) -> bool {
-  void *handle = dlopen(soname.c_str(), RTLD_LAZY | RTLD_NOLOAD);
-  if (handle == nullptr) {
-    return false;
-  }
-  dlclose(handle);
-  return true;
-}
-#else
-auto hostHasDarwinNixStore(const std::string &soversion) -> bool {
-  const auto versionedName = nixStoreSoname(soversion);
-  for (uint32_t index = 0; index < _dyld_image_count(); ++index) {
-    const char *imageName = _dyld_get_image_name(index);
-    if (imageName == nullptr) {
-      continue;
-    }
-    const std::filesystem::path imagePath(imageName);
-    if (imagePath.filename() == versionedName ||
-        (imagePath.filename() == "libnixstore.dylib" &&
-         nixgrpc::darwinNixStoreOutputMatches(
-             {.outputName =
-                  imagePath.parent_path().parent_path().filename().string(),
-              .soversion = soversion}))) {
-      return true;
-    }
-  }
-  return false;
-}
+constexpr const char *kNixVersionSymbol = "_ZN3nix10nixVersionB5cxx11E";
 #endif
 
-// Darwin's dyld records full install paths, so RTLD_NOLOAD with only a basename
-// cannot reliably find either versioned or nixpkgs modular Nix libraries.
-auto hostHasNixStore(const std::string &soversion) -> bool {
-#ifdef __APPLE__
-  return hostHasDarwinNixStore(soversion);
-#else
-  return hostHasVersionedLibrary(nixStoreSoname(soversion));
-#endif
+// "2.37.0pre2026_abc" and "2.37.0+1" both give "2.37.0", like nix_soversion in
+// meson.build.
+auto runningNixVersion() -> std::string {
+  const auto *version =
+      static_cast<const std::string *>(dlsym(RTLD_DEFAULT, kNixVersionSymbol));
+  if (version == nullptr) {
+    return {};
+  }
+  return version->substr(0, version->find_first_of("+p"));
 }
 
 // nix::warn() would drag in more of the Nix ABI, so use plain stderr.
@@ -92,14 +50,11 @@ auto versionsDir() -> std::filesystem::path {
 }
 
 auto pluginForRunningNix() -> std::filesystem::path {
-  std::error_code ignored;
-  for (const auto &entry :
-       std::filesystem::directory_iterator(versionsDir(), ignored)) {
-    if (hostHasNixStore(entry.path().filename().string())) {
-      return entry.path() / ("nix-grpc-store." NIX_GRPC_MODULE_SUFFIX);
-    }
+  const auto version = runningNixVersion();
+  if (version.empty()) {
+    return {};
   }
-  return {};
+  return versionsDir() / version / ("nix-grpc-store." NIX_GRPC_MODULE_SUFFIX);
 }
 
 } // namespace
@@ -114,7 +69,7 @@ extern "C" void nix_plugin_entry() {
   }
 
   if (plugin.empty() || !std::filesystem::exists(plugin)) {
-    warn("no plugin build matching the loaded libnixstore in '" +
+    warn("no plugin build matching the running Nix in '" +
          versionsDir().string() + "'");
     return;
   }
