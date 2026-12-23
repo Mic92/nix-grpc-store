@@ -523,13 +523,15 @@ public:
     auto buildOne(const StorePath & drvPath, const BasicDerivation & drv, BuildMode buildMode,
                   Store * evalStore) -> BuildResult;
 
-    auto basicForFarm(Store & evalStore, const StorePath & drvPath, const Derivation & full)
-        -> BasicDerivation;
-        auto farmJob(Store & evalStore, const StorePath & drvPath, const Derivation & full,
+    // Derivations read from the eval store. They name every output path known before the build.
+    using DrvMap = std::map<StorePath, Derivation>;
+    // `drvs` holds `drvPath` and its inputs.
+    auto basicForFarm(const DrvMap & drvs, const StorePath & drvPath) -> BasicDerivation;
+    auto farmJob(const DrvMap & drvs, const StorePath & drvPath,
                  const std::function<bool(const StorePath &)> & isJob) -> Job;
 
     auto missingInputDrvs(const std::vector<nix::DerivedPath> & reqs, nix::BuildMode buildMode,
-                          nix::Store & evalStore) -> nix::StorePathSet;
+                          nix::Store & evalStore, DrvMap & drvs) -> nix::StorePathSet;
     void loadJobs(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore,
                   std::map<StorePath, Job> & jobs);
 

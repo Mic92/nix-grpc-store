@@ -367,12 +367,18 @@ struct GrpcStore::Run {
     warn("%s: farm lacks '%s', building '%s' too", work.job->drvPath.to_string(), pathS,
          producer->second.to_string());
     auto const drvPath = producer->second;
-    auto const full = evalStore.readDerivation(drvPath);
+    DrvMap drvs;
+    auto const & full = drvs.emplace(drvPath, evalStore.readDerivation(drvPath)).first->second;
+    nixcompat::forInputDrvs(full, [&](const StorePath & input) -> void {
+      if (!drvs.contains(input)) {
+        drvs.emplace(input, evalStore.readDerivation(input));
+      }
+    });
     std::scoped_lock const lock(mutex);
     auto const name = std::string(drvPath.to_string());
     if (!byName.contains(name)) {
       auto noJobs = [](const StorePath &) -> bool { return false; };
-      auto & job = jobs.emplace(drvPath, store.farmJob(evalStore, drvPath, full, noJobs)).first->second;
+      auto & job = jobs.emplace(drvPath, store.farmJob(drvs, drvPath, noJobs)).first->second;
       job.cpHintMs = work.job->cpHintMs + 1; // ahead of the build waiting for it
       job.mode = work.job->mode == bmRepair ? bmRepair : bmNormal; // as loadJobs
       job.cacheLost = true;
@@ -633,10 +639,17 @@ void GrpcStore::runJobs(std::map<StorePath, Job> & jobs, Store & evalStore) {
 }
 
 namespace {
-auto wantedOutputs(Store & evalStore, const DerivedPath::Built & built) -> std::map<std::string, StorePath> {
+// nullopt: `drv` has no such output, or only its build gives the path.
+auto staticOutput(const Store & store, const Derivation & drv, const std::string & name) -> std::optional<StorePath> {
+  auto const out = drv.outputs.find(name);
+  return out == drv.outputs.end() ? std::nullopt : out->second.path(store, drv.name, name);
+}
+
+auto wantedOutputs(const Store & store, const Derivation & drv, const DerivedPath::Built & built)
+    -> std::map<std::string, StorePath> {
   std::map<std::string, StorePath> wanted;
-  for (auto & [name, path] : evalStore.queryStaticPartialDerivationOutputMap(built.drvPath->getBaseStorePath())) {
-    if (path && built.outputs.contains(name)) {
+  for (const auto & [name, out] : drv.outputs) {
+    if (auto path = out.path(store, drv.name, name); path && built.outputs.contains(name)) {
       wanted.emplace(name, *path);
     }
   }
@@ -683,7 +696,8 @@ auto GrpcStore::dispatchBuild(const std::vector<DerivedPath> & reqs, BuildMode b
       auto const drvPath = built->drvPath->getBaseStorePath();
       if (auto const job = jobs.find(drvPath); job == jobs.end()) {
         // No job was created: the server already has the requested outputs.
-        static_cast<BuildResult &>(res) = nixcompat::alreadyValid(drvPath, wantedOutputs(*evalStore, *built));
+        static_cast<BuildResult &>(res) = nixcompat::alreadyValid(
+            drvPath, wantedOutputs(*this, evalStore->readDerivation(drvPath), *built));
       } else if (job->second.result) {
         // The builder answers with every output of the derivation.
         static_cast<BuildResult &>(res) = *job->second.result;
@@ -718,10 +732,10 @@ auto GrpcStore::buildOne(const StorePath & drvPath, const BasicDerivation & drv,
   return std::move(*job.result);
 }
 
-auto GrpcStore::basicForFarm(Store & evalStore, const StorePath & drvPath, const Derivation & full)
-    -> BasicDerivation {
+auto GrpcStore::basicForFarm(const DrvMap & drvs, const StorePath & drvPath) -> BasicDerivation {
+  auto const & full = drvs.at(drvPath);
   auto basic = nixcompat::toBasicDrv(full, [&](const StorePath & dep, const std::string & output) -> StorePath {
-    auto path = evalStore.queryStaticPartialDerivationOutputMap(dep)[output];
+    auto path = staticOutput(*this, drvs.at(dep), output);
     if (!path) {
       throw Error("'%s': input '%s!%s' has no statically known path (floating content-addressed?)",
                   printStorePath(drvPath), printStorePath(dep), output);
@@ -752,26 +766,26 @@ auto GrpcStore::basicForFarm(Store & evalStore, const StorePath & drvPath, const
 // a derivation that is actually needed do we ask the server to substitute
 // what's missing, like nix does before building. Whatever can't be
 // substituted, e.g. due to an untrusted signature, gets built.
-auto GrpcStore::missingInputDrvs(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore)
-    -> StorePathSet {
-  std::map<StorePath, Derivation> drvs;
-  std::map<StorePath, std::map<std::string, std::optional<StorePath>>> outputs;
+//
+// Reads the closure of `reqs` into `drvs`.
+auto GrpcStore::missingInputDrvs(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore,
+                                 DrvMap & drvs) -> StorePathSet {
   std::function<void(const StorePath &)> collect = [&](const StorePath & drvPath) -> void {
     if (drvs.contains(drvPath)) {
       return;
     }
-    outputs.emplace(drvPath, evalStore.queryStaticPartialDerivationOutputMap(drvPath));
     auto const & full = drvs.emplace(drvPath, evalStore.readDerivation(drvPath)).first->second;
     nixcompat::forInputDrvs(full, collect);
   };
   std::map<StorePath, std::vector<StorePath>> tops;
   for (const auto & req : reqs) {
     if (const auto * built = std::get_if<DerivedPath::Built>(&req.raw())) {
-      auto & wanted = tops[built->drvPath->getBaseStorePath()];
-      for (auto & [name, path] : wantedOutputs(evalStore, *built)) {
+      auto const & drvPath = built->drvPath->getBaseStorePath();
+      collect(drvPath);
+      auto & wanted = tops[drvPath];
+      for (auto & [name, path] : wantedOutputs(*this, drvs.at(drvPath), *built)) {
         wanted.push_back(std::move(path));
       }
-      collect(built->drvPath->getBaseStorePath());
     }
   }
   return nixgrpc::missingForBuild(
@@ -780,8 +794,8 @@ auto GrpcStore::missingInputDrvs(const std::vector<DerivedPath> & reqs, BuildMod
         std::map<StorePath, std::vector<StorePath>> used;
         nixcompat::forInputOutputs(drvs.at(drvPath), [&](const StorePath & input, const std::string & name) -> void {
           auto & paths = used[input];
-          if (auto const path = outputs.at(input).find(name); path != outputs.at(input).end() && path->second) {
-            paths.push_back(*path->second);
+          if (auto path = staticOutput(*this, drvs.at(input), name)) {
+            paths.push_back(std::move(*path));
           }
         });
         return used;
@@ -790,15 +804,16 @@ auto GrpcStore::missingInputDrvs(const std::vector<DerivedPath> & reqs, BuildMod
       [&](const StorePathSet & paths) -> StorePathSet { return queryValidPaths(paths, Substitute); });
 }
 
-auto GrpcStore::farmJob(Store & evalStore, const StorePath & drvPath, const Derivation & full,
+auto GrpcStore::farmJob(const DrvMap & drvs, const StorePath & drvPath,
                         const std::function<bool(const StorePath &)> & isJob) -> Job {
-  Job job{.drvPath = drvPath, .drv = basicForFarm(evalStore, drvPath, full)};
-  nixcompat::forInputDrvs(full, [&](const StorePath & input) -> void {
+  Job job{.drvPath = drvPath, .drv = basicForFarm(drvs, drvPath)};
+  nixcompat::forInputDrvs(drvs.at(drvPath), [&](const StorePath & input) -> void {
     if (isJob(input)) {
       return;
     }
-    for (auto & [name, path] : evalStore.queryStaticPartialDerivationOutputMap(input)) {
-      if (path) {
+    const auto & drv = drvs.at(input);
+    for (const auto & [name, out] : drv.outputs) {
+      if (auto path = out.path(*this, drv.name, name)) {
         job.farmInputs.emplace(*path, input);
       }
     }
@@ -808,14 +823,15 @@ auto GrpcStore::farmJob(Store & evalStore, const StorePath & drvPath, const Deri
 
 void GrpcStore::loadJobs(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore,
                   std::map<StorePath, Job> & jobs) {
-  auto const missing = missingInputDrvs(reqs, buildMode, evalStore);
+  DrvMap drvs;
+  auto const missing = missingInputDrvs(reqs, buildMode, evalStore, drvs);
   std::function<Job &(const StorePath &)> load = [&](const StorePath & drvPath) -> Job & {
     if (auto const found = jobs.find(drvPath); found != jobs.end()) {
       return found->second;
     }
-    auto const full = evalStore.readDerivation(drvPath);
+    const auto & full = drvs.at(drvPath);
     auto const isJob = [&](const StorePath & input) -> bool { return missing.contains(input); };
-    auto & job = jobs.emplace(drvPath, farmJob(evalStore, drvPath, full, isJob)).first->second;
+    auto & job = jobs.emplace(drvPath, farmJob(drvs, drvPath, isJob)).first->second;
     // As in nix's DerivationResolutionGoal: --repair applies to inputs too,
     // --check doesn't.
     job.mode = buildMode == bmRepair ? bmRepair : bmNormal;
