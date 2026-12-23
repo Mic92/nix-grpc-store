@@ -51,6 +51,14 @@ rec {
   } "read x < ${a}; echo fixed > $out";
   above = mk "ca-above-${tag}" { } "read x < ${fixed}; echo above-$x-${tag} > $out";
 
+  # checked has its path before the build and reads a floating output.
+  checked = mk "ca-checked-${tag}" {
+    outputHashMode = "flat";
+    outputHashAlgo = "sha256";
+    outputHash = "77c2ca150b61c7330da139378ffd3940d093f1bd74a1294689345d27e15b5124";
+  } "echo BUILDING-checked-${tag} >&2; read x < ${a}; echo checked > $out";
+  readsChecked = ca "ca-reads-checked-${tag}" "read x < ${checked}; echo reads-$x > $out";
+
   broken = ca "ca-broken-${tag}" "echo BOOM-${tag} >&2; exit 1";
   afterBroken = ca "ca-after-broken-${tag}" "read x < ${broken}; echo $x > $out";
 }

@@ -76,6 +76,7 @@ struct GrpcStore::Resolver {
     bool walked = false;
     bool requested = false;
     bool asked = false;     // the farm, for its static outputs
+    bool valid = false;     // `result` is the farm's word, and no build
     std::optional<BuildResult> result; // of the resolved derivation
   };
 
@@ -308,6 +309,11 @@ struct GrpcStore::Resolver {
       return std::nullopt;
     }
     auto & cur = node(*drvPath);
+    // A check or a repair builds what it names, valid or not.
+    if (cur.valid && mode != bmNormal) {
+      cur.valid = false;
+      cur.result.reset();
+    }
     cur.requested = true;
     for (const auto & output : wanted(cur, req.outputs)) {
       status = std::max(status, need(*drvPath, output));
@@ -334,7 +340,8 @@ struct GrpcStore::Resolver {
           outputs.emplace(name, *out);
         }
       }
-      if (outputs.size() == cur.outputs.size()) {
+      if (outputs.size() == cur.outputs.size() && (!cur.requested || mode == bmNormal)) {
+        cur.valid = true;
         cur.result = nixcompat::alreadyValid(drvPath, std::move(outputs));
       }
     }

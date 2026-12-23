@@ -304,3 +304,20 @@ fn a_dynamic_derivation_builds_in_the_farm_store() {
     assert_eq!(farm_cat(&paths[0]), format!("top-made-{tag}"));
     assert_built_by_a_builder(&format!("dyn-made-{tag}.drv.drv"));
 }
+
+#[test]
+fn a_check_in_the_farm_store_builds_a_request_that_another_request_reads() {
+    farm_ready();
+    let tag = "ck";
+    let expr = ca_expr();
+    let what = ["-f", expr, "readsChecked", "checked", "--argstr", "tag", tag];
+    let first = store_build(&what);
+    assert_eq!(first.code, 0, "{}", first.combined());
+    assert!(first.stderr.contains(&format!("BUILDING-checked-{tag}")), "{}", first.stderr);
+
+    let mut check = what.to_vec();
+    check.push("--rebuild");
+    let second = store_build(&check);
+    assert_eq!(second.code, 0, "{}", second.combined());
+    assert!(second.stderr.contains(&format!("BUILDING-checked-{tag}")), "{}", second.stderr);
+}
