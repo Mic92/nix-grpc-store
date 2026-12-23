@@ -439,5 +439,8 @@ fn a_failed_input_of_one_derivation_does_not_fail_another_that_resolves_to_the_s
         assert_ne!(out.code, 0, "{}", out.combined());
         assert!(out.stderr.contains(&format!("BOOM-twin-{tag}")), "{}", out.stderr);
         assert!(out.stderr.contains(&format!("BUILDING-reads-twin-{tag}")), "{}", out.stderr);
+        // Nix names each failed derivation when more than one failed.
+        let good = drv(&tag, "readsGood");
+        assert!(!out.stderr.contains(&format!("{good}^")), "{}", out.stderr);
     }
 }
