@@ -1,6 +1,7 @@
-//! Floating content-addressed derivations through the build hook. The
+//! Floating content-addressed derivations. Through the build hook, the
 //! client builds into a store of its own, so that the hook runs in `nix
-//! build` and gets the experimental features from NIX_CONFIG.
+//! build` and gets the experimental features from NIX_CONFIG. With the farm
+//! as the store, the client resolves each derivation itself.
 
 use super::helpers::*;
 use crate::harness::*;
@@ -117,7 +118,11 @@ fn a_dynamic_derivation_made_on_a_builder_builds_on_the_farm() {
     farm_ready();
     let built = build_dynamic("db", "0", "ca-derivations,builder-rpc-v0,vip,w2");
     assert_eq!(built, "top-made-db");
-    let made = "event=done drv=[a-z0-9]*-dyn-made-db.drv.drv .* outcome=BUILT";
+    assert_built_by_a_builder("dyn-made-db.drv.drv");
+}
+
+fn assert_built_by_a_builder(drv_name: &str) {
+    let made = format!("event=done drv=[a-z0-9]*-{drv_name} .* outcome=BUILT");
     assert!(
         WORKERS.into_iter().any(|w| run_t(
             w,
@@ -130,6 +135,172 @@ fn a_dynamic_derivation_made_on_a_builder_builds_on_the_farm() {
         )
         .code
             == 0),
-        "no builder ran the producer"
+        "no builder ran {drv_name}"
     );
+}
+
+const FEATURES: &str = "NIX_CONFIG=extra-experimental-features = ca-derivations dynamic-derivations";
+
+fn ca_expr() -> &'static str {
+    let expr = "/root/ca.nix";
+    write_file(CLIENT, expr, include_str!("../ca.nix"));
+    expr
+}
+
+/// Runs `nix build` of `what` with the farm as the store.
+fn store_build(what: &[&str]) -> Out {
+    let store = envoy();
+    let mut argv = vec![
+        "env",
+        FEATURES,
+        "nix",
+        "build",
+        "-L",
+        "--print-out-paths",
+        "--no-link",
+        "--store",
+        &store,
+        "--eval-store",
+        "auto",
+    ];
+    argv.extend_from_slice(what);
+    run_t(CLIENT, &argv, 300)
+}
+
+/// The output paths that a successful `store_build` printed.
+fn built(what: &[&str]) -> Vec<String> {
+    let out = store_build(what);
+    assert_eq!(out.code, 0, "{}", out.combined());
+    out.stdout.lines().map(str::to_string).collect()
+}
+
+fn farm_cat(path: &str) -> String {
+    succeed(CLIENT, &["nix", "store", "cat", "--store", &envoy(), path])
+        .trim()
+        .to_string()
+}
+
+/// `nix build`, `nix build --json` and `nix-build` name the output of a
+/// floating derivation, which only its build gives.
+#[test]
+fn a_floating_derivation_and_one_that_reads_it_build_in_the_farm_store() {
+    farm_ready();
+    let tag = "sb";
+    let expr = ca_expr();
+    let paths = built(&["-f", expr, "b", "--argstr", "tag", tag]);
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert_eq!(farm_cat(&paths[0]), format!("b-a-{tag}"));
+
+    let store = envoy();
+    let common = ["--store", &store, "--eval-store", "auto"];
+    let mut argv = vec!["env", FEATURES, "nix", "build", "--json", "--no-link"];
+    argv.extend(common);
+    argv.extend(["-f", expr, "b", "--argstr", "tag", tag]);
+    let json = succeed(CLIENT, &argv);
+    assert!(json.contains(&format!(r#""out":"{}""#, paths[0])), "{json}");
+
+    let mut argv = vec!["env", FEATURES, "nix-build", "--no-out-link"];
+    argv.extend(common);
+    argv.extend([expr, "-A", "b", "--argstr", "tag", tag]);
+    assert_eq!(succeed(CLIENT, &argv).trim(), paths[0]);
+}
+
+/// An input-addressed derivation, a floating one that reads it, and a
+/// deferred one that reads the floating one.
+#[test]
+fn a_deferred_derivation_builds_in_the_farm_store_with_what_it_reads() {
+    farm_ready();
+    let tag = "sm";
+    let expr = ca_expr();
+    let paths = built(&["-f", expr, "deferred", "--argstr", "tag", tag]);
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert_eq!(farm_cat(&paths[0]), format!("deferred-middle-static-{tag}"));
+    let bottom = succeed(
+        CLIENT,
+        &["nix", "eval", "--raw", "-f", expr, "--argstr", "tag", tag, "static.outPath"],
+    );
+    assert_eq!(farm_cat(bottom.trim()), format!("static-{tag}"));
+}
+
+/// A fixed-output derivation has static paths whatever it reads, and so
+/// has the input-addressed derivation above it.
+#[test]
+fn a_static_derivation_builds_in_the_farm_store_above_a_floating_one() {
+    farm_ready();
+    let tag = "sx";
+    let expr = ca_expr();
+    let args = ["-f", expr, "above", "--argstr", "tag", tag];
+    let paths = built(&args);
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert_eq!(farm_cat(&paths[0]), format!("above-fixed-{tag}"));
+    // Now the farm has the fixed output, so nothing is left to resolve.
+    assert_eq!(built(&args), paths);
+}
+
+/// Each build of `once` gives another output, so equal paths show that
+/// the second run built nothing.
+#[test]
+fn a_second_build_in_the_farm_store_runs_no_builder_again() {
+    farm_ready();
+    let tag = "sr";
+    let expr = ca_expr();
+    let what = ["-f", expr, "again", "--argstr", "tag", tag, "--arg", "features", r#"[ "vip" ]"#];
+    let first = store_build(&what);
+    assert_eq!(first.code, 0, "{}", first.combined());
+    for name in ["once", "again"] {
+        assert!(first.stderr.contains(&format!("BUILDING-{name}-{tag}")), "{}", first.stderr);
+    }
+    let content = farm_cat(first.stdout.trim());
+    assert!(content.starts_with("again-"), "{content}");
+
+    let second = store_build(&what);
+    assert_eq!(second.code, 0, "{}", second.combined());
+    assert_eq!(second.stdout, first.stdout);
+    assert!(!second.stderr.contains("BUILDING-"), "{}", second.stderr);
+}
+
+#[test]
+fn a_floating_input_that_fails_fails_the_build_in_the_farm_store() {
+    farm_ready();
+    let tag = "sf";
+    let out = store_build(&["-f", ca_expr(), "afterBroken", "--argstr", "tag", tag]);
+    assert_ne!(out.code, 0, "{}", out.combined());
+    assert_eq!(out.stdout, "");
+    assert!(out.stderr.contains(&format!("BOOM-{tag}")), "{}", out.stderr);
+    let why = format!("-ca-broken-{tag}.drv' failed");
+    assert!(out.stderr.contains(&why), "{}", out.stderr);
+}
+
+/// The farm cannot know what is below a floating derivation before the
+/// client resolves it, so a dry run names the derivation asked for.
+#[test]
+fn a_dry_run_in_the_farm_store_announces_a_floating_derivation() {
+    farm_ready();
+    let store = envoy();
+    let expr = ca_expr();
+    for attr in ["b", "deferred"] {
+        let argv = [
+            "env", FEATURES, "nix", "build", "--dry-run", "--store", &store, "--eval-store", "auto", "-f", expr,
+            attr, "--argstr", "tag", "sd",
+        ];
+        let out = run_t(CLIENT, &argv, 60);
+        assert_eq!(out.code, 0, "{}", out.combined());
+        let name = format!("-ca-{attr}-sd.drv");
+        assert!(out.stderr.contains("will be built") && out.stderr.contains(&name), "{}", out.combined());
+    }
+}
+
+/// A builder runs the producer, another builds what it made, and the
+/// first builds `top`, which reads that.
+#[test]
+fn a_dynamic_derivation_builds_in_the_farm_store() {
+    farm_ready();
+    let tag = "ds";
+    let expr = "/root/dyn.nix";
+    write_file(CLIENT, expr, include_str!("../dyn.nix"));
+    let nix = succeed(CLIENT, &["sh", "-c", "dirname $(dirname $(readlink -f $(command -v nix)))"]);
+    let paths = built(&["-f", expr, "top", "--argstr", "tag", tag, "--argstr", "nix", nix.trim()]);
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert_eq!(farm_cat(&paths[0]), format!("top-made-{tag}"));
+    assert_built_by_a_builder(&format!("dyn-made-{tag}.drv.drv"));
 }
