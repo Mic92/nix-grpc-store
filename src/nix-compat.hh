@@ -22,6 +22,7 @@
 #include <nix/store/build-result.hh>
 #include <nix/store/derivations.hh>
 #include <nix/store/globals.hh>
+#include <nix/store/outputs-spec.hh>
 #include <nix/store/realisation.hh>
 #include <nix/store/store-api.hh>
 #include <nix/store/worker-protocol.hh>
@@ -129,6 +130,21 @@ inline void forBuiltOutputs(R &res, const F &fun) {
         fun(realisation.outPath);
       }
     }
+  }
+}
+
+// Same variant split as forBuiltOutputs.
+template <typename R>
+inline void keepBuiltOutputs(R &res, const nix::OutputsSpec &wanted) {
+  auto const trim = [&](auto &outputs) -> void {
+    std::erase_if(outputs, [&](const auto &output) -> bool { return !wanted.contains(output.first); });
+  };
+  if constexpr (requires { res.tryGetSuccess(); }) {
+    if (auto *success = res.tryGetSuccess()) {
+      trim(success->builtOutputs);
+    }
+  } else {
+    trim(res.builtOutputs);
   }
 }
 

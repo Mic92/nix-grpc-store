@@ -685,7 +685,9 @@ auto GrpcStore::dispatchBuild(const std::vector<DerivedPath> & reqs, BuildMode b
         // No job was created: the server already has the requested outputs.
         static_cast<BuildResult &>(res) = nixcompat::alreadyValid(drvPath, wantedOutputs(*evalStore, *built));
       } else if (job->second.result) {
+        // The builder answers with every output of the derivation.
         static_cast<BuildResult &>(res) = *job->second.result;
+        nixcompat::keepBuiltOutputs(res, built->outputs);
       }
     } else if (validOpaque.contains(std::get<DerivedPath::Opaque>(req.raw()).path)) {
       nixcompat::setAlreadyValid(res);
