@@ -65,18 +65,28 @@ auto GrpcStore::queryValidPathsRouted(const StorePathSet & paths, SubstituteFlag
 auto GrpcStore::queryMissing(const std::vector<DerivedPath> & targets)
     -> MissingPaths {
   remote::QueryMissingRequest request;
+  // Nix cannot say what a dynamic derivation needs before its producer is
+  // built, and a server without the experimental feature does not parse one.
+  StorePathSet producers;
   for (const auto & target : targets) {
-    request.add_targets(target.to_string(*this));
+    const auto * built = std::get_if<DerivedPath::Built>(&target.raw());
+    if (built != nullptr && !std::holds_alternative<SingleDerivedPath::Opaque>(built->drvPath->raw())) {
+      producers.insert(built->drvPath->getBaseStorePath());
+    } else {
+      request.add_targets(target.to_string(*this));
+    }
   }
   remote::QueryMissingReply reply;
   bool unimplemented = false;
-  retrying("QueryMissing", [&] -> grpc::Status {
-    nixgrpc::Call call;
-    reply.Clear();
-    auto const status = stub->QueryMissing(&call.ctx(), request, &reply);
-    unimplemented = status.error_code() == grpc::StatusCode::UNIMPLEMENTED;
-    return unimplemented ? grpc::Status::OK : status;
-  });
+  if (request.targets_size() > 0 || producers.empty()) {
+    retrying("QueryMissing", [&] -> grpc::Status {
+      nixgrpc::Call call;
+      reply.Clear();
+      auto const status = stub->QueryMissing(&call.ctx(), request, &reply);
+      unimplemented = status.error_code() == grpc::StatusCode::UNIMPLEMENTED;
+      return unimplemented ? grpc::Status::OK : status;
+    });
+  }
   if (unimplemented) {
     // Deliberate: RemoteStore::queryMissing would tunnel, the generic
     // Store walk works with native path queries.
@@ -84,6 +94,7 @@ auto GrpcStore::queryMissing(const std::vector<DerivedPath> & targets)
     return Store::queryMissing(targets);
   }
   MissingPaths res;
+  res.willBuild = std::move(producers);
   for (const auto & path : reply.will_build()) {
     res.willBuild.insert(StorePath(path));
   }
