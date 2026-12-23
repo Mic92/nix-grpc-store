@@ -203,9 +203,8 @@ struct GrpcStatusError : Error
     // The server took the call and it ended unanswered (GrpcStore::retryingTaken).
     bool cut;
 
-    template<typename... Args>
-    explicit GrpcStatusError(bool cut, grpc::Status status, const std::string & format, const Args &... args)
-        : Error(format, args...)
+    explicit GrpcStatusError(bool cut, grpc::Status status, const HintFmt & message)
+        : Error(message)
         , status(std::move(status))
         , cut(cut)
     {
