@@ -32,6 +32,7 @@
 #include <nix/util/util.hh>
 #include <nix/util/processes.hh>
 
+#include "line-reader.hh"
 #include "logfmt.hh"
 
 namespace nixgrpc {
@@ -321,13 +322,17 @@ private:
         logLine(LogLevel::info, {{"event", "niks3_push_started"}, {"pid", std::to_string(static_cast<pid_t>(lck->pid))}});
     }
 
+    // An ack holds a path, its signatures and an error message. A longer
+    // line fails the child, so it cannot stall the other pushes.
+    static constexpr std::size_t maxAckLine = 1U << 20U;
+
     void readAcks(int acksFd)
     {
         std::string why;
         try {
-            while (true) {
-                auto const line = nix::readLine(acksFd);
-                auto const ack = nlohmann::json::parse(line, nullptr, /*allow_exceptions=*/false);
+            LineReader lines(DescriptorRead{acksFd}, maxAckLine);
+            while (auto const line = lines.next()) {
+                auto const ack = nlohmann::json::parse(*line, nullptr, /*allow_exceptions=*/false);
                 if (!ack.is_object()) {
                     continue;
                 }
@@ -345,7 +350,6 @@ private:
                     lck->waiting.erase(found);
                 }
             }
-        } catch (nix::EndOfFile &) {
             why = "niks3 push exited";
         } catch (std::exception & err) {
             why = err.what();
