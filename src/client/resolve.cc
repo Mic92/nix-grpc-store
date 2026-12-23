@@ -530,10 +530,29 @@ struct GrpcStore::Resolver {
       }
       auto result = job.result.value_or(cancelled());
       auto const built = nixcompat::builtOutputPaths(result);
+      // The job has the static inputs of one of them only. If such an input
+      // failed, the next round builds the job for the others.
+      bool const blamed = job.outcome == Outcome::dependencyFailed
+                          && std::ranges::any_of(drvPaths, [&](const StorePath & drvPath) -> bool {
+                               return staticFailed(nodes.at(drvPath));
+                             });
       for (const auto & drvPath : drvPaths) {
-        keep(drvPath, resolvedPath, result, built);
+        if (!blamed || staticFailed(nodes.at(drvPath))) {
+          keep(drvPath, resolvedPath, result, built);
+        }
       }
     }
+  }
+
+  auto staticFailed(const Node & cur) -> bool {
+    bool found = false;
+    nixcompat::forBuiltInputs(*cur.drv, [&](const SingleDerivedPath & dep, const std::string & /*output*/) -> void {
+      if (auto const depPath = concrete(dep); depPath && !ours(*depPath)) {
+        auto const res = staticResults.find(*depPath);
+        found = found || (res != staticResults.end() && !nixcompat::succeeded(res->second));
+      }
+    });
+    return found;
   }
 
   // No builder could fetch `path`. The farm can list an output whose NAR the

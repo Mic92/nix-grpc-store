@@ -416,3 +416,26 @@ fn a_floating_input_whose_nar_the_cache_lost_is_built_again() {
         assert_eq!(farm_cat(out.stdout.trim()), format!("user-lost-{tag}"));
     }
 }
+
+/// `readsBad` and `readsGood` resolve to one derivation, and the job for it
+/// gets the inputs of the first one. With `--keep-going` the failure of an
+/// input of `readsBad` does not fail `readsGood`.
+#[test]
+fn a_failed_input_of_one_derivation_does_not_fail_another_that_resolves_to_the_same() {
+    farm_ready();
+    let expr = ca_expr();
+    let drv = |tag: &str, attr: &str| {
+        let attr = format!("{attr}.drvPath");
+        let argv = ["env", FEATURES, "nix", "eval", "--raw", "-f", expr, &attr, "--argstr", "tag", tag];
+        succeed(CLIENT, &argv)
+    };
+    // The first one by its path.
+    let tag = (0..16)
+        .map(|n| format!("kg{n}"))
+        .find(|tag| drv(tag, "readsBad") < drv(tag, "readsGood"))
+        .expect("no tag puts readsBad first");
+    let out = store_build(&["-f", expr, "readsBad", "readsGood", "--argstr", "tag", &tag, "--keep-going"]);
+    assert_ne!(out.code, 0, "{}", out.combined());
+    assert!(out.stderr.contains(&format!("BOOM-twin-{tag}")), "{}", out.stderr);
+    assert!(out.stderr.contains(&format!("BUILDING-reads-twin-{tag}")), "{}", out.stderr);
+}

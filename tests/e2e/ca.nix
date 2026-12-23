@@ -67,6 +67,23 @@ rec {
     floating // { requiredSystemFeatures = [ "w2" ]; }
   ) "read x < ${lost}; echo user-$x > $out";
 
+  # Two fixed-output derivations with one path, so readsBad and readsGood
+  # resolve to one derivation. twinGood is slow and on another builder, or
+  # twinBad could take its output.
+  twin =
+    feature:
+    mk "ca-twin-${tag}" {
+      outputHashMode = "flat";
+      outputHashAlgo = "sha256";
+      outputHash = "1fe866609435ec0da6f860365ed2962277e0fff2d44f2c67999f883210c3a2d1";
+      requiredSystemFeatures = [ feature ];
+    };
+  twinBad = twin "vip" "echo BOOM-twin-${tag} >&2; exit 1";
+  twinGood = twin "w2" "read -t 5 x < /dev/zero; echo twin > $out";
+  readsTwin = input: ca "ca-reads-twin-${tag}" "echo BUILDING-reads-twin-${tag} >&2; read x < ${input}; echo reads-$x > $out";
+  readsBad = readsTwin twinBad;
+  readsGood = readsTwin twinGood;
+
   broken = ca "ca-broken-${tag}" "echo BOOM-${tag} >&2; exit 1";
   afterBroken = ca "ca-after-broken-${tag}" "read x < ${broken}; echo $x > $out";
 }
