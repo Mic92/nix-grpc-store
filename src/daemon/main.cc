@@ -199,10 +199,34 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
             // reproducible: nodes answer as one store, so this one has to
             // hold the published copy too.
             if (coord.cache.hasRemote() && !taken.contains(path)) {
-                adoptPublished(localStore, storePath);
+                if (!localStore.queryPathInfo(storePath)->isContentAddressed(localStore)) {
+                    adoptPublished(localStore, storePath);
+                } else if (!verify) {
+                    // Already the published copy, and a repair would take it away
+                    // from the builds that read it now. But the cache can list it
+                    // without its NAR, and no Want reports that for a floating path.
+                    if (auto why = publishIfLost(localStore, path, cancelled)) {
+                        return why;
+                    }
+                }
             }
             outputs.emplace_back(path, localStore.queryPathInfo(storePath)->narSize);
         }
+        return std::nullopt;
+    }
+
+    // `path` is content-addressed, and the cache lists it.
+    auto publishIfLost(nix::Store & localStore, const std::string & path, const nixgrpc::Cancelled & cancelled)
+        -> std::optional<std::string>
+    {
+        try {
+            publish(localStore, {path}, cancelled, true);
+        } catch (Unavailable & err) {
+            metrics.event("publish_failed");
+            return err.what();
+        }
+        metrics.event("published_copy_checked");
+        nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "published_copy_checked"}, {"path", path}});
         return std::nullopt;
     }
 
