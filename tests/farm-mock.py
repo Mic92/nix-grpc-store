@@ -4,8 +4,9 @@
 `farm-mock.py serve` answers /api/objects/exists and records pushes;
 `farm-mock.py push --stdin --server-url URL ...` stands in for
 `niks3 push --stdin` and forwards each line to the server so state stays in
-one process. A path containing "fail", "hang" or "crash" makes the push fail,
-never ack, or kills the push process.
+one process. A path containing "fail", "verbose", "hang" or "crash" makes the
+push fail, fail with a message of megabytes, never ack, or kills the push
+process.
 """
 
 import json
@@ -93,7 +94,9 @@ def push_result(line: str) -> list[dict[str, Any]]:
     if any("hang" in p for p in paths):
         return []
     time.sleep(ACK_DELAY)
-    if any("fail" in p for p in paths):
+    if any("verbose" in p for p in paths):
+        status, msg = "error", "x" * (2 << 20)
+    elif any("fail" in p for p in paths):
         status, msg = "error", "push failed"
     else:
         status, msg = "ok", ""
