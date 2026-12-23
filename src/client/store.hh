@@ -299,11 +299,13 @@ public:
       if ((evalStore == nullptr || evalStore == this) && isTrustedClient() == Trusted) {
         return RemoteStore::queryPartialDerivationOutputMap(path, nullptr);
       }
-      // Store's answer names every output of the derivation, with the path
-      // its realisation gives or none; a local evaluation store's static map
-      // leaves out floating ones, which reads as nothing to build.
-      // NOLINTNEXTLINE(bugprone-parent-virtual-call)
-      return Store::queryPartialDerivationOutputMap(path, evalStore);
+      // Every output the derivation names, with its path or none. A local
+      // evaluation store's own map leaves out floating ones, which reads as
+      // nothing to build. Not Store's partial map: it adds realisations, of
+      // which this store has none, and before Nix 2.35 reads the
+      // derivation's inputs from here, which may lack them.
+      auto & drvStore = evalStore != nullptr ? *evalStore : *this;
+      return drvStore.Store::queryStaticPartialDerivationOutputMap(path);
     }
 
     auto isValidPathUncached(const StorePath & path) -> bool override {
