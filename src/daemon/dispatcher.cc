@@ -687,6 +687,13 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
          {"client", std::to_string(client.id)},
          {"drv", want.drv_path()},
          {"cached", cached ? "1" : "0"}});
+    // The latest Want says, whatever its answer.
+    if (client.trusted) {
+        // Without a linger the client holds no lease.
+        bool const holds = want.linger_s() > 0 && want.lease_id().size() <= maxLeaseIdLen;
+        client.lingerMs = holds ? static_cast<double>(want.linger_s()) * msPerSecond : 0;
+        client.chain = holds ? want.lease_id() : std::string();
+    }
     SchedMsg reply;
     if (lettingGo) {
         // Yielded while this batch waited for its lookup: go to the new leader.
@@ -716,12 +723,6 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
     if (auto const wid = core.refuse(client.id, want.drv_path(), want.refused())) {
         revokeOn(*wid, want.drv_path());
         metrics.event("refused");
-    }
-    if (client.trusted) {
-        // Without a linger the client holds no lease.
-        bool const holds = want.linger_s() > 0 && want.lease_id().size() <= maxLeaseIdLen;
-        client.lingerMs = holds ? static_cast<double>(want.linger_s()) * msPerSecond : 0;
-        client.chain = holds ? want.lease_id() : std::string();
     }
     auto res = core.want(
         client.id,
