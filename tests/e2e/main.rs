@@ -4,6 +4,7 @@ mod acme;
 mod bench;
 mod farm;
 mod fixtures;
+mod handover;
 mod harness;
 mod latency;
 mod lifecycle;
