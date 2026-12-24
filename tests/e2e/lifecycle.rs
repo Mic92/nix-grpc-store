@@ -144,6 +144,49 @@ fn renewed_server_certificate_is_served_without_restart() {
     ]);
 }
 
+/// Store paths the mTLS daemon's QueryPathInfos requests have named so far.
+fn paths_asked() -> u64 {
+    crate::harness::metrics(MACHINE, 9464)
+        .iter()
+        .find(|l| {
+            l.starts_with("nix_grpc_paths_asked_total{") && l.contains(r#"method="QueryPathInfos""#)
+        })
+        .and_then(|l| l.split_whitespace().last()?.parse::<f64>().ok())
+        .map_or(0, |n| n as u64)
+}
+
+#[test]
+fn paths_named_in_query_path_infos_are_counted() {
+    wait_for_unit("nix-grpc-daemon-mtls.service");
+    wait_for_open_port(50052);
+    let store = cert_store("client");
+    let files: Vec<String> = (0..3).map(|i| format!("/tmp/asked{i}")).collect();
+    random_files(&files, 64);
+    let mut add = vec!["nix-store", "--add"];
+    add.extend(files.iter().map(String::as_str));
+    let added = succeed(&add);
+    let paths: Vec<&str> = added.lines().collect();
+    assert_eq!(paths.len(), 3);
+    // An earlier test killed nix-daemon: let the daemon replace its lost
+    // connection first, so that no request of the copy is repeated.
+    wait_until_succeeds(&["nix", "path-info", "--store", &store, paths[0]], 30);
+    let mut copy = vec![
+        "nix",
+        "copy",
+        "--no-check-sigs",
+        "--from",
+        store.as_str(),
+        "--to",
+        "/root/asked",
+    ];
+    copy.extend(&paths);
+    let before = paths_asked();
+    succeed(&copy);
+    // Each path once in the closure walk and once in topoSortPaths' prefetch,
+    // however the walk batches its queries: the requests number 2 to 4.
+    assert_eq!(paths_asked() - before, 6);
+}
+
 #[test]
 fn default_client_cert_lookup() {
     wait_for_unit("nix-grpc-daemon-mtls.service");
