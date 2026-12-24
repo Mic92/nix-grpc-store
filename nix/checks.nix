@@ -1,6 +1,7 @@
 {
   pkgs,
   packages,
+  stableNix,
   nixPackages,
   nixToolsWithPlugin,
   nixosModule,
@@ -30,6 +31,13 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
   nix-with-plugin = pkgs.runCommand "nix-with-plugin-check" { } ''
     HOME=$TMPDIR ${packages.nix-with-plugin}/bin/nix --extra-experimental-features nix-command \
       store info --store 'grpc://127.0.0.1:1?insecure=1' 2>log || true
+    grep -q "gRPC StoreInfo" log
+    touch $out
+  '';
+  dispatcher-stable-nix = pkgs.runCommand "dispatcher-stable-nix-check" { } ''
+    HOME=$TMPDIR ${stableNix}/bin/nix --extra-experimental-features nix-command \
+      --option plugin-files ${packages.plugin-dispatcher}/lib/nix/plugins \
+      store info --store 'grpc://127.0.0.1:1?insecure=1' 2>&1 | tee log || true
     grep -q "gRPC StoreInfo" log
     touch $out
   '';
