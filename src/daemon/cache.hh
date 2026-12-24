@@ -20,6 +20,7 @@
 #include <nix/store/store-open.hh>
 #include <nix/util/environment-variables.hh>
 #include <nix/util/error.hh>
+#include <nix/util/serialise.hh>
 #include <nix/util/sync.hh>
 #include <nix/util/terminal.hh>
 
@@ -130,7 +131,8 @@ public:
 
     // Finds a path in a substituter. We must not copy it into our store.
     // A build hook on this machine may hold the lock for that path.
-    auto offered(const nix::Store & local, const nix::StorePath & path) -> std::optional<Offered>
+    // `verify` reads its NAR too, which a cache can have lost.
+    auto offered(const nix::Store & local, const nix::StorePath & path, bool verify = false) -> std::optional<Offered>
     {
         auto const keys = nix::getDefaultPublicKeys();
         for (const auto & ref : nix::settings.getWorkerSettings().substituters.get()) {
@@ -146,6 +148,10 @@ public:
                 }
                 auto const info = sub->queryPathInfo(path);
                 if (sub->config.isTrusted || info->isContentAddressed(local) || info->checkSignatures(local, keys) > 0) {
+                    if (verify) {
+                        nix::NullSink sink;
+                        sub->narFromPath(path, sink);
+                    }
                     return Offered{.store = sub, .info = info};
                 }
                 miss("no signature by a trusted key");
