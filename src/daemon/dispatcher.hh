@@ -57,6 +57,9 @@ public:
         // Unset: the steady clock, and the dispatcher calls tick() itself
         // every second. Set: the caller owns time and calls tick().
         std::function<double()> nowMs;
+        // The longest a client may have a build kept once it leaves
+        // (Want.linger_s): the daemon's --max-linger. 0 keeps nothing.
+        double maxLingerMs = 0;
     };
 
     Dispatcher(Config config, Metrics & metrics);
@@ -66,6 +69,14 @@ public:
     Dispatcher(Dispatcher &&) = delete;
     auto operator=(Dispatcher &&) -> Dispatcher & = delete;
 
+    // A stream message from its arrival until it is applied.
+    struct Pending
+    {
+        nix::remote::ClientMsgs msgs;
+        std::vector<bool> cached;
+        bool ready = false; // its lookup returned: `cached` is set
+    };
+
     // One per Schedule stream.
     struct Client
     {
@@ -73,6 +84,12 @@ public:
         ClientSend send;
         std::function<void()> abort; // ends the stream; for errors off its thread
         bool gone = false;  // under Dispatcher::mutex
+        // Its messages in the order they came. Their lookups return in any
+        // order; each is applied once every one before it has been. `order`
+        // is held while a message is applied, so also across the calls
+        // deferred with afterUnlock: none may call clientMsgs for this client.
+        absl::Mutex order;
+        std::deque<Pending> pending ABSL_GUARDED_BY(order);
     };
 
     using ClientPtr = std::shared_ptr<Client>;
@@ -80,6 +97,7 @@ public:
     // Clients of one `owner` share its place in the queue.
     auto connectClient(ClientSend send, std::function<void()> abort, std::string_view owner = {}) -> ClientPtr;
     // May hand the batch to the lookup pool; `client` is kept alive until applied.
+    // One client's batches are applied in the order of these calls.
     void clientMsgs(const ClientPtr & client, const nix::remote::ClientMsgs & msgs);
     void clientGone(const ClientPtr & client);
 
@@ -180,7 +198,7 @@ private:
     struct LookupJob
     {
         ClientPtr client;
-        nix::remote::ClientMsgs msgs;
+        Pending * pending = nullptr; // in client->pending
         double sinceMs = 0;
     };
 
@@ -206,7 +224,10 @@ private:
     [[nodiscard]] static auto wantsLookup(const nix::remote::Want & want) -> bool;
     // One present() call for all Wants in `msgs`; which of them are cached.
     [[nodiscard]] auto lookup(const nix::remote::ClientMsgs & msgs) const -> std::vector<bool>;
-    void applyClientMsgs(Client & client, const nix::remote::ClientMsgs & msgs, const std::vector<bool> & cached);
+    void applyClientMsgs(Client & client, const nix::remote::ClientMsgs & msgs, const std::vector<bool> & cached)
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(client.order);
+    // `pending`'s lookup returned: applies what is now first in line.
+    void looked(Client & client, Pending & pending, std::vector<bool> cached);
     void lookupLoop();
     void statsLoop();
     // Run dispatch and deliver Expect (first) and Assigned.
@@ -217,8 +238,12 @@ private:
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void wakeWatchersLocked();
     // Per-system gauges. O(entries), so at most once a second unless forced.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void exportStats(bool force);
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void revokeOn(sched::WorkerId wid, const std::string & drvPath);
+    // `onceUncalled`: the builder ends it only once no call waits for it.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void revokeOn(
+        sched::WorkerId wid, const std::string & drvPath, bool onceUncalled = false);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void tickLocked();
+    // Revoke or forget the builds kept for a client whose linger or hold is over.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void expireLingersLocked();
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void placeabilityChangedLocked();
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void sendToFollowers(sched::DrvId drv, const nix::remote::SchedMsg & msg);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) auto assignedMsg(sched::DrvId drv) const -> nix::remote::SchedMsg;
@@ -230,6 +255,8 @@ private:
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void workerMsgLocked(Worker & worker, const nix::remote::WorkerMsg & msg);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void onWant(Client & client, const nix::remote::Want & want, bool cached);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void onCancel(Client & client, const nix::remote::Cancel & cancel);
+    // Ends a lease (Release) and answers Released.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void onRelease(Client & client, const nix::remote::Release & release);
 };
 
 } // namespace nixgrpc
