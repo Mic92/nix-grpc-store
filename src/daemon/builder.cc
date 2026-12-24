@@ -13,13 +13,32 @@
 #include <utility>
 #include <vector>
 
+#include <google/protobuf/repeated_ptr_field.h>
+
 #include "logfmt.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
+#include "scheduler.hh"
 
 namespace nixgrpc {
 
 using nix::remote::WorkerMsg;
+using nix::remote::WorkerMsgs;
+
+namespace {
+void addMachines(google::protobuf::RepeatedPtrField<nix::remote::Machine> & into, const std::vector<sched::Machine> & machines)
+{
+    for (const auto & machine : machines) {
+        auto * out = into.Add();
+        for (const auto & [system, offered] : machine.systems) {
+            nix::remote::MachineFeatures features;
+            features.mutable_features()->Add(offered.begin(), offered.end());
+            out->mutable_systems()->emplace(system, std::move(features));
+        }
+        out->set_jobs(machine.jobs);
+    }
+}
+} // namespace
 
 Builder::Builder(Config config, Metrics & metrics)
     : config(std::move(config))
@@ -145,6 +164,7 @@ void Builder::finished(
         const std::scoped_lock lock(shared->mutex);
         shared->finished = true;
         shared->resultWire = std::move(resultWire);
+        shared->built = outcome == nix::remote::Done::BUILT;
         shared->cv.notify_all();
     }
     sendDone(drvPath, assignId, outcome, outputs, reason);
@@ -186,6 +206,8 @@ auto Builder::hello() -> WorkerMsg
         hel->add_features(feat);
     }
     hel->set_max_jobs(config.maxJobs);
+    hel->set_publish_failing(publishFailing_);
+    addMachines(*hel->mutable_machines(), machines_);
     auto lck = state.lock();
     lck->newestExpect = 0; // a new session, maybe of a new scheduler, counts anew
     // A slot nobody claimed is dropped, not reported: the scheduler would
@@ -202,16 +224,27 @@ auto Builder::hello() -> WorkerMsg
 auto Builder::greet() -> bool
 {
     std::scoped_lock const lock(unavailableMutex);
-    if (!send(hello())) {
-        return false;
-    }
-    greeted_ = true;
+    // With its drain in the same message: a draining builder is never
+    // offered builds on its Hello alone, which it would each give back.
+    WorkerMsgs msgs;
+    *msgs.add_msgs() = hello();
     if (draining()) {
-        WorkerMsg msg;
-        msg.mutable_load()->set_draining(true);
-        return send(msg);
+        *msgs.add_msgs() = load();
     }
-    return true;
+    greeted_ = send(msgs);
+    return greeted_;
+}
+
+void Builder::setMachines(std::vector<sched::Machine> machines)
+{
+    std::scoped_lock const lock(unavailableMutex);
+    if (machines == machines_) {
+        return;
+    }
+    machines_ = std::move(machines);
+    if (greeted_) {
+        send(load());
+    }
 }
 
 void Builder::onAvailability(std::function<void(bool)> changed)
@@ -241,11 +274,30 @@ void Builder::setUnavailable(Unavailable why, bool holds)
     if (was == draining || !greeted_) {
         return;
     }
-    WorkerMsg msg;
-    msg.mutable_load()->set_draining(draining);
-    send(msg);
+    send(load());
     if (draining) {
         giveBack(takeUnclaimed([](const Expected &) -> bool { return true; }), nix::remote::Done::DRAINING);
+    }
+}
+
+auto Builder::load() const -> WorkerMsg
+{
+    WorkerMsg msg;
+    msg.mutable_load()->set_draining(draining());
+    msg.mutable_load()->set_publish_failing(publishFailing_);
+    addMachines(*msg.mutable_load()->mutable_machines(), machines_);
+    return msg;
+}
+
+void Builder::published(bool works)
+{
+    std::scoped_lock const lock(unavailableMutex);
+    if (publishFailing_.exchange(!works) == !works) {
+        return;
+    }
+    logLine(LogLevel::info, {{"event", works ? "publishing" : "publish_failing"}});
+    if (greeted_) {
+        send(load());
     }
 }
 
@@ -274,8 +326,15 @@ void Builder::setSend(SendFn send)
 
 auto Builder::send(const WorkerMsg & msg) const -> bool
 {
+    WorkerMsgs one;
+    *one.add_msgs() = msg;
+    return send(one);
+}
+
+auto Builder::send(const WorkerMsgs & msgs) const -> bool
+{
     const SendFn cur = *sendFn.lock(); // copy: do not hold the lock across stream I/O
-    return cur && cur(msg);
+    return cur && cur(msgs);
 }
 
 void Builder::tick()

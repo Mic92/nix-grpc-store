@@ -429,9 +429,9 @@ access rules, set `trustClients` (see above).
     `nix_grpc_build_info`, by default the hostname.
   * `--role builder,scheduler`, `--scheduler ADDR`,
     `--scheduler-token-file FILE`, `--advertise IP:PORT`,
-    `--extra-system SYSTEM`, `--max-jobs N` and `--min-free SIZE` are
-    described in [docs/farm.md](docs/farm.md). The defaults make a single
-    node schedule onto itself.
+    `--extra-system SYSTEM`, `--max-jobs N`, `--machines-file FILE` and
+    `--min-free SIZE` are described in [docs/farm.md](docs/farm.md). The
+    defaults make a single node schedule onto itself.
   * `--lookup-threads N` is how many cache lookups a scheduler runs at
     once for incoming Wants, 32 by default. Raise it when Wants wait on a
     slow cache while the scheduler is idle.

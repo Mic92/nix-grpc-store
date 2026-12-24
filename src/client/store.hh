@@ -176,15 +176,6 @@ public:
     {
     }
 
-#if !NIX_COMPAT_AT_LEAST(2, 34)
-    // Nix < 2.34 constructs store configs from the raw scheme and authority
-    // strings instead of a pre-parsed ParsedURL::Authority.
-    GrpcStoreConfig(std::string_view /*scheme*/, std::string_view authority, const Params &params)
-        : StoreConfig(params),
-          RemoteStoreConfig(params),
-          authority(ParsedURL::Authority::parse(authority)) {}
-#endif
-
     GrpcStoreConfig(ParsedURL::Authority authority, const Params &params)
         : StoreConfig(NIX_COMPAT_STORE_CONFIG_ARGS(params)),
           RemoteStoreConfig(NIX_COMPAT_STORE_CONFIG_ARGS(params)),
@@ -553,6 +544,17 @@ private:
        instead of one round trip per path. */
     std::mutex prefetchMutex;
     PathInfoMap prefetchedInfos;
+
+#if NIX_COMPAT_AT_LEAST(2, 35)
+    /* The paths topoSortPaths()'s QueryPathInfos left out: this thread's
+       queryPathInfoUncached() answers them as absent while Nix's sort runs.
+       No other thread or store, and no lookup after the sort, reads them. */
+    struct SortAbsent {
+      const GrpcStore * store;
+      StorePathSet paths;
+    };
+    static inline thread_local SortAbsent sortAbsent{};
+#endif
 
     auto queryPathInfosNative(const StorePathSet &paths) -> PathInfoMap;
 

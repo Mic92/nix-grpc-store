@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -451,22 +450,18 @@ public:
     }
 };
 
-// Workers bucketed by free slot count: O(1) "most free" and O(1) update.
+// Workers bucketed by exact free slot count, none or fewer sharing bucket 0:
+// "most free" and update in O(log buckets).
 class FreeIndex
 {
-public:
-    static constexpr int32_t maxSlots = 63;
-
-private:
-    std::vector<int32_t> free; // may go negative (draining below running)
+    std::vector<int64_t> free; // may go negative (draining below running)
     std::vector<uint32_t> pos;
     std::vector<bool> tracked;
-    std::vector<std::vector<WorkerId>> byFree = std::vector<std::vector<WorkerId>>(maxSlots + 1);
-    uint64_t nonempty = 0;
+    std::map<int64_t, std::vector<WorkerId>> byFree;
 
-    [[nodiscard]] static auto bucket(int32_t val) -> size_t
+    [[nodiscard]] static auto bucket(int64_t val) -> int64_t
     {
-        return static_cast<size_t>(std::clamp<int32_t>(val, 0, maxSlots));
+        return std::max<int64_t>(val, 0);
     }
 
     void check(WorkerId wid) const
@@ -489,17 +484,16 @@ public:
             tracked.resize(wid + 1, false);
         }
         tracked.at(wid) = true;
-        pos.at(wid) = static_cast<uint32_t>(byFree.at(0).size());
-        byFree.at(0).push_back(wid);
-        nonempty |= uint64_t{1};
+        pos.at(wid) = static_cast<uint32_t>(byFree[0].size());
+        byFree[0].push_back(wid);
     }
 
-    [[nodiscard]] auto get(WorkerId wid) const -> int32_t
+    [[nodiscard]] auto get(WorkerId wid) const -> int64_t
     {
         return wid < free.size() ? free.at(wid) : 0;
     }
 
-    void set(WorkerId wid, int32_t val)
+    void set(WorkerId wid, int64_t val)
     {
         check(wid);
         auto const from = bucket(free.at(wid));
@@ -518,25 +512,24 @@ public:
         pos.at(last) = idx;
         src.pop_back();
         if (src.empty()) {
-            nonempty &= ~(uint64_t{1} << from);
+            byFree.erase(from);
         }
-        pos.at(wid) = static_cast<uint32_t>(byFree.at(dest).size());
-        byFree.at(dest).push_back(wid);
-        nonempty |= uint64_t{1} << dest;
+        auto & dst = byFree[dest];
+        pos.at(wid) = static_cast<uint32_t>(dst.size());
+        dst.push_back(wid);
     }
 
-    [[nodiscard]] auto maxFree() const -> int32_t
+    [[nodiscard]] auto maxFree() const -> int64_t
     {
-        return nonempty == 0 ? 0 : maxSlots - std::countl_zero(nonempty);
+        return byFree.empty() ? 0 : byFree.rbegin()->first;
     }
 
     [[nodiscard]] auto emptiest() const -> std::optional<WorkerId>
     {
-        auto const top = maxFree();
-        if (top <= 0 || byFree.at(static_cast<size_t>(top)).empty()) {
+        if (maxFree() <= 0) {
             return std::nullopt;
         }
-        return byFree.at(static_cast<size_t>(top)).front();
+        return byFree.rbegin()->second.front();
     }
 };
 
@@ -564,7 +557,7 @@ struct Entry
     std::vector<PathKey> inputs;       // for locality only
     std::string system;
     std::vector<std::string> features; // required
-    std::string featureKey;            // featureSetKey(features); fixed while queued
+    std::string featureKey;            // classKey(*this); fixed while queued
     std::vector<ClientId> followers;
     WorkerId worker = noWorker;
     uint64_t assignId = 0;
@@ -573,6 +566,190 @@ struct Entry
     bool unplaceable = false; // as last told to the followers
     double holdDueMs = 0;     // when its latest hold ends
     std::vector<WorkerId> givers; // could not run it, latest last
+    // Its system was "builtin": nix-daemon runs it itself, on no machine.
+    bool builtin = false;
+};
+
+// One machine a worker's nix-daemon hands builds on to (Hello.machines):
+// the features it offers for each system it builds, and the builds it takes
+// at once, of all its systems together.
+struct Machine
+{
+    std::map<std::string, std::vector<std::string>> systems;
+    uint32_t jobs = 0;
+    auto operator==(const Machine &) const -> bool = default;
+
+    [[nodiscard]] auto builds(const std::string & system, const std::vector<std::string> & features) const -> bool
+    {
+        auto const iter = systems.find(system);
+        return iter != systems.end() && std::ranges::all_of(features, [&](const std::string & feat) -> bool {
+                   return std::ranges::contains(iter->second, feat);
+               });
+    }
+};
+
+// The builds a worker has out on its machines, each on a slot of a machine
+// that can build it. A build of class (system, required features) fits
+// while some machine that builds it has a free slot, or one can be freed by
+// moving builds already out to other machines that build them (an
+// augmenting path), so no slot is counted twice. The moves are only in this
+// count: it says that the builds out could all be on slots at once. A class
+// no machine builds takes no slot and always fits.
+class MachineSlots
+{
+public:
+    using Key = std::pair<std::string, std::string>; // system, feature set key
+
+    void reset(std::vector<Machine> stated)
+    {
+        machines = std::move(stated);
+        used.assign(machines.size(), 0);
+        classes.clear();
+    }
+
+    [[nodiscard]] auto empty() const -> bool
+    {
+        return machines.empty();
+    }
+
+    [[nodiscard]] auto fits(const Key & key, const std::vector<std::string> & features) const -> bool
+    {
+        auto const can = canBuild(key.first, features);
+        return can.empty() || path(can).has_value();
+    }
+
+    void add(const Key & key, const std::vector<std::string> & features)
+    {
+        auto & cls =
+            classes.try_emplace(key, Class{.can = canBuild(key.first, features), .on = std::vector<int64_t>(machines.size()), .over = 0})
+                .first->second;
+        if (auto const found = path(cls.can)) {
+            apply(key, *found);
+        } else {
+            cls.over++; // on no slot: no machine builds it, or the machines changed under it
+        }
+    }
+
+    void remove(const Key & key)
+    {
+        auto const iter = classes.find(key);
+        if (iter == classes.end()) {
+            return;
+        }
+        auto & cls = iter->second;
+        if (cls.over > 0) {
+            cls.over--;
+        } else if (auto const mach = std::ranges::find_if(cls.on, [](int64_t num) -> bool { return num > 0; });
+                   mach != cls.on.end()) {
+            (*mach)--;
+            used.at(static_cast<size_t>(mach - cls.on.begin()))--;
+        }
+        if (cls.over == 0 && std::ranges::all_of(cls.on, [](int64_t num) -> bool { return num == 0; })) {
+            classes.erase(iter);
+        }
+        settle();
+    }
+
+private:
+    struct Class
+    {
+        std::vector<size_t> can; // machines that build it
+        std::vector<int64_t> on; // its builds on each machine
+        int64_t over = 0;        // its builds on no slot
+    };
+    // How a machine was reached: a build of `cls` on `from` moves to it.
+    struct Step
+    {
+        size_t from = 0;
+        const Key * cls = nullptr;
+    };
+    struct Path
+    {
+        size_t start = 0; // the new build's machine
+        size_t free = 0;  // the machine whose free slot the path ends on
+        std::vector<std::optional<Step>> via; // by machine; none for a start
+    };
+
+    std::vector<Machine> machines;
+    std::vector<int64_t> used; // builds on each machine
+    std::map<Key, Class> classes;
+
+    [[nodiscard]] auto canBuild(const std::string & system, const std::vector<std::string> & features) const -> std::vector<size_t>
+    {
+        std::vector<size_t> can;
+        for (size_t mach = 0; mach < machines.size(); mach++) {
+            if (machines.at(mach).builds(system, features)) {
+                can.push_back(mach);
+            }
+        }
+        return can;
+    }
+
+    // Breadth-first over machines from `can`. O(machines^2 * classes).
+    [[nodiscard]] auto path(const std::vector<size_t> & can) const -> std::optional<Path>
+    {
+        Path out{.start = 0, .free = 0, .via = std::vector<std::optional<Step>>(machines.size())};
+        std::vector<bool> seen(machines.size(), false);
+        std::deque<size_t> todo;
+        for (auto const mach : can) {
+            seen.at(mach) = true;
+            todo.push_back(mach);
+        }
+        while (!todo.empty()) {
+            auto const mach = todo.front();
+            todo.pop_front();
+            if (used.at(mach) < int64_t{machines.at(mach).jobs}) {
+                out.free = mach;
+                auto cur = mach;
+                for (auto step = out.via.at(cur); step; step = out.via.at(cur)) {
+                    cur = step->from;
+                }
+                out.start = cur;
+                return out;
+            }
+            for (const auto & [key, cls] : classes) {
+                if (cls.on.at(mach) == 0) {
+                    continue;
+                }
+                for (auto const dest : cls.can) {
+                    if (!seen.at(dest)) {
+                        seen.at(dest) = true;
+                        out.via.at(dest) = Step{.from = mach, .cls = &key};
+                        todo.push_back(dest);
+                    }
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    void apply(const Key & key, const Path & found)
+    {
+        used.at(found.free)++;
+        auto cur = found.free;
+        for (auto step = found.via.at(cur); step; step = found.via.at(cur)) {
+            auto & moved = classes.at(*step->cls);
+            moved.on.at(step->from)--;
+            moved.on.at(cur)++;
+            cur = step->from;
+        }
+        classes.at(key).on.at(found.start)++;
+    }
+
+    // Builds out on no slot take any that are free now.
+    void settle()
+    {
+        for (auto & [key, cls] : classes) {
+            while (cls.over > 0) {
+                auto const found = path(cls.can);
+                if (!found) {
+                    break;
+                }
+                cls.over--;
+                apply(key, *found);
+            }
+        }
+    }
 };
 
 // What a give-back says: the worker takes no builds at all right now, or it
@@ -584,12 +761,19 @@ struct Worker
     std::string addr;
     std::vector<std::string> systems;
     std::vector<std::string> features;
-    int32_t maxJobs = 0;
+    uint32_t maxJobs = 0;
+    // The machines it hands its builds on to, if it says, and the builds it
+    // has out there: it then takes a drv only while the drv fits them, and
+    // maxJobs bounds them all together.
+    MachineSlots machines;
     bool up = false;
     bool draining = false;
     // Give-backs for a failure of its own since it last finished a build.
     uint32_t failures = 0;
     std::optional<double> restsUntilMs;
+    // Its last publish to the cache failed: it gets builds only while no
+    // other worker has a slot, until it reports that publishing works again.
+    bool faulty = false;
     std::vector<DrvId> running;
 
     // A worker that says Hello with max_jobs 0 is up but runs nothing.
@@ -697,6 +881,7 @@ public:
         std::string_view system;
         std::vector<std::string> features;
         double cpHintMs = 0;
+        bool builtin = false; // its system was builtin (Entry::builtin)
     };
 
     // Caller handled the cache-hit case already.
@@ -710,8 +895,9 @@ public:
                 .drvPath = std::string(info.drvPath),
                 .system = std::string(info.system),
                 .features = std::move(info.features),
-                .enqMs = nowMs};
-            slot->featureKey = featureSetKey(slot->features);
+                .enqMs = nowMs,
+                .builtin = info.builtin};
+            slot->featureKey = classKey(*slot);
             slot->inputs.reserve(info.inputs.size());
             for (auto const input : info.inputs) {
                 slot->inputs.emplace_back(input);
@@ -720,7 +906,11 @@ public:
             // Known only from a worker's Hello so far.
             slot->system = std::string(info.system);
             slot->features = std::move(info.features);
-            slot->featureKey = featureSetKey(slot->features);
+            slot->builtin = info.builtin;
+            slot->featureKey = classKey(*slot);
+            if (slot->worker != noWorker) {
+                machinesAdd(workers.at(slot->worker), drv); // its class is known now
+            }
         }
         // Followers of an assigned drv are told again if its worker vanishes.
         if (std::ranges::find(slot->followers, client) == slot->followers.end()) {
@@ -844,7 +1034,9 @@ public:
         std::vector<std::string> systems; // first is the native one
         std::vector<std::string> features;
         uint32_t maxJobs = 0;
+        std::vector<Machine> machines; // see Worker::machines
         std::vector<std::pair<std::string_view, uint64_t>> running; // running + expecting, with assignId
+        bool faulty = false;
     };
 
     // A reported drv that followers wait for: the caller sends them a fresh
@@ -868,12 +1060,13 @@ public:
         wkr.up = true;
         workersUp_++;
         wkr.draining = false;
+        setFaulty(wid, info.faulty);
         wkr.systems = info.systems;
         for (const auto & name : wkr.systems) {
             sys(name).free.push(wid);
         }
         wkr.features = info.features;
-        wkr.maxJobs = static_cast<int32_t>(std::min<uint32_t>(info.maxJobs, FreeIndex::maxSlots));
+        wkr.maxJobs = info.maxJobs;
         for (auto [path, assignId] : info.running) {
             auto const drv = drvId(path);
             auto & slot = entries.at(drv);
@@ -883,6 +1076,7 @@ public:
             if (slot->worker != noWorker && slot->worker != wid) {
                 // Placed since our restart, seconds old. The reporter is further along.
                 superseded.push_back({.drv = drv, .loser = slot->worker});
+                machinesRemove(workers.at(slot->worker), drv);
                 std::erase(workers.at(slot->worker).running, drv);
                 refreshFree(slot->worker);
             } else if (slot->worker == noWorker && !slot->followers.empty()) {
@@ -903,6 +1097,7 @@ public:
             }
         }
         refreshFree(wid);
+        setMachines(wid, info.machines);
         return wid;
     }
 
@@ -995,6 +1190,23 @@ public:
     {
         workers.at(wid).draining = draining;
         refreshFree(wid);
+    }
+
+    // True if that changed.
+    auto setFaulty(WorkerId wid, bool faulty) -> bool
+    {
+        return std::exchange(workers.at(wid).faulty, faulty) != faulty;
+    }
+
+    // Its machines as a Hello or Load states them (Worker::machines): what it
+    // has out is counted on them anew.
+    void setMachines(WorkerId wid, std::vector<Machine> machines)
+    {
+        auto & wkr = workers.at(wid);
+        wkr.machines.reset(std::move(machines));
+        for (auto const drv : wkr.running) {
+            machinesAdd(wkr, drv);
+        }
     }
 
     // How long a placed drv waits for a client or worker whose stream broke.
@@ -1149,6 +1361,15 @@ public:
         return key;
     }
 
+    // A build's class within its system: its feature set, and apart for a
+    // builtin, which no machine counts, so that a pass that finds the
+    // machines full for the one (Pass.stuck) still places the other. No
+    // featureSetKey starts with a letter.
+    [[nodiscard]] static auto classKey(const Entry & ent) -> std::string
+    {
+        return (ent.builtin ? "builtin" : "") + featureSetKey(ent.features);
+    }
+
     [[nodiscard]] static auto featureKey(std::vector<std::string> feats) -> std::string
     {
         std::ranges::sort(feats);
@@ -1177,8 +1398,8 @@ public:
                 continue;
             }
             sst.workers++;
-            sst.slots += static_cast<size_t>(wkr.maxJobs);
-            sst.free += static_cast<size_t>(std::max(0, wkr.maxJobs - static_cast<int32_t>(wkr.running.size())));
+            sst.slots += wkr.maxJobs;
+            sst.free += wkr.maxJobs - std::min<size_t>(wkr.maxJobs, wkr.running.size());
         }
         // placeable() is O(workers). Entries sharing system+features share the answer.
         std::map<StatsKey, bool> memo;
@@ -1307,6 +1528,7 @@ private:
         if (!slot || slot->worker != lease.worker || slot->assignId != lease.assignId) {
             return std::nullopt;
         }
+        machinesRemove(workers.at(lease.worker), *found);
         std::erase(workers.at(lease.worker).running, *found);
         refreshFree(lease.worker);
         return found;
@@ -1460,11 +1682,12 @@ private:
         place(*slot, *wid);
         slot->assignId = ++lastAssignId;
         workers.at(*wid).running.push_back(drv);
+        machinesAdd(workers.at(*wid), drv);
         refreshFree(*wid);
         out.push_back(Assign{.drv = drv, .worker = *wid, .assignId = slot->assignId, .clients = slot->followers});
     }
 
-    [[nodiscard]] auto freeOf(WorkerId wid) const -> int32_t
+    [[nodiscard]] auto freeOf(WorkerId wid) const -> int64_t
     {
         const auto & wkr = workers.at(wid);
         if (wkr.systems.empty()) {
@@ -1472,6 +1695,51 @@ private:
         }
         auto const iter = systems.find(wkr.systems.front());
         return iter == systems.end() ? 0 : iter->second.free.get(wid);
+    }
+
+    // What a worker's machines count a drv as: nothing for one nix-daemon
+    // runs itself (builtin), or one whose system is not known yet (reported
+    // by a Hello, wanted by nobody so far).
+    [[nodiscard]] static auto machinesKey(const Entry & ent) -> std::optional<MachineSlots::Key>
+    {
+        if (ent.builtin || ent.system.empty()) {
+            return std::nullopt;
+        }
+        return MachineSlots::Key{ent.system, ent.featureKey};
+    }
+
+    void machinesAdd(Worker & wkr, DrvId drv)
+    {
+        if (const auto & slot = entries.at(drv); slot && !wkr.machines.empty()) {
+            if (auto const key = machinesKey(*slot)) {
+                wkr.machines.add(*key, slot->features);
+            }
+        }
+    }
+
+    void machinesRemove(Worker & wkr, DrvId drv)
+    {
+        if (const auto & slot = entries.at(drv); slot && !wkr.machines.empty()) {
+            if (auto const key = machinesKey(*slot)) {
+                wkr.machines.remove(*key);
+            }
+        }
+    }
+
+    // A worker that states no machines has room for every drv.
+    [[nodiscard]] static auto fitsMachines(const Worker & wkr, const Entry & ent) -> bool
+    {
+        if (wkr.machines.empty()) {
+            return true;
+        }
+        auto const key = machinesKey(ent);
+        return !key || wkr.machines.fits(*key, ent.features);
+    }
+
+    // A free slot for the drv on the worker: one of its own, and its machines'.
+    [[nodiscard]] auto roomFor(WorkerId wid, const Entry & ent) const -> bool
+    {
+        return freeOf(wid) > 0 && fitsMachines(workers.at(wid), ent);
     }
 
     void unrest(WorkerId wid)
@@ -1486,8 +1754,8 @@ private:
     void refreshFree(WorkerId wid)
     {
         auto const & wkr = workers.at(wid);
-        auto const running = static_cast<int32_t>(std::min<size_t>(wkr.running.size(), FreeIndex::maxSlots));
-        auto const val = wkr.takesWork() ? wkr.maxJobs - running : 0;
+        auto const running = static_cast<int64_t>(wkr.running.size());
+        auto const val = wkr.takesWork() ? int64_t{wkr.maxJobs} - running : 0;
         for (const auto & name : wkr.systems) {
             sys(name).free.set(wid, val);
         }
@@ -1507,8 +1775,16 @@ private:
                   });
     }
 
-    // Most free among workers offering system and features. O(1) without
-    // features, O(workers) with.
+    // Among workers with a slot, a faulty one comes after every other.
+    [[nodiscard]] auto rank(WorkerId wid) const -> std::pair<bool, int64_t>
+    {
+        return {!workers.at(wid).faulty, freeOf(wid)};
+    }
+
+    // Most free among workers offering system and features, a faulty one
+    // only if no other has a slot, and only one whose machines have room.
+    // O(log buckets) without features unless the most free is faulty or its
+    // machines have no room, O(workers) otherwise.
     [[nodiscard]] auto emptiestFor(const Entry & ent) const -> std::optional<WorkerId>
     {
         auto const iter = systems.find(ent.system);
@@ -1517,12 +1793,15 @@ private:
         }
         const auto & fidx = iter->second.free;
         if (ent.features.empty()) {
-            return fidx.emptiest();
+            if (auto const top = fidx.emptiest();
+                !top || (!workers.at(*top).faulty && fitsMachines(workers.at(*top), ent))) {
+                return top;
+            }
         }
         std::optional<WorkerId> best;
         for (WorkerId wid = 0; wid < workers.size(); wid++) {
             if (workers.at(wid).up && fidx.get(wid) > 0 && offers(workers.at(wid), ent)
-                && (!best || fidx.get(wid) > fidx.get(*best))) {
+                && fitsMachines(workers.at(wid), ent) && (!best || rank(wid) > rank(*best))) {
                 best = wid;
             }
         }
@@ -1549,7 +1828,7 @@ private:
             }
             others = true;
             auto & best = gave(ent, wid) ? giver : fresh;
-            if (freeOf(wid) > 0 && (!best || freeOf(wid) > freeOf(*best))) {
+            if (roomFor(wid, ent) && (!best || rank(wid) > rank(*best))) {
                 best = wid;
             }
         }
@@ -1573,7 +1852,7 @@ private:
         }
         const auto topFree = std::max(1.0, static_cast<double>(freeOf(*best)));
         auto const score = [&](WorkerId wid, double bytes) -> double {
-            return bytes + (cfg.locLambda * freeOf(wid) / topFree);
+            return bytes + (cfg.locLambda * static_cast<double>(freeOf(wid)) / topFree);
         };
         std::vector<std::pair<WorkerId, double>> cands;
         for (const auto & input : ent.inputs) {
@@ -1582,8 +1861,8 @@ private:
                 continue;
             }
             auto [wid, size] = iter->second;
-            if (wid >= workers.size() || gave(ent, wid) || !workers.at(wid).up || freeOf(wid) <= 0
-                || !offers(workers.at(wid), ent)) {
+            if (wid >= workers.size() || gave(ent, wid) || !workers.at(wid).up || workers.at(wid).faulty
+                || !roomFor(wid, ent) || !offers(workers.at(wid), ent)) {
                 continue;
             }
             auto const cand = std::ranges::find_if(cands, [&](auto & cnd) -> bool { return cnd.first == wid; });
