@@ -169,7 +169,8 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
     if (status.error_code() != grpc::StatusCode::ABORTED) {
       printError("%s: %s, asking the scheduler again", job.drvPath.to_string(), firstLine(status.error_message()));
     }
-    return Bounced{.refused = status.error_code() == grpc::StatusCode::UNAVAILABLE};
+    return Bounced{.refused = status.error_code() == grpc::StatusCode::UNAVAILABLE,
+                   .held = status.error_code() == grpc::StatusCode::ABORTED};
   default:
     checkStatus(status, "BuildDerivation");
   }
@@ -279,8 +280,7 @@ struct GrpcStore::Run {
   // Under `mutex`. Batches stay below the server's receive limit.
   void flushLocked() {
     static constexpr size_t maxBatchBytes = 4UL << 20U;
-    auto const cancels = exe.takeCancels();
-    auto const wants = exe.takeWants();
+    auto part = exe.takeBatch();
     remote::ClientMsgs batch;
     size_t bytes = 0;
     std::vector<JobId> sent;
@@ -296,10 +296,14 @@ struct GrpcStore::Run {
       bytes = 0;
       sent.clear();
     };
-    for (auto const jid : cancels) {
+    for (auto const jid : part.cancels) {
       batch.add_msgs()->mutable_cancel()->set_drv_path(std::string(byId.at(jid)->drvPath.to_string()));
     }
-    for (auto const jid : wants) {
+    if (!part.cancels.empty()) {
+      write(); // a message of their own: see Executor::takeBatch
+      part = exe.takeBatch();
+    }
+    for (auto const jid : part.wants) {
       auto * msg = batch.add_msgs();
       fillWant(msg->mutable_want(), *byId.at(jid));
       msg->mutable_want()->set_refused(exe.refused(jid));
@@ -342,7 +346,7 @@ struct GrpcStore::Run {
         work->job->result = std::move(*result);
         exe.finished(work->jid, succeeded);
       } else if (const auto * bounce = std::get_if<Bounced>(&res)) {
-        exe.bounced(work->jid, std::chrono::steady_clock::now(), bounce->refused);
+        exe.bounced(work->jid, std::chrono::steady_clock::now(), *bounce);
       }
             flushLocked();
     }
