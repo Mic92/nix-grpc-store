@@ -148,7 +148,7 @@ void Dispatcher::lookupLoop()
             logLine(LogLevel::info, {{"event", "client_failed"}, {"client", std::to_string(job.client->id)}, {"error", err.what()}});
                     const Lock lock(*this);
             if (!job.client->gone) {
-                job.client->gone = true; // the refusal is final: later batches are dropped
+                job.client->gone = true; // the refusal is final: of later batches only Cancels count
                 job.client->abort(err.what());
             }
         }
@@ -626,12 +626,9 @@ void Dispatcher::applyClientMsgs(
     static constexpr int chunk = 256;
     for (int start = 0; start < msgs.msgs_size(); start += chunk) {
         const Lock lock(*this);
-        if (client.gone) {
-            return;
-        }
         for (int i = start; i < std::min(start + chunk, msgs.msgs_size()); i++) {
             const auto & msg = msgs.msgs(i);
-            if (msg.has_want()) {
+            if (msg.has_want() && !client.gone) { // refused, its Cancels still count
                 onWant(client, msg.want(), cached.at(static_cast<size_t>(i)));
             } else if (msg.has_cancel()) {
                 onCancel(client, msg.cancel());

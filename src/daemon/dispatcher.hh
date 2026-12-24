@@ -72,7 +72,7 @@ public:
         sched::ClientId id = 0;
         ClientSend send;
         std::function<void(std::string_view why)> abort; // refuses the stream; for errors off its thread
-        bool gone = false;  // detached or refused: no batch applies; under Dispatcher::mutex
+        bool gone = false;  // detached or refused: only Cancels apply; under Dispatcher::mutex
     };
 
     using ClientPtr = std::shared_ptr<Client>;

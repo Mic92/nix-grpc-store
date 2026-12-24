@@ -147,8 +147,9 @@ protected:
     }
 
     // Ends the stream with the refusal, from another thread under the
-    // Dispatcher mutex, which has marked the client gone: a batch read after
-    // this is dropped. The read this ends calls finish(), which detaches.
+    // Dispatcher mutex, which has marked the client gone: of a batch read
+    // after this only Cancels count. The read this ends calls finish(), which
+    // detaches.
     void refuse(std::string_view why)
     {
         {
