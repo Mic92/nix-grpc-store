@@ -10,6 +10,29 @@ namespace {
 
 auto unavailable(const char * msg) -> grpc::Status { return {grpc::StatusCode::UNAVAILABLE, msg}; }
 
+// A worker that left or did not take the build: `refused` names the
+// placement in the next Want, so the scheduler places the drv elsewhere;
+// `left` makes the first such bounce per worker free (Executor::bounced).
+void readsABounce()
+{
+    auto const reach = nixgrpc::bounceOf(
+        unavailable("upstream connect error or disconnect/reset before headers. reset reason: connection failure"));
+    assert(reach.refused && reach.left);
+    // The balancer routed past the unhealthy worker to one that does not
+    // expect the drv.
+    auto const notHere = nixgrpc::bounceOf({grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here: a.drv"});
+    assert(notHere.refused && notHere.left);
+    // Not reached although its words read like TLS.
+    auto const tls = nixgrpc::bounceOf(unavailable("upstream connect error or disconnect/reset before headers. reset "
+                                                   "reason: connection failure, transport failure reason: TLS error: "
+                                                   "Ssl handshake failed"));
+    assert(tls.left);
+    auto const shutdown = nixgrpc::bounceOf({grpc::StatusCode::CANCELLED, "Cancelling all calls"});
+    assert(!shutdown.refused && shutdown.left);
+    auto const cut = nixgrpc::bounceOf({grpc::StatusCode::UNKNOWN, "Stream removed"});
+    assert(!cut.refused && !cut.left);
+}
+
 // Messages as seen in nixbot build logs.
 void classifiesFarmErrors()
 {
@@ -50,6 +73,7 @@ void classifiesFarmErrors()
 
 auto main() -> int
 try {
+    readsABounce();
     classifiesFarmErrors();
     return 0;
 } catch (...) {
