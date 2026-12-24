@@ -768,6 +768,124 @@ void testOwnersShareTheirPlace()
     assert(out.size() == 1 && shard.entry(out[0].drv)->drvPath == "5a");
 }
 
+// A Want that asks to have its build kept (Want.linger_s).
+auto lingerWant(std::string_view drv, double lingerMs) -> Core::WantInfo
+{
+    return {.drvPath = drv, .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0, .lingerMs = lingerMs};
+}
+
+auto statsOf(const Core & shard) -> Core::Stats
+{
+    return shard.stats()[{.system = "x", .features = ""}];
+}
+
+// A client asks that its assigned build be kept 600 s and its stream ends
+// while another drv waits for the slot. The next client follows the same
+// assignment. That one asked for nothing: the longest any Want asked still
+// counts, from when the last follower left, and no longer than the hold.
+// The keeping revokes nothing: with nobody back the build is revoked when
+// its hold ends, once, as without the asking, and holds the slot until its
+// Done.
+void testLingerKeepsAnAssignedBuild()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(1, lingerWant("a.drv", 600e3), 0);
+    shard.dispatch(out);
+    shard.want(9, lingerWant("waiting.drv", 0), 0);
+    shard.clientGone(1, 1000);
+    assert(statsOf(shard).lingering == 1 && statsOf(shard).running == 1 && statsOf(shard).queued == 1);
+    auto const res = shard.want(2, lingerWant("a.drv", 0), 30e3);
+    assert(res.assigned && res.assigned->first == w0 && res.assigned->second == out[0].assignId);
+    assert(statsOf(shard).lingering == 0 && !shard.expireLingers(1e12));
+    shard.clientGone(2, 40e3);
+    assert(!shard.expireLingers(40e3 + Core::holdMs - 1) && statsOf(shard).lingering == 1);
+    assert(shard.expireLingers(40e3 + Core::holdMs) && statsOf(shard).lingering == 0);
+    Revokes revokes;
+    shard.expire(40e3 + Core::holdMs, revokes);
+    assert((revokes == Revokes{{w0, "a.drv"}}));
+    shard.dispatch(out);
+    assert(out.size() == 1);
+    shard.done(lease(shard, w0, "a.drv"), {});
+    shard.dispatch(out);
+    assert(out.size() == 2 && shard.entry(out[1].drv)->drvPath == "waiting.drv");
+}
+
+// A client leaves while its build still waits for a slot. Kept, the build
+// is in no queue, so no dispatch pass counts or places it: the slot that
+// frees goes to the drv queued after it. The client back gets the next slot
+// ahead of a drv that came meanwhile. One nobody comes back for is
+// forgotten when its time is over: the longest of its asks, in whatever
+// order they came, from when its last follower left.
+void testLingerKeepsAQueuedPlace()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(7, lingerWant("busy.drv", 0), 0);
+    shard.dispatch(out);
+    shard.want(1, lingerWant("kept.drv", 600e3), 1000);
+    shard.want(8, lingerWant("after.drv", 0), 2000);
+    shard.clientGone(1, 45e3);
+    auto const kept = shard.findDrv("kept.drv");
+    assert(kept && statsOf(shard).lingering == 1 && statsOf(shard).queued == 1);
+    assert(shard.queued() == 1);
+    shard.done(lease(shard, w0, "busy.drv"), {});
+    shard.dispatch(out);
+    assert(out.size() == 2 && shard.entry(out[1].drv)->drvPath == "after.drv");
+    shard.want(9, lingerWant("later.drv", 0), 50e3);
+    assert(!shard.want(2, lingerWant("kept.drv", 0), 65e3).assigned);
+    shard.done(lease(shard, w0, "after.drv"), {});
+    shard.dispatch(out);
+    assert(out.size() == 3 && out[2].drv == *kept && out[2].clients == std::vector<ClientId>{2});
+    shard.want(3, lingerWant("gone.drv", 10e3), 70e3);
+    shard.want(4, lingerWant("gone.drv", 20e3), 70e3);
+    shard.want(5, lingerWant("gone.drv", 15e3), 70e3);
+    shard.clientGone(3, 71e3);
+    shard.clientGone(4, 71e3);
+    shard.clientGone(5, 80e3);
+    assert(!shard.expireLingers(100e3 - 1) && shard.findDrv("gone.drv"));
+    assert(shard.expireLingers(100e3) && !shard.findDrv("gone.drv"));
+}
+
+// A kept build its worker gives back waits, in no queue, and is placed
+// again only for a client. Its only follower's Cancel still revokes it at
+// once, whatever was asked.
+void testKeptBuildGivenBackWaitsForAClient()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(1, lingerWant("a.drv", 600e3), 0);
+    shard.dispatch(out);
+    shard.clientGone(1, 1000);
+    assert(shard.giveBack(lease(shard, w0, "a.drv"), GaveBack::drv));
+    auto const drv = shard.findDrv("a.drv");
+    assert(drv && shard.entry(*drv)->worker == noWorker && statsOf(shard).lingering == 1 && shard.queued() == 0);
+    shard.dispatch(out);
+    assert(out.size() == 1);
+    assert(!shard.want(2, lingerWant("a.drv", 0), 20e3).assigned);
+    shard.dispatch(out);
+    assert(out.size() == 2 && out[1].drv == *drv && out[1].clients == std::vector<ClientId>{2});
+    assert(shard.cancel(2, "a.drv") == w0 && statsOf(shard).lingering == 0);
+}
+
+// A build that is done while kept is forgotten with its time: the drv
+// that takes its place in the table is not ended in its stead.
+void testKeptBuildDone()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const w0 = hello(shard, "w0", 1);
+    shard.want(1, lingerWant("a.drv", 600e3), 0);
+    shard.dispatch(out);
+    shard.clientGone(1, 0);
+    shard.done(lease(shard, w0, "a.drv"), {});
+    shard.want(2, lingerWant("b.drv", 0), 1000);
+    assert(!shard.expireLingers(1e12) && shard.findDrv("b.drv"));
+}
+
 } // namespace
 // NOLINTEND(*-magic-numbers, *-avoid-unchecked-container-access, bugprone-unchecked-optional-access, readability-identifier-length)
 
@@ -786,6 +904,10 @@ try {
     testHelloSupersedes();
     testCancelAndClientGone();
     testRunningFollowsTheWorker();
+    testLingerKeepsAnAssignedBuild();
+    testLingerKeepsAQueuedPlace();
+    testKeptBuildGivenBackWaitsForAClient();
+    testKeptBuildDone();
     testDraining();
     testFeatures();
     testStuckFeatureSet();
