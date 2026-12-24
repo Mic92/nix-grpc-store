@@ -17,11 +17,18 @@ in
       type = lib.types.raw;
       default = pkgs.callPackage ../nix/packages {
         nixPackages = config.nix.package.libs;
+        inherit (cfg) stablePlugins;
       };
       defaultText = lib.literalExpression ''
         pkgs.callPackage ./nix/packages { nixPackages = config.nix.package.libs; }
       '';
       description = "Package set from nix/packages providing the per-version plugins.";
+    };
+
+    stablePlugins = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+      description = "Plugins built with an older nixpkgs, so that they also load into the Nix from there.";
     };
 
     package = lib.mkOption {
