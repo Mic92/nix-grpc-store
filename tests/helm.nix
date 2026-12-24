@@ -173,6 +173,18 @@ let
       set = "upstreamCaches.urls={https://other}";
     };
     in-cluster.values = valuesInCluster;
+    niks3-token-only = {
+      values = valuesInCluster;
+      set = "auth.workloadIdentity.enabled=false";
+    };
+    privileged-sandbox = {
+      inherit values;
+      set = "sandbox.privileged=true";
+    };
+    no-sandbox = {
+      inherit values;
+      set = "sandbox.enabled=false";
+    };
     cert-manager.values = valuesCertManager;
     public-cert-manager.values = valuesPublicCertManager;
     public-secret.values = valuesPublicSecret;
