@@ -67,8 +67,32 @@ auto staleCallIsRefusedAtOnce() -> bool
     return call.wait_for(atOnce) == std::future_status::ready && !call.get();
 }
 
+// A changed slot count goes out once, in a Load that repeats the drain state.
+// Before a session there is nothing to send: the Hello says it.
+auto slotCountChangeIsSentOnce() -> bool
+{
+    nixgrpc::Metrics metrics{""};
+    Builder builder({.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 1}, metrics);
+    std::vector<nix::remote::WorkerMsg> sent;
+    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
+        sent.push_back(msg);
+        return true;
+    });
+    builder.setMaxJobs(2);
+    builder.greet();
+    builder.setUnavailable(Builder::Unavailable::lowDisk, true);
+    builder.setMaxJobs(3);
+    builder.setMaxJobs(3);
+    return sent.size() == 3 && sent.at(0).hello().max_jobs() == 2 && sent.at(2).load().draining()
+           && sent.at(2).load().max_jobs() == 3;
+}
+
 auto run() -> int
 {
+    if (!slotCountChangeIsSentOnce()) {
+        std::println("FAIL a changed slot count is not sent once with the drain state, or the Hello has the old one");
+        return EXIT_FAILURE;
+    }
     if (!earlyCallWaits()) {
         std::println("FAIL a call that arrives before its assignment is not served once the assignment arrives");
         return EXIT_FAILURE;

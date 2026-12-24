@@ -274,6 +274,8 @@ message Done {
 
 message Load {
   bool draining = 1;
+  // The worker's capacity changed: as Hello.max_jobs. Unset: as it was.
+  optional uint32 max_jobs = 2;
 }
 
 message WorkerMsg {

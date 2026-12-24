@@ -175,6 +175,51 @@ void aWorkerThatRestedGetsItsDerivationBack()
     farm.disp.workerGone(busy.conn);
 }
 
+// A Load that states max_jobs changes the slots of a connected worker. The
+// Loads of the test above state none and leave them.
+void aLoadWithMaxJobsChangesTheSlots()
+{
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1", 1);
+    farm.want("a.drv");
+    farm.want("b.drv");
+    assert(worker.expected == std::vector<std::string>{"a.drv"});
+
+    nix::remote::WorkerMsgs grown;
+    grown.add_msgs()->mutable_load()->set_max_jobs(2);
+    farm.disp.workerMsgs(worker.conn, grown);
+    assert((worker.expected == std::vector<std::string>{"a.drv", "b.drv"}));
+    farm.disp.workerGone(worker.conn);
+}
+
+// Load.max_jobs changes a builder's slots without a reconnect, as after
+// SIGHUP (Coordinator::reloadNixConfig); a Load without it, as older builders
+// send, leaves them. The builder starts with none: older builders say Hello
+// with max_jobs 0 while they drain.
+void loadRestoresSlotsAfterDrainingHello()
+{
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1", 0);
+    farm.want("a.drv");
+
+    nix::remote::WorkerMsgs older;
+    older.add_msgs()->mutable_load()->set_draining(false);
+    farm.disp.workerMsgs(worker.conn, older);
+    assert(farm.sentTo.empty());
+    assert(farm.disp.membership()->at("x").front().draining);
+
+    nix::remote::WorkerMsgs load;
+    auto * recovered = load.add_msgs()->mutable_load();
+    recovered->set_draining(false);
+    recovered->set_max_jobs(2);
+    farm.disp.workerMsgs(worker.conn, load);
+    assert(farm.sentTo == std::vector<std::string>{"w:1"});
+    assert(!farm.disp.membership()->at("x").front().draining);
+    farm.disp.workerGone(worker.conn);
+}
+
 // A worker that gives back build after build for a failure of its own gets
 // none for a while. Its client waits and is not told the build has no worker.
 void aFailingWorkerIsRested()
@@ -300,6 +345,8 @@ try {
     aSystemWithoutBuildersGetsEveryBuilder();
     aClientThatCannotReachItsWorkerIsSentElsewhere();
     aWorkerThatRestedGetsItsDerivationBack();
+    aLoadWithMaxJobsChangesTheSlots();
+    loadRestoresSlotsAfterDrainingHello();
     aFailingWorkerIsRested();
     aBuildGivenBackForAFailureOfItsWorkerWaitsForTheOther();
     aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker();
