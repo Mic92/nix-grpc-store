@@ -231,6 +231,11 @@ pub fn farm_ready() {
     });
     // A test that stopped a daemon and then failed must not fail every later one.
     for w in WORKERS {
+        // Nor one that left clients (systemd-run) with builds queued or held. A
+        // restarting daemon would wait for the held ones.
+        let stop = r"find /run/systemd/transient -name '*.service' -printf '%f\n' | xargs -r systemctl stop";
+        run_t(CLIENT, &["sh", "-c", stop], 60);
+        run_t(w, &["pkill", "-f", SLOW_BUILD], 60);
         run_t(
             w,
             &[
@@ -241,8 +246,6 @@ pub fn farm_ready() {
             60,
         );
     }
-    // Nor one that failed while it held a slow build.
-    release_slow();
     retry(60, "one scheduler with both workers", settled);
 }
 
