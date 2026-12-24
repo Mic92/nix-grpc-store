@@ -10,10 +10,10 @@
 // flock exclusive without waiting, so no process removes a session another
 // live process holds: it leaves that session to that process. It holds the
 // flock exclusive only to read the mtime and rename, so a hold waits for that
-// or, should a start lock the moved directory first, for that start's delete.
+// or, should another process lock the moved directory first, for its delete.
 // A session no process holds (its process stopped) is removed once its mtime
-// is `ttl` old, by a process that found it at its start; it keeps no process
-// up and counts toward no cap.
+// is `ttl` old, by any process here: each looks at every expiry, and stays up
+// until then. It counts toward no cap.
 
 #include <algorithm>
 #include <cerrno>
@@ -81,21 +81,9 @@ public:
     {
         {
             absl::MutexLock const lock(mutex_);
-            std::error_code missing;
-            for (const auto & entry : std::filesystem::directory_iterator(dir_, missing)) {
-                auto const name = entry.path().filename().string();
-                // Moved away (end()) by a process that stopped before deleting it.
-                if (name.starts_with('.')) {
-                    auto locked = openDirectory(entry.path());
-                    if (locked && ::flock(locked.get(), LOCK_EX | LOCK_NB) == 0) {
-                        doomed_.push_back({.path = entry.path(), .locked = std::move(locked)});
-                    }
-                    continue;
-                }
-                end(name, {}, false, now, wallNow);
-            }
+            look(now, wallNow);
         }
-        removeDoomed();
+        removeDoomed(now);
     }
 
     // Returns once every path is a root, for a GC that starts later and for one
@@ -149,7 +137,7 @@ public:
     }
 
     // Ends this process's sessions past their ttl, and those whose every hold
-    // failed, and removes the sessions found at the start once their mtime is
+    // failed, and removes the sessions no process holds once their mtime is
     // ttl old.
     auto expire(Clock::time_point now = Clock::now()) -> size_t
     {
@@ -172,27 +160,21 @@ public:
                 end(name, locked ? std::move(*locked) : nix::AutoCloseFD(), false, now, wallNow);
                 ++ended;
             }
-            std::vector<std::string> due;
-            for (const auto & [name, last] : found_) {
-                if (now - last >= ttl_) {
-                    due.push_back(name);
-                }
-            }
-            for (const auto & name : due) {
-                found_.erase(name);
-                end(name, {}, false, now, wallNow);
-            }
+            auto const due = [&](const auto & each) -> bool { return now - each.second >= ttl_; };
+            std::erase_if(found_, due);
+            std::erase_if(failed_, due);
+            look(now, wallNow);
             retired.swap(retired_);
         }
-        removeDoomed();
+        removeDoomed(now);
         return ended;
     }
 
-    // This process's sessions, which keep it up.
+    // What keeps this process up: its sessions, and those it found.
     [[nodiscard]] auto size() -> size_t
     {
         absl::MutexLock const lock(mutex_);
-        return held_.size();
+        return held_.size() + found_.size();
     }
 
 private:
@@ -208,7 +190,7 @@ private:
     struct Doomed
     {
         std::filesystem::path path;
-        nix::AutoCloseFD locked; // flocked, so that no start deletes it too
+        nix::AutoCloseFD locked; // flocked, so that no other process deletes it too
     };
 
     // The session's directory, made if it is not there, flocked shared. One
@@ -362,6 +344,29 @@ private:
         return held_.emplace(name, Held{}).first->second;
     }
 
+    // Looks at what is neither held here nor looked at already: another
+    // process made it, or held it until it stopped.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void look(Clock::time_point now, WallClock::time_point wallNow)
+    {
+        std::error_code error;
+        for (auto entry = std::filesystem::directory_iterator(dir_, error);
+             entry != std::filesystem::directory_iterator(); entry.increment(error)) {
+            auto const name = entry->path().filename().string();
+            if (held_.contains(name) || found_.contains(name) || failed_.contains(name)) {
+                continue;
+            }
+            if (!name.starts_with('.')) {
+                end(name, {}, false, now, wallNow);
+                continue;
+            }
+            // Moved away (end()) by a process that stopped before deleting it.
+            auto locked = openDirectory(entry->path());
+            if (locked && ::flock(locked.get(), LOCK_EX | LOCK_NB) == 0) {
+                doomed_.push_back({.path = entry->path(), .locked = std::move(locked)});
+            }
+        }
+    }
+
     // Ends the session `name` in this process: takes its directory's flock
     // exclusive (on `locked`, ours if we held it) and moves the directory out
     // of the way, unless another live process holds it (it is that one's), or
@@ -371,7 +376,7 @@ private:
     // call. So does every temp root of the roots connection, which the next
     // hold that makes links opens again; it is closed outside mutex_ too
     // (retired_). A directory we cannot move keeps its roots, but must not
-    // stop expiry: it is forgotten here and tried again at the next start.
+    // stop expiry: it is tried again after ttl.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void end(
         const std::string & name,
         nix::AutoCloseFD locked,
@@ -396,6 +401,11 @@ private:
         }
         std::error_code error;
         auto const mtime = std::filesystem::last_write_time(dir, error);
+        // The clock went back since: it ages from now on.
+        if (mtime > wallNow && ::futimens(locked.get(), nullptr) != 0) {
+            failed_.insert_or_assign(name, now);
+            return;
+        }
         auto const age = error ? WallClock::duration(ttl_) : std::clamp<WallClock::duration>(wallNow - mtime, {}, ttl_);
         if (!evicting && age < ttl_) {
             found_.insert_or_assign(name, now - std::chrono::duration_cast<Clock::duration>(age));
@@ -408,11 +418,12 @@ private:
         std::filesystem::rename(dir, doomed, error);
         if (error) {
             nix::warn("cannot remove session roots '%s': %s", dir.string(), error.message());
+            failed_.insert_or_assign(name, now);
             return;
         }
         // Shared now: a hold waiting on it goes on to make the directory again,
-        // and a start, which deletes only what it locks exclusive, leaves it.
-        // Should a start take it in between, that start deletes it.
+        // and another process, which deletes only what it locks exclusive,
+        // leaves it. Should one take it in between, that one deletes it.
         if (::flock(locked.get(), LOCK_SH | LOCK_NB) != 0) {
             return;
         }
@@ -420,7 +431,7 @@ private:
     }
 
     // What end() moved away, and what a stopped process left so.
-    ABSL_LOCKS_EXCLUDED(mutex_) void removeDoomed()
+    ABSL_LOCKS_EXCLUDED(mutex_) void removeDoomed(Clock::time_point now)
     {
         std::vector<Doomed> doomed;
         {
@@ -432,6 +443,8 @@ private:
             std::filesystem::remove_all(each.path, error);
             if (error) {
                 nix::warn("cannot remove ended session roots '%s': %s", each.path.string(), error.message());
+                absl::MutexLock const lock(mutex_);
+                failed_.insert_or_assign(each.path.filename().string(), now);
             }
         }
     }
@@ -454,6 +467,8 @@ private:
     std::map<std::string, Held, std::less<>> held_ ABSL_GUARDED_BY(mutex_);
     // Sessions no process held when looked at, and when they were last held.
     std::map<std::string, Clock::time_point, std::less<>> found_ ABSL_GUARDED_BY(mutex_);
+    // What could not be removed, and when that was tried.
+    std::map<std::string, Clock::time_point, std::less<>> failed_ ABSL_GUARDED_BY(mutex_);
     std::vector<Doomed> doomed_ ABSL_GUARDED_BY(mutex_);
     size_t removed_ ABSL_GUARDED_BY(mutex_) = 0;
     // The connection holds add temp roots on (see end()), and one to close
