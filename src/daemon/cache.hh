@@ -1,5 +1,4 @@
 #pragma once
-// Local store plus, if configured, a niks3 binary cache. Same calls in every topology.
 
 #include <cstdint>
 #include <map>
@@ -27,6 +26,10 @@
 #include <nix/util/sync.hh>
 #include <nix/util/terminal.hh>
 
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "cachix-client.hh"
 #include "http.hh"
 #include "logfmt.hh"
 #include "nix-compat.hh"
@@ -59,17 +62,50 @@ class Cache
     };
     std::optional<Remote> remote;
 
-public:
-    explicit Cache(const Niks3Config & cfg)
+    struct CachixBackend
     {
-        if (cfg.enabled()) {
-            remote.emplace(cfg);
+        CachixClient client;
+        CachixConfig config;
+
+        explicit CachixBackend(const CachixConfig & cfg)
+            : client(cfg), config(cfg)
+        {
+        }
+
+        auto cacheName() const -> std::string_view
+        {
+            return config.cacheName.empty() ? config.url : config.cacheName;
+        }
+
+        auto pushArgv() const -> const PushProcess::Argv &
+        {
+            static const PushProcess::Argv empty{};
+            if (!config.pushArgv.empty()) {
+                return config.pushArgv;
+            }
+            // Compute default on first call and cache it.
+            static std::optional<PushProcess::Argv> computed;
+            if (!computed) {
+                computed = PushProcess::Argv{"cachix", "push", std::string(cacheName())};
+            }
+            return *computed;
+        }
+    };
+    std::optional<CachixBackend> cachix;
+
+public:
+    explicit Cache(const Niks3Config & niks3Cfg, const CachixConfig & cachixCfg = {})
+    {
+        if (niks3Cfg.enabled()) {
+            remote.emplace(niks3Cfg);
+        } else if (cachixCfg.enabled()) {
+            cachix.emplace(cachixCfg);
         }
     }
 
     [[nodiscard]] auto hasRemote() const -> bool
     {
-        return remote.has_value();
+        return remote.has_value() || cachix.has_value();
     }
 
     [[nodiscard]] auto client() const -> const Niks3Client *
@@ -78,52 +114,65 @@ public:
     }
 
     // Subset of `keys` ("<hash>.narinfo") the binary cache can serve, pushed
-    // or as the dependency of a pushed path. Empty without niks3.
+    // or as the dependency of a pushed path. Empty without a remote backend.
     [[nodiscard]] auto holds(const std::vector<std::string> & keys) -> std::unordered_set<std::string>
     {
-        std::unordered_set<std::string> res;
-        if (!remote || keys.empty()) {
-            return res;
+        if (keys.empty()) {
+            return {};
         }
-        auto call = remote->client.post("/api/objects/exists", nlohmann::json{{"keys", keys}});
-        auto status = call->perform();
-        if (!http::ok(status)) {
-            throw nix::Error("niks3 objects/exists: HTTP %d: %s", status, call->body());
-        }
-        auto reply = nlohmann::json::parse(call->body(), nullptr, /*allow_exceptions=*/false);
-        auto const found = reply.is_object() ? reply.find("exists") : reply.end();
-        // Go encodes an empty slice as null.
-        if (found == reply.end() || !(found->is_array() || found->is_null())) {
-            throw nix::Error("niks3 objects/exists: malformed reply: %s", call->body());
-        }
-        for (const auto & key : *found) {
-            if (key.is_string()) {
-                res.insert(key.get<std::string>());
+
+        if (remote) {
+            auto call = remote->client.post("/api/objects/exists", nlohmann::json{{"keys", keys}});
+            auto status = call->perform();
+            if (!http::ok(status)) {
+                throw nix::Error("niks3 objects/exists: HTTP %d: %s", status, call->body());
             }
+            auto reply = nlohmann::json::parse(call->body(), nullptr, /*allow_exceptions=*/false);
+            auto const found = reply.is_object() ? reply.find("exists") : reply.end();
+            // Go encodes an empty slice as null.
+            if (found == reply.end() || !(found->is_array() || found->is_null())) {
+                throw nix::Error("niks3 objects/exists: malformed reply: %s", call->body());
+            }
+            std::unordered_set<std::string> res;
+            for (const auto & key : *found) {
+                if (key.is_string()) {
+                    res.insert(key.get<std::string>());
+                }
+            }
+            return res;
+        } else if (cachix) {
+            return cachix->client.holds(keys);
         }
-        return res;
+
+        return {};
     }
 
-    // Make locally valid paths visible to other nodes. No-op without niks3.
+    // Make locally valid paths visible to other nodes. No-op without a remote backend.
     // With `verify`, niks3 checks the bucket instead of trusting its database,
     // at one S3 lookup per object in the closure.
     auto publish(const std::vector<std::string> & paths, const Cancelled & cancelled = never, bool verify = false)
         -> PushProcess::Signatures
     {
-        if (!remote || paths.empty()) {
+        if (paths.empty()) {
             return {};
         }
-        return (verify ? remote->verifyingPush : remote->push).pushWait(paths, cancelled);
+
+        if (remote) {
+            return (verify ? remote->verifyingPush : remote->push).pushWait(paths, cancelled);
+        } else if (cachix) {
+            return cachixPush(*cachix, paths);
+        }
+
+        return {};
     }
 
     // Keeps the log of a failed build in the cache, where `nix log` finds it.
     // A successful build's log goes up with its outputs.
     void publishLog(const std::string & drvPath)
     {
-        if (!remote) {
-            return;
+        if (remote) {
+            remote->push.pushLog(drvPath);
         }
-        remote->push.pushLog(drvPath);
     }
 
     struct Offered
@@ -160,7 +209,80 @@ public:
         return std::nullopt;
     }
 
+    // References the client skipped as present may live only in the cache.
+    void completeRefs(nix::Store & store, const nix::ValidPathInfo & info) const
+    {
+        if (!hasRemote()) {
+            return;
+        }
+        for (const auto & ref : info.references) {
+            if (ref != info.path) {
+                substitute(store, ref);
+            }
+        }
+    }
+
 private:
+    // Runs a one-shot command with lines on stdin, waits for exit 0.
+    static void runWithStdin(const PushProcess::Argv & argv, const std::vector<std::string> & lines)
+    {
+        nix::Pipe toChild;
+        toChild.create();
+
+        auto const pid = nix::startProcess(
+            [&] -> void {
+                if (dup2(toChild.readSide.get(), STDIN_FILENO) == -1) {
+                    throw nix::SysError("dup2");
+                }
+                nix::Strings const args(argv.begin(), argv.end());
+                execvp(argv.front().c_str(), nix::stringsToCharPtrs(args).data());
+                throw nix::SysError("exec %s", argv.front());
+            },
+            {.dieWithParent = false});
+
+        {
+            auto stdinFd = std::move(toChild.writeSide);
+            for (const auto & line : lines) {
+                nix::writeFull(stdinFd.get(), line + "\n", false);
+            }
+        }
+
+        int status;
+        if (waitpid(pid, &status, 0) < 0) {
+            throw nix::SysError("waitpid failed");
+        }
+
+        if (!WIFEXITED(status)) {
+            throw nix::Error("child terminated abnormally");
+        }
+
+        auto const exitCode = WEXITSTATUS(status);
+        if (exitCode != 0) {
+            throw nix::Error("exit code %d", exitCode);
+        }
+    }
+
+    auto cachixPush(const CachixBackend & backend, const std::vector<std::string> & paths)
+        -> PushProcess::Signatures
+    {
+        if (paths.empty()) {
+            return {};
+        }
+
+        auto const argv = backend.pushArgv();
+        if (argv.empty()) {
+            throw nix::Error("cachix push: no command configured");
+        }
+
+        logLine(LogLevel::debug, {{"event", "cachix_push_start"}, {"paths", std::to_string(paths.size())}});
+
+        runWithStdin(argv, paths);
+
+        logLine(LogLevel::debug, {{"event", "cachix_push_done"}, {"paths", std::to_string(paths.size())}});
+
+        return {};
+    }
+
     // Opens a substituter once. If that fails, the next call tries again.
     auto substituter(const nix::StoreReference & ref) -> nix::ref<nix::Store>
     {
@@ -180,19 +302,6 @@ public:
     {
         if (!store.isValidPath(path)) {
             nixcompat::ensurePath(store, path);
-        }
-    }
-
-    // References the client skipped as present may live only in the cache.
-    void completeRefs(nix::Store & store, const nix::ValidPathInfo & info) const
-    {
-        if (!remote) {
-            return;
-        }
-        for (const auto & ref : info.references) {
-            if (ref != info.path) {
-                substitute(store, ref);
-            }
         }
     }
 };

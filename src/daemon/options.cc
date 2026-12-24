@@ -122,6 +122,19 @@ void finishNiks3(Niks3Config & niks3, const std::string & tlsCert, const std::st
     }
 }
 
+// Defaults and the `cachix push` command line, once all flags are known.
+void finishCachix(CachixConfig & cachix)
+{
+    if (cachix.url.starts_with("http://") && !cachix.tokenFile.empty()) {
+        logLine(LogLevel::info, {{"event", "warning"}, {"msg", "--cachix http:// sends the bearer token in clear"}});
+    }
+    auto & argv = cachix.pushArgv;
+    if (argv.empty()) {
+        const auto & cacheName = cachix.cacheName.empty() ? cachix.url : cachix.cacheName;
+        argv = {"cachix", "push", cacheName};
+    }
+}
+
 // `$(POD_IP):50051` is an unbracketed address on IPv6 pod networks.
 auto bracketHost(std::string_view addr) -> std::string
 {
@@ -202,6 +215,15 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
             // The program plus extra flags, e.g. "niks3 push --max-concurrent-uploads 8".
             auto words = nix::shellSplitString(next());
             options.niks3.pushArgv = {words.begin(), words.end()};
+        } else if (arg == "--cachix") {
+            options.cachix.url = next();
+        } else if (arg == "--cachix-token-file") {
+            options.cachix.tokenFile = next();
+        } else if (arg == "--cachix-cache-name") {
+            options.cachix.cacheName = next();
+        } else if (arg == "--cachix-push") {
+            auto words = nix::shellSplitString(next());
+            options.cachix.pushArgv = {words.begin(), words.end()};
         } else if (arg == "--role") {
             options.builder = options.scheduler = false;
             for (auto & role : nix::tokenizeString<std::vector<std::string>>(next(), ",")) {
@@ -257,6 +279,9 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
     }
     if (options.niks3.enabled()) {
         finishNiks3(options.niks3, options.tlsCert, options.tlsKey);
+    }
+    if (options.cachix.enabled()) {
+        finishCachix(options.cachix);
     }
     if (!options.schedulerTokenFile.empty() && options.schedulerAddr.starts_with(plaintextScheme)) {
         throw nix::Error("--scheduler-token-file with --scheduler http:// would send the token in clear");
