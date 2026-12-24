@@ -430,14 +430,15 @@ lease:
     NIX_CONFIG="grpc-lease = $chain" nix store info --store "grpc://host:port?release-lease=true"
 
 This prints `released lease on …: N builds`, N being the builds the
-lease kept, and fails if `grpc-lease` is unset, the scheduler predates
-leases, or the caller is not `trusted` (PERMISSION_DENIED). Builds that
-only that lease kept are let go; builds a client of it still follows are
-not affected. An assigned build whose last client just left is still
-held for that client's return (60 s), as on main. The scheduler keeps no record
-of ended leases: a later Want naming the same id keeps builds again.
+lease kept (0 if the answer was lost and the client asked again), and
+fails if `grpc-lease` is unset, the scheduler predates leases, or the
+caller is not `trusted` (PERMISSION_DENIED). Builds that only that lease
+kept are let go; builds a client of it still follows are not affected.
+An assigned build whose last client just left is still held for that
+client's return (60 s). The scheduler keeps no record of ended leases: a
+later Want naming the same id keeps builds again.
 Whoever knows the id and is trusted by the scheduler can end the lease,
-so set it in the environment, not on the command line. The scheduler
+so set it in `NIX_CONFIG`, not on the command line. The scheduler
 does not log it.
 
 ## Server flags
