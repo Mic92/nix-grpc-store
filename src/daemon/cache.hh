@@ -104,7 +104,7 @@ public:
     // With `verify`, niks3 checks the bucket instead of trusting its database,
     // at one S3 lookup per object in the closure.
     auto publish(const std::vector<std::string> & paths, const Cancelled & cancelled = never, bool verify = false)
-        -> PushProcess::Signatures
+        -> PushProcess::Pushed
     {
         if (!remote || paths.empty()) {
             return {};

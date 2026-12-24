@@ -87,8 +87,14 @@ public:
     // What niks3 signed each path with. Paths it already had come without.
     using Signatures = std::map<std::string, std::set<std::string>>;
 
-    // Returns after niks3 committed all of `paths`.
-    auto pushWait(const std::vector<std::string> & paths, const Cancelled & cancelled = never) -> Signatures
+    struct Pushed
+    {
+        Signatures signatures;
+        std::map<std::string, std::string> skipped; // over its size limit, and why
+    };
+
+    // Returns after niks3 committed all of `paths` that it did not skip.
+    auto pushWait(const std::vector<std::string> & paths, const Cancelled & cancelled = never) -> Pushed
     {
         auto const pending = std::make_shared<Pending>(paths.size());
         uint64_t reqId = 0;
@@ -118,7 +124,7 @@ public:
         if (res.status != "ok") {
             throw nix::Error("niks3 push: %s", res.message);
         }
-        return std::move(res.signatures);
+        return std::move(res.pushed);
     }
 
     // Uploads the log Nix kept of `drvPath`. Returns at once: a log must not
@@ -158,7 +164,7 @@ private:
         {
             std::string status = "ok";
             std::string message;
-            Signatures signatures;
+            Pushed pushed;
         };
 
         // `log` names the derivation of a build log, which nobody waits for.
@@ -175,6 +181,7 @@ private:
             std::string message;
             std::string path;
             std::set<std::string> signatures;
+            std::string skipped;
         };
 
         auto ack(Ack msg) -> bool
@@ -183,8 +190,10 @@ private:
             if (msg.status != "ok") {
                 inner->res.status = std::move(msg.status);
                 inner->res.message = std::move(msg.message);
+            } else if (!msg.skipped.empty()) {
+                inner->res.pushed.skipped[msg.path] = msg.skipped + ": " + msg.message;
             } else if (!msg.signatures.empty()) {
-                inner->res.signatures[msg.path] = std::move(msg.signatures);
+                inner->res.pushed.signatures[msg.path] = std::move(msg.signatures);
             }
             if (inner->left > 0) {
                 inner->left--;
@@ -345,7 +354,8 @@ private:
                         {.status = ack.value("status", "error"),
                          .message = ack.value("message", ""),
                          .path = ack.value("path", ""),
-                         .signatures = ack.value("signatures", std::set<std::string>{})})) {
+                         .signatures = ack.value("signatures", std::set<std::string>{}),
+                         .skipped = ack.value("skipped", "")})) {
                     found->second->report();
                     lck->waiting.erase(found);
                 }

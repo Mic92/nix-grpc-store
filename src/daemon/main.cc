@@ -145,16 +145,16 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
     };
 
     // Publishing makes our paths everyone's. Without it the client may not rely on them.
-    // Returns the paths the cache took from us.
+    // Returns what the cache took from us.
     auto publish(
         nix::Store & localStore,
         const std::vector<std::string> & paths,
         const nixgrpc::Cancelled & cancelled,
-        bool verify = false) -> nixgrpc::PushProcess::Signatures
+        bool verify = false) -> nixgrpc::PushProcess::Pushed
     {
-        nixgrpc::PushProcess::Signatures signed_;
+        nixgrpc::PushProcess::Pushed pushed;
         try {
-            signed_ = coord.cache.publish(paths, cancelled, verify);
+            pushed = coord.cache.publish(paths, cancelled, verify);
         } catch (nixgrpc::CancelledWait &) {
             throw;
         } catch (nix::Error & err) {
@@ -163,10 +163,10 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
         // Built here the paths are only "ultimate", a client checking
         // signatures would refuse them. Outside the catch: a local nix-daemon
         // hiccup must stay retryable.
-        for (const auto & [path, sigs] : signed_) {
+        for (const auto & [path, sigs] : pushed.signatures) {
             nixcompat::addSignatures(localStore, localStore.parseStorePath(path), sigs);
         }
-        return signed_;
+        return pushed;
     }
 
     // Returns why the cache could not take a build's outputs.
@@ -179,7 +179,13 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
     {
         nixgrpc::PushProcess::Signatures taken;
         try {
-            taken = publish(localStore, built, cancelled, verify);
+            auto pushed = publish(localStore, built, cancelled, verify);
+            for (const auto & [path, why] : pushed.skipped) {
+                if (!coord.cache.offered(localStore, localStore.parseStorePath(path))) {
+                    throw Unavailable("publish failed: %s", why);
+                }
+            }
+            taken = std::move(pushed.signatures);
         } catch (Unavailable & err) {
             // niks3 push already retried, and another worker would upload
             // to the same cache: fail instead of rebuilding elsewhere.
