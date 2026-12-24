@@ -843,13 +843,13 @@ fn low_disk_drains_a_worker_and_builds_go_to_the_other() {
             "fallocate",
             "-l",
             &(avail - 100 * 1024 * 1024).to_string(),
-            "/nix/.rw-store/fill",
+            FILL,
         ],
     );
     wait_journal_above(WORKER1, UNIT, down, down0, 30);
     let top = build(&envoy(), "drain", &[]);
     assert_eq!(holders(&top), [WORKER2]);
-    succeed(WORKER1, &["rm", "/nix/.rw-store/fill"]);
+    succeed(WORKER1, &["rm", FILL]);
     wait_journal_above(WORKER1, UNIT, up, up0, 30);
     // The scheduler hears of it a moment after the worker logs it.
     retry(30, "the scheduler counts the worker's slots again", || slots() == slots0);
