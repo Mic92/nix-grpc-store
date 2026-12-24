@@ -150,13 +150,15 @@ let
     };
   };
 
+  # A standby that just took over should get traffic within a second.
+  probeDown = "1s";
+
   healthCheck = service: {
     timeout = "2s";
     interval = cfg.healthCheckInterval;
     no_traffic_interval = cfg.healthCheckInterval;
-    # A standby that just took over should get traffic within a second.
-    unhealthy_interval = "1s";
-    unhealthy_edge_interval = "1s";
+    unhealthy_interval = probeDown;
+    unhealthy_edge_interval = probeDown;
     unhealthy_threshold = 2;
     healthy_threshold = 1;
     grpc_health_check = lib.optionalAttrs (service != "") { service_name = service; };
@@ -203,7 +205,20 @@ let
           api_config_source = {
             api_type = "GRPC";
             transport_api_version = "V3";
-            grpc_services = [ { envoy_grpc.cluster_name = "sched"; } ];
+            grpc_services = [
+              {
+                envoy_grpc = {
+                  cluster_name = "sched";
+                  # While no scheduler serves, Envoy waits up to 30 s between
+                  # tries to open the stream again. A takeover reaches Envoy
+                  # by a probe of `sched`, so trying once a probe is enough.
+                  retry_policy.retry_back_off = {
+                    base_interval = "0.5s"; # Envoy's own
+                    max_interval = probeDown;
+                  };
+                };
+              }
+            ];
           };
         };
       };

@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <grpcpp/support/status.h>
 
@@ -78,28 +79,55 @@ inline auto streamBroken(const grpc::Status & status) -> bool
     return !credentialsFailed(status) && status.error_message().contains("Stream removed");
 }
 
-// The pauses of one retry loop, under a deadline.
+// The pauses of one retry loop, under a budget counted from its first
+// failure: a call cut off late still gets the whole budget.
 class Backoff
 {
 public:
 
-    explicit Backoff(std::chrono::milliseconds budget)
-        : deadline(std::chrono::steady_clock::now() + budget)
+    explicit Backoff(std::function<std::chrono::milliseconds()> budget)
+        : budget(std::move(budget))
     {
     }
 
     // Whether one more pause still ends before the deadline.
-    [[nodiscard]] auto exhausted() const -> bool
+    [[nodiscard]] auto exhausted() -> bool
     {
-        return std::chrono::steady_clock::now() + retryPause(retry) > deadline;
+        auto const now = std::chrono::steady_clock::now();
+        if (!deadline) {
+            deadline = now + budget();
+        }
+        return now + retryPause(retry) > *deadline;
     }
 
     // The pause to sleep now.
     [[nodiscard]] auto next() -> std::chrono::milliseconds { return retryPause(retry++); }
 
+    // A call the server took and lost, `span` long. The longest one once the
+    // deadline is set does not count, it moves the deadline. The others and
+    // the pauses count, so a cut that repeats costs one attempt more.
+    void exclude(std::chrono::steady_clock::duration span)
+    {
+        if (deadline && span > excluded) {
+            *deadline += span - excluded;
+            excluded = span;
+        }
+    }
+
+    // An attempt made progress: the server was reachable, so the next
+    // failure starts the budget anew.
+    void renew()
+    {
+        deadline.reset();
+        retry = 1;
+        excluded = {};
+    }
+
 private:
-    std::chrono::steady_clock::time_point deadline;
+    std::function<std::chrono::milliseconds()> budget;
+    std::optional<std::chrono::steady_clock::time_point> deadline;
     unsigned retry = 1;
+    std::chrono::steady_clock::duration excluded{};
 };
 
 struct RetryPolicy
@@ -109,7 +137,7 @@ struct RetryPolicy
     // Asked per call: the store allows more once the server has answered.
     std::function<std::chrono::milliseconds()> budget = [] -> std::chrono::milliseconds { return {}; };
 
-    [[nodiscard]] auto shouldRetry(const grpc::Status & status, const Backoff & backoff) const -> bool
+    [[nodiscard]] auto shouldRetry(const grpc::Status & status, Backoff & backoff) const -> bool
     {
         return !status.ok() && retryable && retryable(status) && !backoff.exhausted();
     }
