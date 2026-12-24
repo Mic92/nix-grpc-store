@@ -150,11 +150,27 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
         nix::Store & localStore,
         const std::vector<std::string> & paths,
         const nixgrpc::Cancelled & cancelled,
-        bool verify = false) -> nixgrpc::PushProcess::Signatures
+        bool verify) -> nixgrpc::PushProcess::Signatures
     {
-        nixgrpc::PushProcess::Signatures signed_;
+        auto pushed = push(localStore, paths, cancelled, verify);
+        for (const auto & [path, why] : pushed.skipped) {
+            if (!coord.cache.offered(localStore, localStore.parseStorePath(path), verify)) {
+                throw Unavailable("publish failed: %s", why);
+            }
+        }
+        return std::move(pushed.signatures);
+    }
+
+    // For inputs: one that niks3 skips still serves a build on this node.
+    auto push(
+        nix::Store & localStore,
+        const std::vector<std::string> & paths,
+        const nixgrpc::Cancelled & cancelled,
+        bool verify = false) -> nixgrpc::PushProcess::Pushed
+    {
+        nixgrpc::PushProcess::Pushed pushed;
         try {
-            signed_ = coord.cache.publish(paths, cancelled, verify);
+            pushed = coord.cache.publish(paths, cancelled, verify);
         } catch (nixgrpc::CancelledWait &) {
             throw;
         } catch (nix::Error & err) {
@@ -163,10 +179,10 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
         // Built here the paths are only "ultimate", a client checking
         // signatures would refuse them. Outside the catch: a local nix-daemon
         // hiccup must stay retryable.
-        for (const auto & [path, sigs] : signed_) {
+        for (const auto & [path, sigs] : pushed.signatures) {
             nixcompat::addSignatures(localStore, localStore.parseStorePath(path), sigs);
         }
-        return signed_;
+        return pushed;
     }
 
     // Returns why the cache could not take a build's outputs.
@@ -193,10 +209,34 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
             // reproducible: nodes answer as one store, so this one has to
             // hold the published copy too.
             if (coord.cache.hasRemote() && !taken.contains(path)) {
-                adoptPublished(localStore, storePath);
+                if (!localStore.queryPathInfo(storePath)->isContentAddressed(localStore)) {
+                    adoptPublished(localStore, storePath);
+                } else if (!verify) {
+                    // Already the published copy, and a repair would take it away
+                    // from the builds that read it now. But the cache can list it
+                    // without its NAR, and no Want reports that for a floating path.
+                    if (auto why = publishIfLost(localStore, path, cancelled)) {
+                        return why;
+                    }
+                }
             }
             outputs.emplace_back(path, localStore.queryPathInfo(storePath)->narSize);
         }
+        return std::nullopt;
+    }
+
+    // `path` is content-addressed, and the cache lists it.
+    auto publishIfLost(nix::Store & localStore, const std::string & path, const nixgrpc::Cancelled & cancelled)
+        -> std::optional<std::string>
+    {
+        try {
+            publish(localStore, {path}, cancelled, true);
+        } catch (Unavailable & err) {
+            metrics.event("publish_failed");
+            return err.what();
+        }
+        metrics.event("published_copy_checked");
+        nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "published_copy_checked"}, {"path", path}});
         return std::nullopt;
     }
 
@@ -416,7 +456,7 @@ public:
                 }
                 // and what only we have must become so before the client relies on it.
                 phase.next("publish");
-                publish(*localStore, valid, [&] -> bool { return context->IsCancelled(); });
+                push(*localStore, valid, [&] -> bool { return context->IsCancelled(); });
             }
             return grpc::Status::OK;
         });
@@ -534,7 +574,7 @@ public:
                     return localStore->parseStorePath(path);
                 }) | std::ranges::to<std::vector>());
             phase.next("publish");
-            publish(*localStore, imported, cancelled);
+            push(*localStore, imported, cancelled);
             phase.done();
             rpc.done({{"paths", std::to_string(stats.paths)}, {"nar_bytes_in", std::to_string(stats.narBytes)}});
             metrics.countNarBytes("in", rpc.caller.name, stats.narBytes);
@@ -808,10 +848,13 @@ public:
         return grpc::Status::OK;
     }
 
-    static auto missingFeature(nix::Store & store, const nix::BasicDerivation & drv) -> std::optional<std::string>
+    // Of those the builder offers the scheduler.
+    static auto missingFeature(
+        nix::Store & store, const nix::BasicDerivation & drv, const std::vector<std::string> & offered)
+        -> std::optional<std::string>
     {
         for (const auto & feature : nixcompat::requiredSystemFeatures(store, drv)) {
-            if (!nix::settings.systemFeatures.get().contains(feature)) {
+            if (!std::ranges::contains(offered, feature)) {
                 return feature;
             }
         }
@@ -837,7 +880,71 @@ public:
         nixgrpc::BuildEventSink log;
         bool cacheLost = false;   // it builds again because the cache lost the NAR
         std::string missingInput; // out: the input that could not be fetched
+        std::function<void(const std::vector<nix::StorePath> &)> hold; // holds paths for its session
     };
+
+    // The paths among `built` that only the build result names.
+    static auto floatingOf(const std::map<std::string, nix::StorePath> & outPaths, std::vector<nix::StorePath> built)
+        -> std::vector<nix::StorePath>
+    {
+        std::erase_if(built, [&](const nix::StorePath & path) -> bool {
+            return std::ranges::contains(outPaths | std::views::values, path);
+        });
+        return built;
+    }
+
+    // A floating content-addressed output the GC took before we held it.
+    static auto collected(const nix::Store & store, const nix::StorePath & path, std::string_view before) -> grpc::Status
+    {
+        return {
+            grpc::StatusCode::UNAVAILABLE,
+            "output " + store.printStorePath(path) + " was garbage-collected before it was " + std::string(before)};
+    }
+
+    // nix-daemon does not root a floating content-addressed output, which has
+    // no path before the build. Rooted on `roots` once built, one still valid
+    // stays so until publish is done, and is held for the client's session
+    // before that root goes.
+    static auto rootFloating(
+        const Caller & caller, nix::Store & localStore, const std::vector<nix::StorePath> & floating, nix::Store & roots)
+        -> grpc::Status
+    {
+        for (const auto & path : floating) {
+            roots.addTempRoot(path);
+            if (!localStore.isValidPath(path)) {
+                return collected(localStore, path, "rooted");
+            }
+        }
+        if (!floating.empty()) {
+            caller.hold(floating);
+        }
+        return grpc::Status::OK;
+    }
+
+    // An attached caller learns floating outputs only once the owner is done,
+    // when only the owner's session holds them. Without a cache its client
+    // fetches them from here: hold them for its session, then check them. The
+    // build was reported done, so one the GC took only makes the client ask
+    // the scheduler again.
+    auto holdAttached(
+        const Caller & caller, nix::Store & localStore, const std::map<std::string, nix::StorePath> & outPaths,
+        const nix::remote::BuildDerivationDone & done) const -> grpc::Status
+    {
+        std::vector<nix::StorePath> built;
+        for (const auto & output : done.outputs()) {
+            built.emplace_back(output.path());
+        }
+        auto const floating = floatingOf(outPaths, std::move(built));
+        if (!floating.empty()) {
+            caller.hold(floating);
+        }
+        for (const auto & path : floating) {
+            if (!coord.cache.hasRemote() && !localStore.isValidPath(path)) {
+                return collected(localStore, path, "held");
+            }
+        }
+        return grpc::Status::OK;
+    }
 
     // Second caller for a drv that already builds here: wait for its result.
     static auto attach(const Caller & caller, nixgrpc::Expected::Shared & shared) -> std::optional<std::string>
@@ -942,10 +1049,14 @@ public:
         }
         auto & builder = *coord.builder;
         auto const outPaths = staticOutputs(localStore, drv);
-        if (outPaths.size() != drv.outputs.size()) {
-            return {grpc::StatusCode::UNIMPLEMENTED, "builds need statically known output paths"};
+        auto const type = nixcompat::drvType(drv);
+        // A floating content-addressed output's path comes with the result.
+        if (outPaths.size() != drv.outputs.size() && (!type.isCA() || type.isImpure())) {
+            return {
+                grpc::StatusCode::UNIMPLEMENTED,
+                "builds need statically known or floating content-addressed output paths"};
         }
-        if (auto feature = missingFeature(localStore, drv)) {
+        if (auto feature = missingFeature(localStore, drv, builder.features())) {
             return {grpc::StatusCode::FAILED_PRECONDITION, "lacks system feature '" + *feature + "'"};
         }
         auto const drvName = std::string(drvPath.to_string());
@@ -970,7 +1081,8 @@ public:
         }
         std::array<uint64_t, 3> const settings{static_cast<uint64_t>(mode), limits.buildTimeout, limits.maxSilentTime};
         if (adm->attach) {
-            return attached(caller, *adm->shared, settings, done);
+            auto const status = attached(caller, *adm->shared, settings, done);
+            return status.ok() ? holdAttached(caller, localStore, outPaths, done) : status;
         }
 
         // From here on we own the Expect and must report Done exactly once.
@@ -1081,9 +1193,18 @@ public:
             coord.cache.publishLog(localStore.printStorePath(drvPath));
         }
         if (nixcompat::succeeded(res)) {
+            std::vector<nix::StorePath> paths;
+            nixcompat::forBuiltOutputs(res, [&](const nix::StorePath & path) -> void { paths.push_back(path); });
+            auto const floating = floatingOf(outPaths, std::move(paths));
+            if (auto status = rootFloating(caller, localStore, floating, *roots); !status.ok()) {
+                return status;
+            }
             std::vector<std::string> built;
-            built.reserve(outPaths.size());
+            built.reserve(outPaths.size() + floating.size());
             for (const auto & [name, path] : outPaths) {
+                built.push_back(localStore.printStorePath(path));
+            }
+            for (const auto & path : floating) {
                 built.push_back(localStore.printStorePath(path));
             }
             phase.next("publish");
@@ -1097,7 +1218,7 @@ public:
                 outcome = nix::remote::Done::BUILT;
             }
             phase.done();
-        } else if (nixcompat::failureStatus(res) == nixcompat::FailureStatus::TransientFailure && nixcompat::isSandboxed(drv)) {
+        } else if (nixcompat::failureStatus(res) == nixcompat::FailureStatus::TransientFailure && nixcompat::drvType(drv).isSandboxed()) {
             // ENOSPC and the like: not the build's fault, let the scheduler place it again.
             // Nix reports every failed fixed-output build as transient too, which is the build's result.
             return {grpc::StatusCode::UNAVAILABLE, nixcompat::buildFailureMsg(res).value_or("transient failure")};
@@ -1146,6 +1267,7 @@ public:
                 .gone = [context] -> bool { return context->IsCancelled(); },
                 .log = sendLogLine,
                 .cacheLost = context->client_metadata().contains("x-nix-cache-lost"),
+                .hold = [&](const std::vector<nix::StorePath> & paths) -> void { holdForSession(rpc, paths); },
             };
             if (auto const status =
                     build(caller, *localStore, drvPath, drv, request->assign_id(), mode, limits, inputs, *chunk.mutable_done());
@@ -1414,7 +1536,7 @@ try {
         NIX_GRPC_VERSION,
         options.workerName,
         nix::settings.thisSystem.get(),
-        nix::concatStringsSep(",", nix::settings.systemFeatures.get()));
+        nix::concatStringsSep(",", nix::StoreConfig::getDefaultSystemFeatures()));
     nixgrpc::IdleTracker idle;
     if (options.storeUri.empty()) {
         options.storeUri = "unix://" + options.socketPath;
