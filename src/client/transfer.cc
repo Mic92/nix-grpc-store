@@ -249,7 +249,7 @@ void GrpcStore::addMultipleToStoreRouted(
       paths.emplace_back(pathInfo, ReplayableNar(std::move(pathSource), spool, pathInfo.narSize));
     }
     // A builder that took the paths can be cut off before they reach the
-    // cache, which may take minutes: the first such cut is not counted.
+    // cache, which may take minutes: the longest such cut is not counted.
     bool taken = false;
     retryingTaken("AddMultipleToStore", [&](bool & accepted, bool & answered) -> grpc::Status {
       // A builder that took an earlier attempt may have imported and

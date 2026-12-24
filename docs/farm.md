@@ -57,7 +57,7 @@ The balancer (envoy) routes these requests. Scheduler traffic goes to
 the active scheduler. Each build goes to the builder the scheduler
 picked for it. Everything else (uploads, queries, downloads) is spread
 over the builders of the right system. When an upload that a builder
-accepted is cut off, the first retry that is itself cut off does not
+accepted is cut off, the longest retry that is itself cut off does not
 count against the client's `restart-grace`.
 
 When clients ask for more builds than the builders have slots, the

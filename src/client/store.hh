@@ -335,7 +335,7 @@ public:
 
     // `attempt` sets `accepted` if the server took the call and `answered`
     // if its handler returned the status (build-answer.hh). A call taken and
-    // not answered was cut under the server: it is retried, and the first
+    // not answered was cut under the server: it is retried, and the longest
     // such after the first failure does not count (Backoff::exclude).
     template<typename F>
     void retryingTaken(const char * what, const F & attempt) {
