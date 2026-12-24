@@ -2,9 +2,15 @@
 // One worker-protocol connection to the local nix-daemon for a build, with the
 // stderr stream relayed to the gRPC client.
 
+#include <algorithm>
 #include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -64,6 +70,20 @@ struct Backends
     {
         uint64_t buildTimeout = 0;
         uint64_t maxSilentTime = 0;
+        // Who the build is for (the caller's session, NixRemoteService's
+        // clientOf): Nix's `build-client`, which an external builder reads
+        // as build.json's `client`.
+        std::string client;
+
+        // The settings SetOptions overrides by name.
+        [[nodiscard]] auto overrides() const -> std::map<std::string, std::string>
+        {
+            std::map<std::string, std::string> out{{"builders", ""}, {"timeout", std::to_string(buildTimeout)}};
+            if (!client.empty()) {
+                out.insert_or_assign("build-client", client);
+            }
+            return out;
+        }
     };
 
     [[nodiscard]] auto storedBuild(
@@ -71,9 +91,24 @@ struct Backends
         nix::Store & localStore,
         const nix::StorePath & drvPath,
         nix::BuildMode mode,
-        Limits limits,
+        const Limits & limits,
         const BuildEventSink & sendLogLine) const -> nix::BuildResult;
 };
+
+// Who a build is for, as Nix's `build-client`: the caller's session
+// (x-nix-session, 32 lowercase hex digits as the plugin makes it), under
+// the caller's authenticated name where it has one. Any other session names
+// no client, so that a caller cannot pass for another name, an
+// authenticated one, or one of another kind (Tribuchet's boot/pid/start).
+[[nodiscard]] inline auto buildClient(std::optional<std::string_view> name, std::string_view session) -> std::string
+{
+    constexpr size_t sessionLength = 32;
+    auto const lowerHex = [](char chr) -> bool { return (chr >= '0' && chr <= '9') || (chr >= 'a' && chr <= 'f'); };
+    if (session.size() != sessionLength || !std::ranges::all_of(session, lowerHex)) {
+        return {};
+    }
+    return name ? std::string(*name) + "/" + std::string(session) : std::string(session);
+}
 
 template<typename Chunk>
 auto toChunk(BuildEvent event) -> Chunk
