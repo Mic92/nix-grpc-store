@@ -155,14 +155,15 @@ let
     mk' top "farm-top" [ a b ]
   '';
   depExpr = pkgs.writeText "dep.nix" ''
-    { tag, salt ? "", inputPath ? null, features ? [ ], jobFeatures ? features }:
+    { tag, salt ? "", inputPath ? null, features ? [ ], jobFeatures ? features, hold ? false }:
     rec {
       input = if inputPath != null then builtins.storePath inputPath else derivation {
         name = "local-input-''${tag}";
         system = builtins.currentSystem;
         requiredSystemFeatures = features;
         builder = "/bin/sh";
-        args = [ "-c" "echo ''${tag} > $out" ];
+        # With hold, waits like slowExpr until a test pkills the inner sh.
+        args = [ "-c" "''${if hold then "${holdUntilKilled}; " else ""}echo ''${tag} > $out" ];
       };
       referrer = derivation {
         name = "refers-to-input-''${tag}";
@@ -188,16 +189,19 @@ let
       args = [ "-c" "echo BOOM-''${tag} >&2; exit 1" ];
     }
   '';
+  # A builder's inner sh that runs until a test pkills it, which lets the
+  # build succeed: a read of a pipe it also holds open for writing, which
+  # never ends nor spins.
+  holdUntilKilled = "/bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' slow-holding";
   slowExpr = pkgs.writeText "slow.nix" ''
     { tag, unique ? false }:
     derivation {
       name = "slow-''${tag}";
       system = builtins.currentSystem;
       builder = "/bin/sh";
-      # Inner sh so a test can pkill it to let the build succeed early.
       args = [
         "-c"
-        "/bin/sh -c 'read -t 90 x < /dev/zero'; ''${
+        "${holdUntilKilled}; ''${
           if unique then "read tag < /proc/sys/kernel/random/uuid" else "tag=''${tag}"
         }; echo $tag > $out"
       ];
