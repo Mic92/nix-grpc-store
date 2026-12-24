@@ -133,6 +133,8 @@ let
         };
       };
       nix.settings.extra-substituters = [ "${offerUrl}?want-mass-query=true" ];
+      # A test resets one NAR download of a worker's nix-daemon (root).
+      environment.systemPackages = [ pkgs.iptables ];
       programs.nix-grpc-store.enable = true;
       networking.firewall.allowedTCPPorts = [ 50051 ];
       testCerts.neededBy = [ "nix-grpc-daemon.service" ];
@@ -155,14 +157,15 @@ let
     mk' top "farm-top" [ a b ]
   '';
   depExpr = pkgs.writeText "dep.nix" ''
-    { tag, salt ? "", inputPath ? null, features ? [ ], jobFeatures ? features }:
+    { tag, salt ? "", inputPath ? null, features ? [ ], jobFeatures ? features, nondet ? false }:
     rec {
       input = if inputPath != null then builtins.storePath inputPath else derivation {
         name = "local-input-''${tag}";
         system = builtins.currentSystem;
         requiredSystemFeatures = features;
         builder = "/bin/sh";
-        args = [ "-c" "echo ''${tag} > $out" ];
+        # nondet: other bytes on every build, as many real builds have.
+        args = [ "-c" (if nondet then "read u < /proc/sys/kernel/random/uuid; echo ''${tag} $u > $out" else "echo ''${tag} > $out") ];
       };
       referrer = derivation {
         name = "refers-to-input-''${tag}";
@@ -189,10 +192,11 @@ let
     }
   '';
   slowExpr = pkgs.writeText "slow.nix" ''
-    { tag, unique ? false }:
+    { tag, unique ? false, features ? [ ] }:
     derivation {
       name = "slow-''${tag}";
       system = builtins.currentSystem;
+      requiredSystemFeatures = features;
       builder = "/bin/sh";
       # Inner sh so a test can pkill it to let the build succeed early.
       args = [
@@ -351,6 +355,8 @@ pkgs.testers.runNixOSTest {
         "NGS_SIGNING_PUBKEY": "${signingPublicKey}",
         "NGS_NIKS3_URL": "${niks3Url}",
         "NGS_NIKS3_PUSH": "${lib.getExe niks3Pkgs.niks3} push --server-url ${niks3Url} --auth-token-path ${tokenFile}",
+        # Drops every closure no pin holds, with no grace period: the cache's own collection, now.
+        "NGS_NIKS3_GC": "${lib.getExe niks3Pkgs.niks3} gc --server-url ${niks3Url} --auth-token-path ${tokenFile} --older-than 0s --force",
         "NGS_OFFER_URL": "${offerUrl}",
         "NGS_JOB_EXPR": "${jobExpr}",
         "NGS_DEP_EXPR": "${depExpr}",
@@ -373,5 +379,9 @@ pkgs.testers.runNixOSTest {
 
     with subtest("scheduler and lifecycle"):
         run_e2e(nodes, env, "farm::serial::", "--test-threads=1")
+
+    # Last: the collection empties the cache the tests above use.
+    with subtest("the cache's own collection"):
+        run_e2e(nodes, env, "farm::collection::", "--test-threads=1")
   '';
 }
