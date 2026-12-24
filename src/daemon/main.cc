@@ -811,6 +811,25 @@ public:
         }
     }
 
+    // The drv here, fetched if need be. NOT_FOUND makes the client upload it.
+    auto ensureDrv(nix::Store & localStore, const nix::StorePath & drvPath, uint64_t assignId) const -> grpc::Status
+    {
+        if (localStore.isValidPath(drvPath)) {
+            return grpc::Status::OK;
+        }
+        try {
+            nixcompat::ensurePath(localStore, drvPath);
+        } catch (nix::Error & err) {
+            if (!noRoomFor(localStore, drvPath, err)) {
+                return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
+            }
+            // The upload NOT_FOUND asks for would find no room either.
+            giveBackForDisk(drvPath, assignId);
+            return noSpace(err.what());
+        }
+        return grpc::Status::OK;
+    }
+
     static auto parseTargets(nix::Store & store, const auto & strings) -> std::vector<nix::DerivedPath>
     {
         std::vector<nix::DerivedPath> targets;
@@ -1008,17 +1027,8 @@ public:
             metrics.event("unexpected_build");
             return {grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here: " + drvName};
         }
-        if (!localStore.isValidPath(drvPath)) {
-            try {
-                nixcompat::ensurePath(localStore, drvPath);
-            } catch (nix::Error & err) {
-                if (!noRoomFor(localStore, drvPath, err)) {
-                    return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
-                }
-                // The upload NOT_FOUND asks for would find no room either.
-                giveBackForDisk(drvPath, assignId);
-                return noSpace(err.what());
-            }
+        if (auto status = ensureDrv(localStore, drvPath, assignId); !status.ok()) {
+            return status;
         }
         auto adm = builder.admit(drvName);
         if (!adm) {
