@@ -1404,8 +1404,8 @@ try {
     if (options.sandbox) {
         nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty()));
     }
-    // How long Shutdown() waits for handlers stuck in nix, and a crash for
-    // the stderr writer.
+    // How long Shutdown() waits for handlers stuck in nix, and a crash or a
+    // forced exit for a stderr that takes no line.
     static constexpr std::chrono::seconds shutdownGrace{5};
     // Not before the sandbox, which refuses to apply once a second thread runs.
     nixgrpc::startStderrWriter(shutdownGrace);
@@ -1530,8 +1530,8 @@ try {
     tunnels.reset();
     return 0;
 } catch (const std::exception & err) {
-    // After the lines logged before it. Formatting or logging could itself
-    // throw and escape main; use plain C stdio which cannot.
+    // After the lines logged before it, if stderr takes them. Formatting or
+    // logging could itself throw and escape main; use plain C stdio which cannot.
     nixgrpc::flushLog();
     static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
     static_cast<void>(std::fputs(err.what(), stderr));

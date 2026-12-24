@@ -115,52 +115,47 @@ public:
         queued.notify_one();
     }
 
-    // Returns once every line queued before it is written, however long
-    // stderr's reader holds it up.
-    void flush()
-    {
-        std::unique_lock lock(mutex);
-        drained.wait(lock, [this, target = pushed.load()] -> bool { return written >= target; });
-    }
-
     // Once. A normal exit then writes what is queued before it goes on.
-    void start(std::chrono::milliseconds crashGrace)
+    void start(std::chrono::milliseconds grace)
     {
         std::scoped_lock const lock(mutex);
         progress.create(/*nonBlocking=*/true);
-        crashGraceMs = static_cast<int>(crashGrace.count());
+        this->grace = grace;
         writer = std::thread([this] -> void { write(); });
         running = true;
         static_cast<void>(std::atexit([] -> void { get().close(); }));
     }
 
-    // From a fatal signal's handler: waits for the writer to write what was
-    // queued, but only while it writes. A crash must end the process, and
-    // stderr's reader can hold the writer up for good, as can a lock the
-    // thread that crashed holds. So the wait gives up once `crashGrace`
-    // passes with no line written, and a line written starts it anew: a
-    // reader that reads on holds the crash up for as long as it reads. What
-    // is queued then is lost. While a crash waits, the writer tells of each
-    // line it wrote on `progress`. Only lock-free atomics, poll and read,
-    // which a signal handler may use.
-    void flushOnCrash() noexcept
+    // Waits for the writer to write what was queued, but only while it
+    // writes. Whoever waits ends the process next, by a crash, by force or
+    // for a fatal error, and must; stderr's reader can hold the writer up
+    // for good, as can a lock the thread that crashed holds. So the wait
+    // gives up once `grace` passes with no line written; a line written
+    // starts it anew. What is queued then is lost. While somebody waits,
+    // the writer tells of each line it wrote on `progress`. Only lock-free
+    // atomics, poll, read and the monotonic clock, which a signal handler
+    // may use.
+    void flush() noexcept
     {
-        crashWaits = true;
+        using Clock = std::chrono::steady_clock;
+        awaited = true;
         auto const target = pushed.load();
         // NOLINTNEXTLINE(misc-include-cleaner): <poll.h> has them.
         pollfd wrote{.fd = progress.readSide.get(), .events = POLLIN, .revents = 0};
-        for (auto last = written.load(); last < target;) {
-            auto const ready = ::poll(&wrote, 1, crashGraceMs);
-            if (ready < 0 && errno != EINTR) {
+        auto last = written.load();
+        for (auto end = Clock::now() + grace; last < target;) {
+            auto const left = std::chrono::ceil<std::chrono::milliseconds>(end - Clock::now()).count();
+            if (left <= 0) {
                 return;
             }
+            // Whatever ends it, a line, the time or a signal: looked at below.
+            static_cast<void>(::poll(&wrote, 1, static_cast<int>(left)));
             for (char byte = 0; ::read(wrote.fd, &byte, 1) == 1;) {
             }
-            auto const now = written.load();
-            if (ready == 0 && now == last) {
-                return;
+            if (auto const now = written.load(); now != last) {
+                last = now;
+                end = Clock::now() + grace;
             }
-            last = now;
         }
     }
 
@@ -170,13 +165,12 @@ private:
     static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<bool>::is_always_lock_free);
     std::atomic<uint64_t> pushed = 0;
     std::atomic<uint64_t> written = 0;
-    std::atomic<bool> crashWaits = false;
-    int crashGraceMs = 0;
+    std::atomic<bool> awaited = false;
+    std::chrono::milliseconds grace{};
     nix::Pipe progress;
 
     std::mutex mutex;
     std::condition_variable queued;
-    std::condition_variable drained;
     std::deque<std::string> lines;
     bool running = false;
     bool closed = false;
@@ -219,11 +213,10 @@ private:
             put(text);
             lock.lock();
             ++written;
-            if (crashWaits) {
+            if (awaited) {
                 char const byte = 0;
                 static_cast<void>(::write(progress.writeSide.get(), &byte, 1));
             }
-            drained.notify_all();
         }
     }
 
@@ -257,8 +250,9 @@ inline void logLine(LogLevel level, std::initializer_list<LogField> fields)
     logLine(level, std::span<const LogField>(fields.begin(), fields.size()));
 }
 
-// Returns once every line logged before it is on stderr. Throws nothing: what
-// its callers do next, write a fatal error or end the process, must happen.
+// Waits for the lines logged before it to be on stderr, while they are
+// written (startStderrWriter). Throws nothing: what its callers do next, write
+// a fatal error or end the process, must happen.
 inline void flushLog() noexcept
 {
     try {
@@ -269,8 +263,8 @@ inline void flushLog() noexcept
 
 // Starts the thread that writes the lines logged from now on; until then
 // each is written by its caller. From now on a normal exit writes the lines
-// logged before it goes on, and so does one of five fatal signals, while
-// they are written: until `crashGrace` passes with no line written. The
+// logged before it goes on. flushLog() and one of five fatal signals wait for
+// them while they are written: until `grace` passes with no line written. The
 // signal then takes its previous action, which is put back: a handler is
 // called with the siginfo and context the signal came with, and the
 // default action is taken by raising the signal anew, to be delivered as
@@ -280,15 +274,15 @@ inline void flushLog() noexcept
 // it has one (ASan's), so a stack overflow still reaches a previous handler
 // that relies on it. Call it once, where a thread may start: the sandbox
 // refuses to apply once a second thread runs.
-inline void startStderrWriter(std::chrono::milliseconds crashGrace)
+inline void startStderrWriter(std::chrono::milliseconds grace)
 {
-    StderrLines::get().start(crashGrace);
+    StderrLines::get().start(grace);
     static std::array<struct sigaction, NSIG> previous{}; // NOLINT(misc-include-cleaner): <signal.h>
     for (int const sig : {SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL}) {
         struct sigaction act{};
         act.sa_flags = SA_SIGINFO | SA_ONSTACK;
         act.sa_sigaction = [](int signo, siginfo_t * info, void * context) -> void {
-            StderrLines::get().flushOnCrash();
+            StderrLines::get().flush();
             auto const & before = previous.at(static_cast<size_t>(signo));
             sigaction(signo, &before, nullptr);
             if (before.sa_handler == SIG_DFL) {

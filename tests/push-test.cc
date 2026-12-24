@@ -48,7 +48,7 @@ void aFullStderrHoldsUpNoPush()
     nix::AutoCloseFD const ours{::fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0)};
     // NOLINTEND(cppcoreguidelines-pro-type-vararg,misc-include-cleaner)
     assert(ours && ::dup2(err.writeSide.get(), STDERR_FILENO) != -1);
-    nixgrpc::startStderrWriter(std::chrono::milliseconds::zero());
+    nixgrpc::startStderrWriter(std::chrono::minutes(1));
     bool pushed = false;
     try {
         nixgrpc::PushProcess push(
