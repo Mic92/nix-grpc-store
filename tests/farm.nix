@@ -76,8 +76,13 @@ let
         common
         module
       ];
-      # The recovery test uploads a floating content-addressed derivation.
-      nix.settings.experimental-features = [ "ca-derivations" ];
+      # The recovery test uploads a floating content-addressed derivation,
+      # and farm::ca builds them. With dynamic-derivations a builder
+      # offers builder-rpc-v0.
+      nix.settings.experimental-features = [
+        "ca-derivations"
+        "dynamic-derivations"
+      ];
       # Without cache.nixos.org, which the VM cannot reach.
       nix.settings.substituters = lib.mkForce [ config.services.nix-grpc-daemon.niks3.cacheUrl ];
       services.nix-grpc-daemon = {
@@ -373,5 +378,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("scheduler and lifecycle"):
         run_e2e(nodes, env, "farm::serial::", "--test-threads=1")
+
+    with subtest("floating content-addressed derivations"):
+        run_e2e(nodes, env, "farm::ca::", "--test-threads=1")
   '';
 }
