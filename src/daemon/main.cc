@@ -329,13 +329,14 @@ public:
         nixgrpc::IdleTracker & idle,
         nixgrpc::LogLevel logLevel,
         nixgrpc::Auth & auth,
-        nixgrpc::Coordinator & coord)
+        nixgrpc::Coordinator & coord,
+        bool buildHook)
         : workerName(std::move(workerName))
         , metrics(metrics)
         , idle(idle)
         , logLevel(logLevel)
         , auth(auth)
-        , backends{.socketPath = std::move(socketPath)}
+        , backends{.socketPath = std::move(socketPath), .buildHook = buildHook}
         , coord(coord)
         , local(std::move(storeUri))
     {
@@ -1443,7 +1444,15 @@ try {
          {"niks3", options.niks3.url},
          {"max_jobs", std::to_string(options.maxJobs)}});
     NixRemoteService service(
-        options.socketPath, options.storeUri, options.workerName, metrics, idle, options.logLevel, auth, coord);
+        options.socketPath,
+        options.storeUri,
+        options.workerName,
+        metrics,
+        idle,
+        options.logLevel,
+        auth,
+        coord,
+        options.buildHook);
 
     grpc::EnableDefaultHealthCheckService(true);
     grpc::ServerBuilder builder;
