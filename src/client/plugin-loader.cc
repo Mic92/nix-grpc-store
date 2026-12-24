@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <string>
+#include <system_error>
 
 namespace {
 
@@ -74,11 +75,21 @@ extern "C" void nix_plugin_entry() {
     return;
   }
 
+  // Opened by its resolved path, which no profile switch can change: the
+  // plugin loads its gRPC client from beside the file dladdr() names for it,
+  // so both come from one output.
+  std::error_code error;
+  const auto resolved = std::filesystem::canonical(plugin, error);
+  if (error) {
+    warn("could not load '" + plugin.string() + "': " + error.message());
+    return;
+  }
+
   // Leaked on purpose: the plugin stays registered for the process lifetime.
-  void *handle = dlopen(plugin.c_str(), RTLD_NOW | RTLD_LOCAL);
+  void *handle = dlopen(resolved.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (handle == nullptr) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): plugins are loaded before Nix spawns threads
-    warn("could not load '" + plugin.string() + "': " + dlerror());
+    warn("could not load '" + resolved.string() + "': " + dlerror());
     return;
   }
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): dlsym returns void*
