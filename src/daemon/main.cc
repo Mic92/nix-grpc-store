@@ -1386,6 +1386,16 @@ void startTunnels(
     builder.onAvailability([&tunnels](bool takes) -> void { tunnels->setTakesWork(takes); });
 }
 
+// nix colours its messages; the journal wants plain text.
+void putPlain(const char * what) noexcept
+{
+    try {
+        static_cast<void>(std::fputs(nix::filterANSIEscapes(what, true).c_str(), stderr));
+    } catch (...) {
+        static_cast<void>(std::fputs(what, stderr));
+    }
+}
+
 } // namespace
 
 auto main(int argc, char ** argv) -> int
@@ -1537,12 +1547,7 @@ try {
     // Formatting or logging could itself throw and escape main; use plain
     // C stdio which cannot.
     static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
-    try {
-        // nix colours its messages; the journal wants plain text.
-        static_cast<void>(std::fputs(nix::filterANSIEscapes(err.what(), true).c_str(), stderr));
-    } catch (...) {
-        static_cast<void>(std::fputs(err.what(), stderr));
-    }
+    putPlain(err.what());
     static_cast<void>(std::fputc('\n', stderr));
     return 1;
 }
