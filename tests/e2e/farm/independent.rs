@@ -168,7 +168,7 @@ fn a_derivation_the_farm_has_not_seen_is_announced_as_a_build() {
         "nix", "build", "--dry-run", "--store", &envoy(), "--eval-store", "auto", "-f", &expr("JOB"), "--argstr",
         "tag", "announced",
     ];
-    let out = run_t(CLIENT, &argv, 60).combined();
+    let out = run(CLIENT, &argv).combined();
     assert!(out.contains("will be built") && !out.contains("don't know how to build"), "{out}");
 }
 
@@ -178,12 +178,11 @@ fn the_log_of_a_failed_build_reaches_the_cache() {
     let build = ["--store", &envoy(), "--eval-store", "auto", "-f", &expr("FAIL"), "--argstr", "tag", "logged"];
     let mut argv = vec!["nix", "build", "--no-link"];
     argv.extend(build);
-    let out = run_t(CLIENT, &argv, 120);
-    assert!(out.code != 0, "{}", out.combined());
+    fail(CLIENT, &argv);
     let drv = succeed(CLIENT, &["nix", "eval", "--raw", "-f", &expr("FAIL"), "--argstr", "tag", "logged", "drvPath"]);
     let cache = env("NGS_NIKS3_URL");
-    retry(60, "the log is in the cache", || {
-        run_t(CLIENT, &["nix", "log", "--store", &cache, &drv], 30).combined().contains("BOOM-logged")
+    retry(&[], "the log is in the cache", || {
+        run(CLIENT, &["nix", "log", "--store", &cache, &drv]).combined().contains("BOOM-logged")
     });
 }
 
@@ -228,10 +227,9 @@ fn an_output_a_substituter_offers_unsigned_is_built() {
             w.0
         );
     }
-    let said = run_t(
+    let said = run(
         CLIENT,
         &["nix-store", "--store", &envoy(), "--check-validity", out],
-        120,
     );
     eprintln!(
         "before the build, the farm answered {out} (exit {}): {}",
@@ -266,7 +264,7 @@ fn an_output_a_substituter_offers_unsigned_is_built() {
     let wanted = wants().saturating_sub(before);
     assert!(wanted >= 1, "no build was sent for {out}");
     // The builders cannot fetch an unsigned path, so the build must have made it.
-    let got = run_t(CLIENT, &["nix", "path-info", "--store", &envoy(), out], 120);
+    let got = run(CLIENT, &["nix", "path-info", "--store", &envoy(), out]);
     assert_eq!(
         got.code,
         0,
