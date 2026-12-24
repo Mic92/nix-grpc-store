@@ -1532,10 +1532,7 @@ try {
 } catch (const std::exception & err) {
     // After the lines logged before it. Formatting or logging could itself
     // throw and escape main; use plain C stdio which cannot.
-    try {
-        nixgrpc::flushLog();
-    } catch (...) { // NOLINT(bugprone-empty-catch): the error is written all the same
-    }
+    nixgrpc::flushLog();
     static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
     static_cast<void>(std::fputs(err.what(), stderr));
     static_cast<void>(std::fputc('\n', stderr));

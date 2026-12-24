@@ -257,10 +257,14 @@ inline void logLine(LogLevel level, std::initializer_list<LogField> fields)
     logLine(level, std::span<const LogField>(fields.begin(), fields.size()));
 }
 
-// Returns once every line logged before it is on stderr.
-inline void flushLog()
+// Returns once every line logged before it is on stderr. Throws nothing: what
+// its callers do next, write a fatal error or end the process, must happen.
+inline void flushLog() noexcept
 {
-    StderrLines::get().flush();
+    try {
+        StderrLines::get().flush();
+    } catch (...) { // NOLINT(bugprone-empty-catch): not waited for, lines may be lost
+    }
 }
 
 // Starts the thread that writes the lines logged from now on; until then
