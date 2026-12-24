@@ -20,9 +20,6 @@
 #include <nix/util/logging.hh>
 #include <nix/util/ref.hh>
 
-// Defined below; its address identifies the file this code is mapped from.
-extern "C" void nix_plugin_entry();
-
 namespace nix {
 
 namespace {
@@ -57,8 +54,9 @@ void locateGrpcClient() {
   // The name may have been switched to another build since it was opened
   // (a profile): only the file this code is mapped from may name the client.
   void * const mapped = dlopen(self.c_str(), RTLD_LAZY | RTLD_NOLOAD);
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): dlsym returns void*
-  bool const ours = mapped != nullptr && dlsym(mapped, "nix_plugin_entry") == reinterpret_cast<void *>(&::nix_plugin_entry);
+  Dl_info named{};
+  bool const ours = mapped != nullptr && dladdr(dlsym(mapped, "nix_plugin_entry"), &named) != 0 &&
+                    named.dli_fbase == info.dli_fbase;
   if (mapped != nullptr) {
     dlclose(mapped);
   }
