@@ -914,13 +914,12 @@ public:
         bool ended = false;
         while (!lingering.empty() && lingering.begin()->first <= nowMs) {
             auto const drv = lingering.begin()->second;
-            lingering.erase(lingering.begin());
             auto & slot = entries.at(drv);
             ended = true;
             if (!slot) {
+                lingering.erase(lingering.begin());
                 continue; // retire() takes it out first
             }
-            slot->keptUntilMs = 0; // not in `lingering` any more
             // Only used once nothing is left: then the last of them kept it.
             auto const last = std::ranges::max_element(slot->kept, {}, &Kept::untilMs);
             bool const holdLast = last != slot->kept.end() && last->hold;
@@ -1353,6 +1352,7 @@ private:
     {
         WaitQueue queue;
         FreeIndex free; // a worker sits in each of its systems' index with the same count
+        size_t kept = 0; // its drvs in `lingering`
     };
     std::unordered_map<std::string, SystemState> systems;
     std::unordered_map<ClientId, std::vector<DrvId>> follows;
@@ -1496,16 +1496,18 @@ private:
         rekey(drv, ent);
     }
 
-    // `kept` changed: its key in `lingering` follows.
+    // `kept` changed: its key in `lingering` follows, and its system's count.
     void rekey(DrvId drv, Entry & ent)
     {
-        lingering.erase({ent.keptUntilMs, drv});
+        auto & count = sys(ent.system).kept;
+        count -= lingering.erase({ent.keptUntilMs, drv});
         ent.keptUntilMs = 0;
         for (const auto & kpt : ent.kept) {
             ent.keptUntilMs = ent.keptUntilMs == 0 ? kpt.untilMs : std::min(ent.keptUntilMs, kpt.untilMs);
         }
         if (ent.keptUntilMs != 0) {
             lingering.emplace(ent.keptUntilMs, drv);
+            count++;
         }
     }
 
@@ -1530,12 +1532,13 @@ private:
         if (!slot) {
             return;
         }
-        lingering.erase({slot->keptUntilMs, drv});
+        slot->kept.clear();
+        rekey(drv, *slot);
         auto const iter = systems.find(slot->system);
         place(*slot, noWorker);
         if (iter != systems.end()) {
             iter->second.queue.erase(drv, slot->featureKey);
-            if (iter->second.queue.size() == 0 && !offered(iter->first)) {
+            if (iter->second.queue.size() == 0 && iter->second.kept == 0 && !offered(iter->first)) {
                 systems.erase(iter);
             }
         }
