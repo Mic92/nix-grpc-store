@@ -954,3 +954,210 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
         "not both users missed {input}"
     );
 }
+
+/// The same for a job nix's build hook (`--builders`) hands over: one
+/// derivation at a time, so no plan names the producers of its inputs. At
+/// the first miss the producer is found among the job's input derivations:
+/// the one that outputs the input, which sorts between two that do not. The job reads the input and exits 7, and its derivation sorts
+/// after the producer's, which tells the result the hook gets from the
+/// producer's.
+#[test]
+fn a_lost_input_is_built_for_a_build_hook_s_job() {
+    farm_ready();
+    let file = "/root/losthook.nix";
+    write_file(
+        CLIENT,
+        file,
+        &format!(
+            r#"{{ tag }}:
+rec {{
+  inherit (import {dep} {{ inherit tag; features = [ "vip" ]; }}) input;
+  others = map (n: derivation {{
+    name = "other-input-${{tag}}-${{n}}";
+    system = builtins.currentSystem;
+    builder = "/bin/sh";
+    args = [ "-c" "echo ${{n}} > $out" ];
+  }}) [ "a" "b" ];
+  job = derivation {{
+    name = "reads-input-${{tag}}";
+    system = builtins.currentSystem;
+    builder = "/bin/sh";
+    args = [ "-c" "read x < ${{input}}; echo READ-$x; : ${{toString others}}; exit 7" ];
+  }};
+  fits = builtins.toJSON (
+    input.drvPath < job.drvPath
+    && builtins.any (other: other.drvPath < input.drvPath) others
+    && builtins.any (other: input.drvPath < other.drvPath) others
+  );
+}}"#,
+            dep = expr("DEP")
+        ),
+    );
+    let eval = |tag: &str, attr: &str| {
+        succeed(
+            CLIENT,
+            &[
+                "nix", "eval", "--raw", "-f", file, "--argstr", "tag", tag, attr,
+            ],
+        )
+        .trim()
+        .to_string()
+    };
+    let tag = (0..32)
+        .map(|i| format!("losthook{i}"))
+        .find(|tag| eval(tag, "fits") == "true")
+        .expect("no tag whose derivations sort in that order");
+    let tag = tag.as_str();
+    let producer = eval(tag, "input.drvPath");
+    let producer = &producer["/nix/store/".len()..];
+    let input = succeed(
+        CLIENT,
+        &[
+            "nix-build",
+            "--no-out-link",
+            "--option",
+            "extra-system-features",
+            "vip",
+            file,
+            "-A",
+            "input",
+            "--argstr",
+            "tag",
+            tag,
+        ],
+    )
+    .trim()
+    .to_string();
+    // Copying it to worker1 publishes it to niks3. The client keeps it, so
+    // the hook uploads nothing: the farm counts the path as held.
+    succeed(
+        CLIENT,
+        &[
+            "nix",
+            "copy",
+            "--no-check-sigs",
+            "--to",
+            &direct(WORKER1),
+            &input,
+        ],
+    );
+    succeed(WORKER1, &["nix-store", "--delete", &input]);
+    lose_nar(&input);
+    let hook = hook();
+    let mut cmd = vec![
+        "sh",
+        "-c",
+        r#"NIX_REMOTE=daemon exec "$@""#,
+        "sh",
+        "nix",
+        "build",
+        "-L",
+    ];
+    cmd.extend(hook.iter().map(String::as_str));
+    cmd.extend(["--no-link", "-f", file, "job", "--argstr", "tag", tag]);
+    let built = run_t(CLIENT, &cmd, 240);
+    let out = built.combined();
+    assert_ne!(built.code, 0, "{out}");
+    assert!(
+        !out.contains(&format!("worker lacks '{input}', uploading it again")),
+        "an upload, not the producer, followed the first miss of {input}: {out}"
+    );
+    assert!(
+        out.contains(&format!("farm lacks '{input}', building '{producer}' too")),
+        "{input} was not built again: {out}"
+    );
+    assert!(
+        out.contains(&format!("READ-{tag}")),
+        "the job did not read {input}: {out}"
+    );
+    assert!(
+        out.contains("exit code 7"),
+        "the hook did not get the job's own result: {out}"
+    );
+}
+
+/// A planned job misses the output of a job of its own run, whose NAR the
+/// bucket lost after it was built: no plan names a producer for that. The
+/// first miss finds the producer among the input derivations, where it is
+/// done already; each later miss places the job again, until the client's
+/// reschedule-retries run out. `held` keeps the job back until the NAR is
+/// gone, and the pins send every placement of the job to worker2, which
+/// never had the input.
+#[test]
+fn an_input_that_stays_lost_fails_its_user_after_its_reschedules() {
+    farm_ready();
+    let file = "/root/lostagain.nix";
+    write_file(
+        CLIENT,
+        file,
+        &format!(
+            r#"rec {{
+  inherit (import {dep} {{ tag = "lostagain"; features = [ "vip" ]; }}) input;
+  held = derivation {{
+    name = "holds-lostagain";
+    system = builtins.currentSystem;
+    requiredSystemFeatures = [ "vip" ];
+    builder = "/bin/sh";
+    args = [ "-c" "/bin/sh -c 'read -t 90 x < /dev/zero'; : ${{input}}; echo held > $out" ];
+  }};
+  job = derivation {{
+    name = "reads-lostagain";
+    system = builtins.currentSystem;
+    requiredSystemFeatures = [ "w2" ];
+    builder = "/bin/sh";
+    args = [ "-c" "read x < ${{input}}; : ${{held}}; echo $x > $out" ];
+  }};
+}}"#,
+            dep = expr("DEP")
+        ),
+    );
+    let input = succeed(
+        CLIENT,
+        &["nix", "eval", "--raw", "-f", file, "input.outPath"],
+    );
+    let input = input.trim();
+    let store = envoy();
+    let cmd = [
+        "nix",
+        "build",
+        "-L",
+        "--no-link",
+        "--store",
+        &store,
+        "--eval-store",
+        "auto",
+        "-f",
+        file,
+        "job",
+    ];
+    let built = std::thread::scope(|s| {
+        let client = s.spawn(|| run_t(CLIENT, &cmd, 240));
+        // `held` starts once the input is published, the job after `held`.
+        wait_building();
+        lose_nar(input);
+        release_slow();
+        client.join().expect("the client did not end")
+    });
+    let out = built.combined();
+    assert_ne!(built.code, 0, "{out}");
+    assert!(
+        !out.contains(&format!("worker lacks '{input}', uploading it again")),
+        "an upload, not the producer, followed the first miss of {input}: {out}"
+    );
+    let lookup = format!("farm lacks '{input}', building '");
+    assert_eq!(
+        out.matches(&lookup).count(),
+        1,
+        "not one lookup for {input}: {out}"
+    );
+    assert!(
+        out.contains("gave up after 9 reschedules"),
+        "the misses of {input} did not end in the client's reschedule-retries: {out}"
+    );
+    // The lookup found the input's job done: no worker built it a second time.
+    let builds: usize = WORKERS
+        .into_iter()
+        .map(|w| journal_matches(w, UNIT, "method=BuildDerivation.*local-input-lostagain").len())
+        .sum();
+    assert_eq!(builds, 1, "{input} was not built exactly once: {out}");
+}
