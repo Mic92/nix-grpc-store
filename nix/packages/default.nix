@@ -14,6 +14,8 @@
   nix-fast-build,
   niks3 ? null,
   scopeFor ? null,
+  # versionPlugins of an older nixpkgs, preferred for the Nix versions in it.
+  stablePlugins ? [ ],
 }:
 # Clang builds this with half the memory of GCC, whose PCH step alone needs
 # 1.3 GB.
@@ -166,14 +168,10 @@ lib.makeScope (extra: newScope ({ stdenv = clangStdenv; } // extra)) (
     # The loader picks the one matching the running Nix, see meson.build.
     plugin-dispatcher = symlinkJoin {
       name = "nix-grpc-store-dispatcher";
-      paths = [
-        self.default
-      ]
-      ++ map (version: self.versionPlugins."plugin-${version}") supportedNixVersions;
-      # Copy the loader: it looks for the version plugins next to the path
-      # dladdr() reports for it. glibc reports the path it was opened by,
-      # which is in this dispatcher either way; whether Darwin's dyld reports
-      # a symlink's target instead is not checked, and a copy is right in both.
+      paths =
+        stablePlugins ++ [ self.default ] ++ map (version: self.versionPlugins."plugin-${version}") supportedNixVersions;
+      # Copy the loader: dladdr() resolves symlinks, so a symlinked loader
+      # would find version plugins in self.default, not this dispatcher.
       postBuild = ''
         rm -f "$out"/lib/nix/plugins/nix-grpc-store-loader.*
         cp -L ${self.default}/lib/nix/plugins/nix-grpc-store-loader.* "$out"/lib/nix/plugins/
