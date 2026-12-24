@@ -101,6 +101,7 @@ pkgs.testers.runNixOSTest {
         pkgs.perf
         pkgs.curl
         pkgs.openssl
+        pkgs.grpcurl
       ];
       # Allow perf to resolve kernel symbols and record system-wide as root.
       boot.kernel.sysctl."kernel.kptr_restrict" = 0;
@@ -280,6 +281,7 @@ pkgs.testers.runNixOSTest {
         "NGS_CERT_DIR": "${certDir}",
         "NGS_OIDC_AUDIENCE": "${oidcAudience}",
         "NGS_SIGNING_KEY": "${signingSecretKey}",
+        "NGS_PROTO": "${../proto}",
     }
   '' + pkgs.lib.optionalString (phase == "main") ''
     with subtest("daemon lifecycle"):
