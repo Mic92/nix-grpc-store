@@ -28,6 +28,7 @@
 #include <nix/util/error.hh>
 #include <nix/util/file-descriptor.hh>
 #include <nix/util/file-system.hh>
+#include <nix/util/finally.hh>
 #include <nix/util/logging.hh>
 #include <nix/util/serialise.hh>
 #include <nix/util/signals.hh>
@@ -66,6 +67,14 @@ struct SpoolFile
     }
 };
 
+// A path cut off came again as another NAR. Its spool has failed, and the
+// rest of the stream is not worth reading.
+class OtherNar : public nix::Error
+{
+public:
+    using nix::Error::Error;
+};
+
 // One path's range of the session file. The reader thread appends while
 // fetchInto() streams it out, so a large NAR never has to fit in memory.
 class NarSpool
@@ -92,9 +101,12 @@ class NarSpool
         return static_cast<size_t>(count);
     }
 
-    void failOtherNar()
+    [[noreturn]] void refuse()
     {
-        fail(std::make_exception_ptr(nix::Error("gRPC FetchNars sent another NAR of a path after it was cut off")));
+        auto const other =
+            std::make_exception_ptr(OtherNar("gRPC FetchNars sent another NAR of a path after it was cut off"));
+        fail(other);
+        std::rethrow_exception(other);
     }
 
 public:
@@ -113,11 +125,11 @@ public:
     // Whether the last stream had to send a start again.
     [[nodiscard]] auto resumed() const -> bool { return held != 0; }
 
+    // Whether it sent any of it again.
+    [[nodiscard]] auto repeated() const -> bool { return matched != 0; }
+
     void append(std::string_view data)
     {
-        if (failure) {
-            return; // the rest of another NAR
-        }
         if (eof) {
             throw nix::Error("gRPC FetchNars sent data after EOF for a path");
         }
@@ -127,8 +139,7 @@ public:
             std::string start(std::min<uint64_t>(data.size(), held - matched), '\0');
             start.resize(readAt(matched, start));
             if (!data.starts_with(start)) {
-                failOtherNar();
-                return;
+                refuse();
             }
             data.remove_prefix(start.size());
             matched += start.size();
@@ -160,10 +171,7 @@ public:
     void finish()
     {
         if (matched < held) {
-            failOtherNar();
-        }
-        if (failure) {
-            return;
+            refuse();
         }
         {
             std::scoped_lock const lock(mutex);
@@ -234,7 +242,7 @@ public:
 
 // Decode one FetchNars stream (server-controlled path_index/data/eof) into
 // the per-path spools. Throws on malformed input; the caller fails all
-// targets.
+// targets, but for OtherNar.
 template<class Reader>
 inline void demuxNarFrames(Reader & reader, const std::vector<std::shared_ptr<NarSpool>> & targets)
 {
@@ -381,7 +389,6 @@ private:
 
         auto fetchOnce(const std::stop_token & stop) -> grpc::Status
         {
-            auto const stub = nix::remote::NixRemote::NewStub(fetcher.channelFactory());
             nix::remote::FetchNarsRequest request;
             for (const auto & item : pending) {
                 request.add_paths(std::string(item.path.to_string()));
@@ -394,6 +401,14 @@ private:
                 }
                 live = std::make_unique<nixgrpc::Call>();
             }
+            // However this ends, and after the reader is gone, which streams
+            // on the call's context.
+            using namespace nix; // Finally is nix::Finally in newer versions of nix.
+            Finally const release([&] -> void {
+                std::scoped_lock const lock(callMutex);
+                live.reset();
+            });
+            auto const stub = nix::remote::NixRemote::NewStub(fetcher.channelFactory());
             auto const reader = stub->FetchNars(&live->ctx(), request);
             if (!reader) {
                 throw nix::Error("failed to open gRPC FetchNars stream to '%s'", fetcher.authority);
@@ -412,11 +427,9 @@ private:
             }
         }
 
-        // After the attempt's reader is gone, which streams on the call's context.
-        void releaseCall()
+        void dropSettled()
         {
-            std::scoped_lock const lock(callMutex);
-            live.reset();
+            std::erase_if(pending, [](const Pending & item) -> bool { return item.spool->settled(); });
         }
 
         void run(const std::stop_token & stop)
@@ -431,8 +444,19 @@ private:
             Backoff backoff(fetcher.retry.budget);
             try {
                 for (;;) {
-                    auto const status = fetchOnce(stop);
-                    releaseCall();
+                    auto const began = std::chrono::steady_clock::now();
+                    grpc::Status status;
+                    try {
+                        status = fetchOnce(stop);
+                    } catch (const OtherNar &) {
+                        // The others go on, on a call and a budget of their own.
+                        dropSettled();
+                        if (pending.empty()) {
+                            return;
+                        }
+                        backoff.renew();
+                        continue;
+                    }
                     if (!status.ok()) {
                         nix::checkInterrupt(); // our own cancel; the handler below passes it on
                     }
@@ -441,10 +465,12 @@ private:
                                     : nix::Error("gRPC FetchNars failed: %s", status.error_message()));
                     if (std::ranges::any_of(pending, &NarSpool::advanced, &Pending::spool)) {
                         backoff.renew();
+                    } else if (pending.front().spool->repeated()) {
+                        backoff.exclude(std::chrono::steady_clock::now() - began);
                     }
                     // Paths come in order: one cut off is ahead of those not
                     // started, and its bytes are the last in the spool file.
-                    std::erase_if(pending, [](const Pending & item) -> bool { return item.spool->settled(); });
+                    dropSettled();
                     if (pending.empty() || !fetcher.retry.shouldRetry(status, backoff)) {
                         if (pending.size() > 1 && pending.front().spool->resumed()) {
                             // Perhaps only this path cannot go on: the
@@ -472,7 +498,6 @@ private:
                     }
                 }
             } catch (...) {
-                releaseCall();
                 failAll(pending, std::current_exception());
             }
         }

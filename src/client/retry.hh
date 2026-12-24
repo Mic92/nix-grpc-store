@@ -103,18 +103,31 @@ public:
     // The pause to sleep now.
     [[nodiscard]] auto next() -> std::chrono::milliseconds { return retryPause(retry++); }
 
+    // A call the server took and lost, `span` long. The longest one once the
+    // deadline is set does not count, it moves the deadline. The others and
+    // the pauses count, so a cut that repeats costs one attempt more.
+    void exclude(std::chrono::steady_clock::duration span)
+    {
+        if (deadline && span > excluded) {
+            *deadline += span - excluded;
+            excluded = span;
+        }
+    }
+
     // An attempt made progress: the server was reachable, so the next
     // failure starts the budget anew.
     void renew()
     {
         deadline.reset();
         retry = 1;
+        excluded = {};
     }
 
 private:
     std::function<std::chrono::milliseconds()> budget;
     std::optional<std::chrono::steady_clock::time_point> deadline;
     unsigned retry = 1;
+    std::chrono::steady_clock::duration excluded{};
 };
 
 struct RetryPolicy
