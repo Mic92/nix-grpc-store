@@ -51,7 +51,10 @@ in
       defaultText = lib.literalExpression "if scheduler == null then 600 else null";
       description = ''
         Exit after this many seconds without in-flight RPCs or open farm
-        streams. Must be `null` with {option}`scheduler`. systemd keeps
+        streams, once none of its write sessions holds paths: it stays up to
+        the session TTL (1 h) after the last hold, since only a running
+        daemon removes their roots. Must be `null` with
+        {option}`scheduler`. systemd keeps
         the socket and restarts the daemon on the next connection. `null`
         runs the daemon as a plain service that binds {option}`listen` itself.
       '';

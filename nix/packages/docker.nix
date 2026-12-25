@@ -138,6 +138,10 @@ dockerTools.buildLayeredImage {
     mkdir -p tmp root var/empty etc/nix/nix.conf.d
     chmod 1777 tmp
   '';
+  # nix-grpc-daemon's session roots. The chart copies /nix/var to its volume.
+  fakeRootCommands = lib.optionalString (!client) ''
+    install -d -o 990 -g 990 nix/var/nix/gcroots/nix-grpc-daemon
+  '';
   config = {
     Env = [
       "PATH=/bin"

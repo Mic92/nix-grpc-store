@@ -12,6 +12,7 @@ let
   # A socket unit is not restarted when its listen address changes, and an
   # idle node would never register with the scheduler.
   socketActivated = cfg.idleTimeout != null;
+  sessionsDir = "/nix/var/nix/gcroots/nix-grpc-daemon";
 in
 {
   inherit socketActivated;
@@ -43,6 +44,10 @@ in
     environment.TMPDIR = "/var/cache/${name}";
     serviceConfig = {
       CacheDirectory = name;
+      # Session roots: a directory of ours in Nix's gcroots, which only root
+      # may make. "-": ExecStartPre runs in a namespace before it exists.
+      ExecStartPre = "+${pkgs.coreutils}/bin/install -d -o nix-grpc-daemon -g nix-grpc-daemon -m 0755 ${sessionsDir}";
+      ReadWritePaths = [ "-${sessionsDir}" ];
       Type = "notify";
       WatchdogSec = 30;
       User = "nix-grpc-daemon";

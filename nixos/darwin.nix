@@ -9,6 +9,8 @@ let
   cfg = config.services.nix-grpc-daemon;
   logDir = "/var/log/nix-grpc-daemon";
   logFile = "${logDir}/daemon.log";
+  # Session roots: a directory of ours in Nix's gcroots.
+  sessionsDir = "/nix/var/nix/gcroots/nix-grpc-daemon";
 in
 {
   imports = [ ./common.nix ];
@@ -70,6 +72,7 @@ in
     # launchd opens the log as the job's user, so /var/log itself is not writable.
     system.activationScripts.postActivation.text = ''
       install -d -o nix-grpc-daemon -g nix-grpc-daemon -m 0750 ${logDir}
+      install -d -o nix-grpc-daemon -g nix-grpc-daemon -m 0755 ${sessionsDir}
     '';
     environment.etc."newsyslog.d/nix-grpc-daemon.conf".text = ''
       ${logFile} nix-grpc-daemon:nix-grpc-daemon 640 5 10240 * J
