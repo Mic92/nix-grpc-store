@@ -298,6 +298,16 @@ inline auto realisedOutput(nix::Store &store, const nix::StorePath &drvPath, con
   return std::nullopt;
 }
 
+// 2.32 gave this constructor a name.
+inline auto pathInfoFromCA(const nix::StoreDirConfig &store, std::string_view name,
+                           nix::ContentAddressWithReferences &&content, nix::Hash narHash) -> nix::ValidPathInfo {
+#if NIX_COMPAT_AT_LEAST(2, 32)
+  return nix::ValidPathInfo::makeFromCA(store, name, std::move(content), narHash);
+#else
+  return {store, name, std::move(content), narHash};
+#endif
+}
+
 // AlreadyValid with builtOutputs filled in, which `nix build` reads to map
 // results to paths. Only outPath matters to it. The DrvOutput key changed
 // from a hash to the drv path in 2.35.

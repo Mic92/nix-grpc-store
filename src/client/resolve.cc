@@ -753,7 +753,7 @@ auto GrpcStore::keepUnstored(Store & evalStore, const BasicDerivation & drv) -> 
   dumpString(text, nar);
   std::string name(drv.name);
   name += drvExtension;
-  auto info = ValidPathInfo::makeFromCA(
+  auto info = nixcompat::pathInfoFromCA(
       *this, name, TextInfo{.hash = hashString(HashAlgorithm::SHA256, text), .references = nixcompat::drvInputs(drv)},
       hashString(HashAlgorithm::SHA256, nar.s));
   info.narSize = nar.s.size();
