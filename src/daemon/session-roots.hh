@@ -33,7 +33,6 @@
 #include <nix/util/error.hh>
 #include <nix/util/file-descriptor.hh>
 #include <nix/util/hash.hh>
-#include <nix/util/logging.hh>
 #include <nix/util/ref.hh>
 
 #include "logfmt.hh"
@@ -382,7 +381,9 @@ private:
         auto doomed = dir_ / ("." + name + "." + process_ + "." + std::to_string(removed_++));
         std::filesystem::rename(dir, doomed, error);
         if (error) {
-            nix::warn("cannot remove session roots '%s': %s", dir.string(), error.message());
+            logLine(
+                LogLevel::info,
+                {{"event", "session_roots_remove_failed"}, {"path", dir.string()}, {"error", error.message()}});
             failed_.insert_or_assign(name, now);
             return;
         }
@@ -406,7 +407,11 @@ private:
             std::error_code error;
             std::filesystem::remove_all(each.path, error);
             if (error) {
-                nix::warn("cannot remove ended session roots '%s': %s", each.path.string(), error.message());
+                logLine(
+                    LogLevel::info,
+                    {{"event", "session_roots_remove_failed"},
+                     {"path", each.path.string()},
+                     {"error", error.message()}});
                 absl::MutexLock const lock(mutex_);
                 failed_.insert_or_assign(each.path.filename().string(), now);
             }
