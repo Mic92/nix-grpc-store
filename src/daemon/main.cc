@@ -17,7 +17,6 @@
 #include <cstddef>
 #include <initializer_list>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <functional>
@@ -1377,6 +1376,17 @@ void startTunnels(
     builder.onAvailability([&tunnels](bool takes) -> void { tunnels->setTakesWork(takes); });
 }
 
+// Not by exit(), which waits for stderr's reader without end.
+[[noreturn]] void exitFatal(const std::exception & err) noexcept
+{
+    try {
+        nixgrpc::logText(std::string("nix-grpc-daemon: ") + err.what() + '\n');
+    } catch (...) { // NOLINT(bugprone-empty-catch): no memory for it, the exit code is left
+    }
+    nixgrpc::flushLog();
+    std::_Exit(1);
+}
+
 } // namespace
 
 auto main(int argc, char ** argv) -> int
@@ -1404,6 +1414,10 @@ try {
     if (options.sandbox) {
         nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty()));
     }
+    // For handlers stuck in nix, and for a stderr that takes no line.
+    static constexpr std::chrono::seconds shutdownGrace{5};
+    // Not before the sandbox, which refuses to apply once a second thread runs.
+    nixgrpc::startStderrWriter(shutdownGrace);
     if (listenFds.empty() && options.idleTimeout) {
         // Nobody would restart us on the next connection.
         throw nix::Error("--idle-timeout requires systemd socket activation");
@@ -1510,10 +1524,10 @@ try {
     }
     coord.restarting();
     // Shutdown() then waits for handlers stuck in nix. Clients already got CANCELLED.
-    static constexpr std::chrono::seconds shutdownGrace{5};
     std::thread([] -> void {
         std::this_thread::sleep_for(shutdownGrace + std::chrono::seconds(1));
         nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "shutdown_forced"}});
+        nixgrpc::flushLog();
         std::_Exit(0);
     }).detach();
     server->Shutdown(std::chrono::system_clock::now() + shutdownGrace);
@@ -1525,10 +1539,5 @@ try {
     tunnels.reset();
     return 0;
 } catch (const std::exception & err) {
-    // Formatting or logging could itself throw and escape main; use plain
-    // C stdio which cannot.
-    static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
-    static_cast<void>(std::fputs(err.what(), stderr));
-    static_cast<void>(std::fputc('\n', stderr));
-    return 1;
+    exitFatal(err);
 }
