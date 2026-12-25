@@ -296,10 +296,21 @@ public:
     // RemoteStore would tunnel this even with an eval store at hand.
     auto queryPartialDerivationOutputMap(const StorePath & path, Store * evalStore)
         -> std::map<std::string, std::optional<StorePath>> override {
-      if (evalStore != nullptr && evalStore != this) {
-        return evalStore->queryStaticPartialDerivationOutputMap(path);
+      auto & drvStore = evalStore != nullptr ? *evalStore : *this;
+      auto outputs = &drvStore == this && isTrustedClient() == Trusted
+                         ? RemoteStore::queryPartialDerivationOutputMap(path, nullptr)
+                         // Every output the derivation names, with its path or none. A local
+                         // evaluation store's own map leaves out floating ones, which reads as
+                         // nothing to build. Not Store's partial map: before Nix 2.35 it reads
+                         // the derivation's inputs from here, which may lack them.
+                         : drvStore.Store::queryStaticPartialDerivationOutputMap(path);
+      // Nix reads the outputs of what it just built from here.
+      for (auto & [name, out] : outputs) {
+        if (!out) {
+          out = builtOutput(path, name);
+        }
       }
-      return RemoteStore::queryPartialDerivationOutputMap(path, nullptr);
+      return outputs;
     }
 
     auto isValidPathUncached(const StorePath & path) -> bool override {
@@ -497,6 +508,11 @@ public:
       // Set on recovered jobs: the cache lists the outputs but a worker couldn't fetch them.
       bool cacheLost = false;
       std::optional<BuildResult> result;
+      std::optional<nixgrpc::exec::Outcome> outcome;
+      // Of a Resolver, which builds the derivation of an input that no builder can fetch.
+      bool resolved = false;
+      // The input that failed a `resolved` job.
+      std::optional<StorePath> lostInput;
     };
     struct Run;
 
@@ -507,6 +523,13 @@ public:
       StorePath path;
     };
     using Attempt = std::variant<BuildResult, Bounced, MissingInput>;
+    // A builder refused an upload: it cannot fetch `path`, which the upload names as present.
+    struct LostInput : Error {
+      StorePath path;
+      LostInput(StorePath path, const std::string & why)
+          : Error("%s", why)
+          , path(std::move(path)) {}
+    };
 
     // One BuildDerivation against the assigned worker. NOT_FOUND: upload the
     // drv closure there and ask again.
@@ -523,6 +546,10 @@ public:
     auto buildOne(const StorePath & drvPath, const BasicDerivation & drv, BuildMode buildMode,
                   Store * evalStore) -> BuildResult;
 
+    // A derivation without the static paths that basicForFarm needs.
+    struct NotStatic : Error {
+      using Error::Error;
+    };
     auto basicForFarm(Store & evalStore, const StorePath & drvPath, const Derivation & full)
         -> BasicDerivation;
         auto farmJob(Store & evalStore, const StorePath & drvPath, const Derivation & full,
@@ -532,6 +559,35 @@ public:
                           nix::Store & evalStore) -> nix::StorePathSet;
     void loadJobs(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore,
                   std::map<StorePath, Job> & jobs);
+    static void setCpHints(std::map<StorePath, Job> & jobs);
+
+    // Builds closures in which a build gives some input or output paths:
+    // floating content-addressed, deferred and dynamic derivations.
+    struct Resolver;
+    // Builds `reqs` if they need a Resolver. nullptr: they do not, as far as
+    // their own inputs show. `deep` looks at their whole closure.
+    auto resolverFor(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore, bool deep)
+        -> std::shared_ptr<Resolver>;
+    static auto resolvedResult(Resolver & resolver, const DerivedPath::Built & req) -> BuildResult;
+    // Builds `reqs`. The results are in `jobs`, or in the Resolver if it returns one.
+    auto buildRequests(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore,
+                       std::map<StorePath, Job> & jobs) -> std::shared_ptr<Resolver>;
+
+    // A resolved derivation names built inputs that only the farm holds, so
+    // no eval store can take it. It is kept here and uploaded from here.
+    // NOLINTNEXTLINE(bugprone-exception-escape): with libc++ the implicit move copies the strings of ValidPathInfo.
+    struct Unstored {
+      ValidPathInfo info;
+      std::string nar;
+      StorePathSet sources; // the references that the eval store holds
+    };
+    // Returns the store path of `drv`, and keeps it unless the eval store has it.
+    auto keepUnstored(Store & evalStore, const BasicDerivation & drv) -> StorePath;
+    auto unstored(const StorePath & drvPath) -> const Unstored *;
+
+    // Outputs a build named, under the derivation as requested and as resolved.
+    void rememberOutput(const StorePath & drvPath, const std::string & output, const StorePath & path);
+    auto builtOutput(const StorePath & drvPath, const std::string & output) -> std::optional<StorePath>;
 
     void throwOnFailedBuilds(std::vector<KeyedBuildResult> & results);
 
@@ -543,6 +599,10 @@ private:
     }();
 
     using PathInfoMap = std::map<StorePath, std::shared_ptr<const ValidPathInfo>>;
+
+    std::mutex resolvedMutex;
+    std::map<StorePath, Unstored> unstoredDrvs; // never erased: uploads keep pointers
+    std::map<std::pair<StorePath, std::string>, StorePath> builtOutputs;
 
     std::atomic<bool> everConnected = false;
     std::once_flag trustedOnce;
@@ -581,8 +641,23 @@ public:
     void queryPathInfoUncached(const StorePath & path, InfoCallback callback) noexcept override
 ;
 
-    // RemoteStore would tunnel this, which only trusted callers may.
-    void queryRealisationUncached(const DrvOutput & /*id*/, nixcompat::RealisationCallback callback) noexcept override {
+    // RemoteStore would tunnel this, which only trusted callers may. The farm
+    // answers no realisation query: only what this process built is known.
+    void queryRealisationUncached(const DrvOutput & output, nixcompat::RealisationCallback callback) noexcept override {
+#if NIX_COMPAT_AT_LEAST(2, 35)
+      try {
+        if (auto path = builtOutput(output.drvPath, output.outputName)) {
+          callback(std::make_shared<const UnkeyedRealisation>(UnkeyedRealisation{.outPath = std::move(*path)}));
+          return;
+        }
+      } catch (...) {
+        callback.rethrow();
+        return;
+      }
+#else
+      // Keyed by a derivation hash there: queryPartialDerivationOutputMap answers instead.
+      (void) output;
+#endif
       callback(nullptr);
     }
 

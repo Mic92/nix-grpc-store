@@ -73,16 +73,30 @@ void GrpcStore::uploadDrvClosure(Store & evalStore, std::vector<StorePath> drvPa
   auto const missing = nixgrpc::missingTopDown(
       std::move(drvPaths),
       [](const StorePath & path) -> std::vector<StorePath> { return {path}; },
-      [&](const StorePath & path) -> StorePathSet { return evalStore.queryPathInfo(path)->references; },
+      [&](const StorePath & path) -> StorePathSet {
+        if (const auto * resolved = unstored(path)) {
+          return resolved->sources;
+        }
+        return evalStore.queryPathInfo(path)->references;
+      },
       [&](const StorePathSet & paths) -> StorePathSet { return queryValidPathsRouted(paths, NoSubstitute, headers); });
   if (missing.empty()) {
     return;
+  }
+  StorePathSet stored;
+  std::vector<const Unstored *> resolved;
+  for (const auto & path : missing) {
+    if (const auto * drv = unstored(path)) {
+      resolved.push_back(drv);
+    } else {
+      stored.insert(path);
+    }
   }
   PathsSource sources;
   // addMultipleToStore wants references before referrers.
   Activity act(*logger, lvlInfo, actCopyPaths,
                fmt("copying %d paths to '%s'", missing.size(), config->authority.to_string()));
-  for (const auto & path : evalStore.topoSortPaths(missing) | std::views::reverse) {
+  for (const auto & path : evalStore.topoSortPaths(stored) | std::views::reverse) {
     auto info = evalStore.queryPathInfo(path);
     // NOLINTNEXTLINE(bugprone-exception-escape): libc++ coroutine frames trip this.
     sources.emplace_back(*info, sinkToSource([this, &evalStore, info, parent = act.id](Sink & sink) -> void {
@@ -99,6 +113,10 @@ void GrpcStore::uploadDrvClosure(Store & evalStore, std::vector<StorePath> drvPa
       TeeSink tee{sink, progress};
       evalStore.narFromPath(info->path, tee);
     }));
+  }
+  // Last: nothing refers to them, and they refer to the sources above.
+  for (const auto * drv : resolved) {
+    sources.emplace_back(drv->info, std::make_unique<StringSource>(drv->nar));
   }
   addMultipleToStoreRouted(std::move(sources), act, NoRepair, CheckSigs, headers);
 }
@@ -148,7 +166,11 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   std::string missing;
   auto status = tryBuildDerivation(request, headers, res, missing);
   if (status.error_code() == grpc::StatusCode::NOT_FOUND) {
-    uploadDrvClosure(evalStore, {job.drvPath}, headers);
+    try {
+      uploadDrvClosure(evalStore, {job.drvPath}, headers);
+    } catch (LostInput & lost) {
+      return MissingInput{.path = lost.path};
+    }
     status = tryBuildDerivation(request, headers, res, missing);
   }
   // Our own cancel ends the stream CANCELLED, and a dead worker looks the same.
@@ -351,14 +373,25 @@ struct GrpcStore::Run {
   // A drv output becomes a job in this run, a source or .drv is uploaded again.
   auto recover(const Work & work, const StorePath & path) -> Attempt {
     auto const pathS = store.printStorePath(path);
+    auto const lost = [&] -> Attempt {
+      work.job->lostInput = path;
+      return nixcompat::failed(nixcompat::FailureStatus::MiscFailure, fmt("input '%s' is missing on the farm", pathS));
+    };
     {
       std::scoped_lock const lock(mutex);
       if (!recovered.emplace(work.jid, path).second) {
+        if (work.job->resolved) {
+          return lost();
+        }
         throw Error("input '%s' is missing on the farm", pathS);
       }
     }
     auto const producer = work.job->farmInputs.find(path);
     if (producer == work.job->farmInputs.end()) {
+      // A build made it, and the client has no copy to upload.
+      if (work.job->resolved && !evalStore.isValidPath(path)) {
+        return lost();
+      }
       warn("%s: worker lacks '%s', uploading it again", work.job->drvPath.to_string(), pathS);
       store.uploadDrvClosure(evalStore, {work.job->drvPath}, store.routingFor(work.job->drv, work.where.addr, work.where.system));
       return Bounced{};
@@ -488,7 +521,11 @@ struct GrpcStore::Run {
     for (JobId jid = 0; jid < byId.size(); jid++) {
       auto & job = *byId.at(jid);
       const auto * done = std::get_if<nixgrpc::exec::state::Done>(&exe.at(jid));
-      if (job.result || done == nullptr) {
+      if (done == nullptr) {
+        continue;
+      }
+      job.outcome = done->outcome;
+      if (job.result) {
         continue;
       }
       switch (done->outcome) {
@@ -607,7 +644,10 @@ void GrpcStore::runJobs(std::map<StorePath, Job> & jobs, Store & evalStore) {
   std::vector<StorePath> drvPaths;
   drvPaths.reserve(jobs.size());
   for (const auto & [drvPath, job] : jobs) {
-    drvPaths.push_back(drvPath);
+    // A resolved derivation refers to outputs of its inputs: no builder takes it before they are built.
+    if (unstored(drvPath) == nullptr) {
+      drvPaths.push_back(drvPath);
+    }
   }
   uploadDrvClosure(evalStore, std::move(drvPaths), headers);
   std::vector<std::jthread> threads(threadCount);
@@ -643,6 +683,25 @@ auto wantedOutputs(Store & evalStore, const DerivedPath::Built & built) -> std::
 }
 } // namespace
 
+auto GrpcStore::buildRequests(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore,
+                              std::map<StorePath, Job> & jobs) -> std::shared_ptr<Resolver> {
+  if (auto resolver = resolverFor(reqs, buildMode, evalStore, false)) {
+    return resolver;
+  }
+  try {
+    loadJobs(reqs, buildMode, evalStore, jobs);
+  } catch (NotStatic &) {
+    // Below a fixed-output derivation, which has static paths whatever it reads.
+    jobs.clear();
+    if (auto resolver = resolverFor(reqs, buildMode, evalStore, true)) {
+      return resolver;
+    }
+    throw;
+  }
+  runJobs(jobs, evalStore);
+  return nullptr;
+}
+
 auto GrpcStore::dispatchBuild(const std::vector<DerivedPath> & reqs, BuildMode buildMode,
                    const std::shared_ptr<Store> & evalStoreIn) -> std::vector<KeyedBuildResult> {
   Store * evalStore = evalStoreIn.get();
@@ -660,9 +719,9 @@ auto GrpcStore::dispatchBuild(const std::vector<DerivedPath> & reqs, BuildMode b
     }
   }
   std::map<StorePath, Job> jobs;
+  std::shared_ptr<Resolver> resolver;
   if (evalStore != nullptr) {
-    loadJobs(reqs, buildMode, *evalStore, jobs);
-    runJobs(jobs, *evalStore);
+    resolver = buildRequests(reqs, buildMode, *evalStore, jobs);
   }
 
   // Opaque paths: "building" them means making them valid, i.e. substituting.
@@ -680,7 +739,9 @@ auto GrpcStore::dispatchBuild(const std::vector<DerivedPath> & reqs, BuildMode b
     KeyedBuildResult res{{}, req};
     if (const auto * built = std::get_if<DerivedPath::Built>(&req.raw())) {
       auto const drvPath = built->drvPath->getBaseStorePath();
-      if (auto const job = jobs.find(drvPath); job == jobs.end()) {
+      if (resolver != nullptr) {
+        static_cast<BuildResult &>(res) = resolvedResult(*resolver, *built);
+      } else if (auto const job = jobs.find(drvPath); job == jobs.end()) {
         // No job was created: the server already has the requested outputs.
         static_cast<BuildResult &>(res) = nixcompat::alreadyValid(drvPath, wantedOutputs(*evalStore, *built));
       } else if (job->second.result) {
@@ -700,6 +761,10 @@ auto GrpcStore::dispatchBuild(const std::vector<DerivedPath> & reqs, BuildMode b
 
 auto GrpcStore::buildOne(const StorePath & drvPath, const BasicDerivation & drv, BuildMode buildMode,
               Store * evalStore) -> BuildResult {
+  // Builders turn them down: they have no output paths to root or publish.
+  if (nixcompat::drvType(drv).isImpure()) {
+    throw Error("'%s' is impure, and the farm does not build impure derivations", printStorePath(drvPath));
+  }
   std::shared_ptr<Store> local;
   if (evalStore == nullptr || evalStore == this) {
     local = localEvalStore({drvPath});
@@ -720,17 +785,17 @@ auto GrpcStore::basicForFarm(Store & evalStore, const StorePath & drvPath, const
   auto basic = nixcompat::toBasicDrv(full, [&](const StorePath & dep, const std::string & output) -> StorePath {
     auto path = evalStore.queryStaticPartialDerivationOutputMap(dep)[output];
     if (!path) {
-      throw Error("'%s': input '%s!%s' has no statically known path (floating content-addressed?)",
-                  printStorePath(drvPath), printStorePath(dep), output);
+      throw NotStatic("'%s': input '%s!%s' has no statically known path (floating content-addressed?)",
+                      printStorePath(drvPath), printStorePath(dep), output);
     }
     return *path;
   });
   if (!basic || std::ranges::any_of(basic->outputs, [&](const auto & out) -> bool {
         return !out.second.path(*this, basic->name, out.first);
       })) {
-    throw Error("'%s': needs statically known input and output paths "
-                "(no floating content-addressed or dynamic derivations)",
-                printStorePath(drvPath));
+    throw NotStatic("'%s': needs statically known input and output paths "
+                    "(no floating content-addressed or dynamic derivations)",
+                    printStorePath(drvPath));
   }
   return std::move(*basic);
 }
@@ -837,6 +902,10 @@ void GrpcStore::loadJobs(const std::vector<DerivedPath> & reqs, BuildMode buildM
       }
     }
   }
+  setCpHints(jobs);
+}
+
+void GrpcStore::setCpHints(std::map<StorePath, Job> & jobs) {
   // cp_hint: longest chain of dependants above each job, 1 s per drv.
   constexpr uint64_t perDrvMs = 1000;
   std::function<uint64_t(Job &)> height = [&](Job & job) -> uint64_t {
