@@ -39,7 +39,7 @@ void aCrashWaitsWhileTheWriterWrites(bool read, std::chrono::milliseconds grace)
     assert(::waitpid(child, &status, 0) == child);
     // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has them.
     assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT && "the crash did not end the process by its signal");
-    assert((!read || said.ends_with('\n')) && "a crash lost the line logged before it");
+    assert((!read || said.ends_with(std::string(longerThanAPipe, 'x') + '\n')) && "a crash lost the line logged before it");
 }
 
 } // namespace

@@ -17,7 +17,6 @@
 #include <cstddef>
 #include <initializer_list>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <functional>
@@ -1377,6 +1376,17 @@ void startTunnels(
     builder.onAvailability([&tunnels](bool takes) -> void { tunnels->setTakesWork(takes); });
 }
 
+// Not by exit(), which waits for stderr's reader without end.
+[[noreturn]] void exitFatal(const std::exception & err) noexcept
+{
+    try {
+        nixgrpc::logText(std::string("nix-grpc-daemon: ") + err.what() + '\n');
+    } catch (...) { // NOLINT(bugprone-empty-catch): no memory for it, the exit code is left
+    }
+    nixgrpc::flushLog();
+    std::_Exit(1);
+}
+
 } // namespace
 
 auto main(int argc, char ** argv) -> int
@@ -1529,11 +1539,5 @@ try {
     tunnels.reset();
     return 0;
 } catch (const std::exception & err) {
-    nixgrpc::flushLog();
-    // Formatting or logging could itself throw and escape main; use plain
-    // C stdio which cannot.
-    static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
-    static_cast<void>(std::fputs(err.what(), stderr));
-    static_cast<void>(std::fputc('\n', stderr));
-    return 1;
+    exitFatal(err);
 }

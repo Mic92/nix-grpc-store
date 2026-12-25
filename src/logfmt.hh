@@ -2,6 +2,7 @@
 // Minimal logfmt emitter for the daemon's access log. One key=value line per
 // event on stderr, so journald/Loki can parse it and journalctl stays readable.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -103,8 +104,9 @@ public:
                 put(text);
                 return;
             }
+            auto const count = static_cast<uint64_t>(std::ranges::count(text, '\n'));
             lines.push_back(std::move(text));
-            ++pushed;
+            pushed += count;
         }
         queued.notify_one();
     }
@@ -150,6 +152,7 @@ private:
     StderrLines() = default;
 
     static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<bool>::is_always_lock_free);
+    // In lines, not texts: each one that is read renews the grace.
     std::atomic<uint64_t> pushed = 0;
     std::atomic<uint64_t> written = 0;
     std::atomic<bool> awaited = false;
@@ -196,13 +199,17 @@ private:
             std::string const text = std::move(lines.front());
             lines.pop_front();
             lock.unlock();
-            put(text);
-            lock.lock();
-            ++written;
-            if (awaited) {
-                char const byte = 0;
-                static_cast<void>(::write(progress.writeSide.get(), &byte, 1));
+            for (std::string_view rest = text; !rest.empty();) {
+                auto const line = rest.substr(0, std::min(rest.find('\n'), rest.size() - 1) + 1);
+                put(line);
+                rest.remove_prefix(line.size());
+                written += line.ends_with('\n') ? 1 : 0;
+                if (awaited) {
+                    char const byte = 0;
+                    static_cast<void>(::write(progress.writeSide.get(), &byte, 1));
+                }
             }
+            lock.lock();
         }
     }
 
