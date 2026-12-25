@@ -22,7 +22,7 @@ last_modified=$(jq -r .locked.lastModified <<<"$prefetch")
 
 base_version=$(tr -d '\n' <"$store_path/.version")
 date=$(date -u -d "@$last_modified" +%Y%m%d)
-version="${base_version}pre${date}_${new_rev:0:8}"
+version="${base_version%.0}pre${date}_${new_rev:0:8}"
 
 jq -n \
   --arg owner "$owner" --arg repo "$repo" --arg rev "$new_rev" \
