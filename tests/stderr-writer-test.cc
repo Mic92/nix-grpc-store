@@ -15,9 +15,7 @@
 
 namespace {
 
-// A process logs a line longer than a pipe holds, and crashes. The crash
-// waits for the stderr writer while it writes: with `read` the line arrives
-// whole. If nobody reads, the crash still ends the process by its signal.
+// A crash waits for a line longer than a pipe holds, but only while it is read.
 void aCrashWaitsWhileTheWriterWrites(bool read, std::chrono::milliseconds grace)
 {
     constexpr std::size_t longerThanAPipe = std::size_t{1} << 22U;

@@ -268,9 +268,7 @@ private:
                 drvPath = std::move(logs.front());
                 logs.pop_front();
             }
-            // Any failure, not only Nix's: at a limit of threads the child's
-            // reader cannot start (std::system_error), and an exception that
-            // left this thread would end the process.
+            // Also std::system_error: the child's reader may fail to start.
             try {
                 sendLog(drvPath);
             } catch (std::exception & err) {
@@ -328,11 +326,9 @@ private:
                 throw nix::SysError("exec %s", argv.front());
             },
             {.dieWithParent = false});
-        // Nothing may fail between the start of the reader and the
-        // publication of the child: the next push would join the reader with
-        // `state` locked, and a reader takes that lock before it ends. Where
-        // the start itself fails (EAGAIN at a limit of threads), the child is
-        // reaped, and the next push starts another.
+        // Nothing may fail between the reader's start and setting `stdinFd`:
+        // the next push would join the reader with `state` locked, which it
+        // takes before it ends.
         std::shared_ptr<nix::AutoCloseFD> stdinFd;
         try {
             stdinFd = std::make_shared<nix::AutoCloseFD>(std::move(toChild.writeSide));
@@ -353,10 +349,8 @@ private:
     // line fails the child, so it cannot stall the other pushes.
     static constexpr std::size_t maxAckLine = 1U << 20U;
 
-    // The child's stderr is a pipe of its own, copied to ours through
-    // logText by the child's reader. Were it ours, a stderr whose reader
-    // holds it up would put the child to sleep in its write (niks3 push logs
-    // a line for each NAR it uploads before it acks), and no ack would come.
+    // Copies the child's stderr to our log. niks3 logs a line per NAR before
+    // it acks: writing to a stderr nobody reads, it would never ack.
     class ChildStderr
     {
     public:
@@ -371,10 +365,8 @@ private:
             return open ? errFd : -1;
         }
 
-        // Copies what the pipe holds now, so the read does not block. Each
-        // line it completes is logged; the rest of a line waits for its end,
-        // but at maxAckLine bytes it goes as a line of its own. Where poll
-        // said the pipe is readable, nothing held means it ended.
+        // Logs the whole lines the pipe holds now, and cuts one longer than
+        // maxAckLine. Nothing held although poll() reported it: the pipe ended.
         void copy()
         {
             int held = 0;
@@ -395,10 +387,8 @@ private:
             }
         }
 
-        // Once the child is reaped, what it wrote is in the pipe: that is
-        // copied, and no more. A process it left running may hold the pipe
-        // and write to it as fast as it is read. A last line without its
-        // newline gets one.
+        // Call once the child is reaped. Does not read to the end: a process
+        // that the child left running may go on writing.
         void finish()
         {
             try {
@@ -418,8 +408,7 @@ private:
         std::string pending;
     };
 
-    // What LineReader reads the acks with: the child's stdout, and while it
-    // waits for that, the child's stderr is copied.
+    // Reads the acks, and copies the child's stderr while it waits for them.
     struct ChildOutput
     {
         int acksFd;

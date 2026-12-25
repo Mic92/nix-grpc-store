@@ -29,11 +29,8 @@ void aLogDoesNotWaitForTheChild()
     assert(std::chrono::steady_clock::now() - before < prompt);
 }
 
-// Our stderr is a pipe filled to the last byte that nobody reads, and the
-// child writes twice that much to its stderr before it acks, as niks3 push
-// logs a line per NAR: the push returns all the same. Our stderr is then
-// read until the stderr writer wrote every line. Last: it starts our own
-// writer.
+// A push returns although our stderr is full and the child logs before it acks.
+// Must run last: it starts our stderr writer.
 void aFullStderrHoldsUpNoPush()
 {
     nix::Pipe err;

@@ -67,9 +67,7 @@ enum class LogLevel : std::uint8_t { info, debug };
 using LogField = std::pair<std::string_view, std::string>;
 
 // Append one logfmt line to `line`: ts=… level=… key=value …
-// The time is UTC by std::chrono's arithmetic, not gmtime_r: glibc takes its
-// time-zone lock for that, and a child of fork finds that lock held for good
-// if another thread held it at the fork.
+// Not gmtime_r: it takes a lock that a forked child may find held for good.
 inline void appendLogLine(std::string & line, LogLevel level, std::span<const LogField> fields)
 {
     line += std::format("ts={:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
@@ -83,10 +81,8 @@ inline void appendLogLine(std::string & line, LogLevel level, std::span<const Lo
     line += '\n';
 }
 
-// The log lines for stderr and, once start() has run, the thread that writes
-// them: a stderr whose reader holds it up then holds up that thread, and no
-// thread that logs. Lines leave in the order they were queued. The queue has
-// no bound: while stderr is held up it grows by every line logged.
+// Once start() has run, writes log lines on a thread of its own, so that a
+// stderr nobody reads holds up no other. The queue has no bound.
 class StderrLines
 {
 public:
@@ -97,15 +93,13 @@ public:
         return *lines;
     }
 
-    // `text` is whole lines, each with its newline. It is written as it
-    // is, by its length.
+    // `text` is whole lines, each with its newline.
     void add(std::string text)
     {
         {
             std::scoped_lock const lock(mutex);
             if (!running) {
-                // No writer, not yet or no more: written by its caller, one
-                // write at a time, after every line queued before.
+                // No writer yet, or no more.
                 put(text);
                 return;
             }
@@ -115,7 +109,7 @@ public:
         queued.notify_one();
     }
 
-    // Once. A normal exit then writes what is queued before it goes on.
+    // Call once. A normal exit then first writes what is queued.
     void start(std::chrono::milliseconds grace)
     {
         std::scoped_lock const lock(mutex);
@@ -126,15 +120,8 @@ public:
         static_cast<void>(std::atexit([] -> void { get().close(); }));
     }
 
-    // Waits for the writer to write what was queued, but only while it
-    // writes. Whoever waits ends the process next, by a crash, by force or
-    // for a fatal error, and must; stderr's reader can hold the writer up
-    // for good, as can a lock the thread that crashed holds. So the wait
-    // gives up once `grace` passes with no line written; a line written
-    // starts it anew. What is queued then is lost. While somebody waits,
-    // the writer tells of each line it wrote on `progress`. Only lock-free
-    // atomics, poll, read and the monotonic clock, which a signal handler
-    // may use.
+    // Waits until what is queued now is written, or until `grace` passes with
+    // no line written. Runs in signal handlers: async-signal-safe calls only.
     void flush() noexcept
     {
         using Clock = std::chrono::steady_clock;
@@ -176,9 +163,8 @@ private:
     bool closed = false;
     std::thread writer;
 
-    // With write(2), not stdio: while our stderr's reader holds this up, it
-    // holds no lock another writer of stderr would wait for. A line that
-    // cannot be written is lost, as fputs loses it.
+    // Not stdio, whose lock other writers of stderr would wait for. A line
+    // that cannot be written is lost.
     static void put(std::string_view text) noexcept
     {
         while (!text.empty()) {
@@ -250,9 +236,8 @@ inline void logLine(LogLevel level, std::initializer_list<LogField> fields)
     logLine(level, std::span<const LogField>(fields.begin(), fields.size()));
 }
 
-// Waits for the lines logged before it to be on stderr, while they are
-// written (startStderrWriter). Throws nothing: what its callers do next, write
-// a fatal error or end the process, must happen.
+// Waits for the lines logged so far, see StderrLines::flush(). Must not throw:
+// its callers end the process next.
 inline void flushLog() noexcept
 {
     try {
@@ -261,26 +246,15 @@ inline void flushLog() noexcept
     }
 }
 
-// Starts the thread that writes the lines logged from now on; until then
-// each is written by its caller. From now on a normal exit writes the lines
-// logged before it goes on. flushLog() and one of five fatal signals wait for
-// them while they are written: until `grace` passes with no line written. The
-// signal then takes its previous action, which is put back: a handler is
-// called with the siginfo and context the signal came with, and the
-// default action is taken by raising the signal anew, to be delivered as
-// the handler returns. Whether a signal was sent or is a fault that would
-// recur is not told apart: macOS gives a SIGSEGV sent by kill the si_code
-// of a fault. The handler runs on the thread's alternate signal stack where
-// it has one (ASan's), so a stack overflow still reaches a previous handler
-// that relies on it. Call it once, where a thread may start: the sandbox
-// refuses to apply once a second thread runs.
+// Starts the stderr writer; call it once. A fatal signal then first waits for
+// the queued lines, see StderrLines::flush(), and takes its previous action.
 inline void startStderrWriter(std::chrono::milliseconds grace)
 {
     StderrLines::get().start(grace);
     static std::array<struct sigaction, NSIG> previous{}; // NOLINT(misc-include-cleaner): <signal.h>
     for (int const sig : {SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL}) {
         struct sigaction act{};
-        act.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        act.sa_flags = SA_SIGINFO | SA_ONSTACK; // the stack may have overflowed
         act.sa_sigaction = [](int signo, siginfo_t * info, void * context) -> void {
             StderrLines::get().flush();
             auto const & before = previous.at(static_cast<size_t>(signo));
