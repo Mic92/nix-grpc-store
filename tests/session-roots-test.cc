@@ -1,6 +1,4 @@
-// A session's paths are GC roots while it lives, also once the daemon's
-// connection is gone, and stop being roots once it ended. Against a local
-// store in a temporary directory, collected by Nix's own GC.
+// Against a local store in a temporary directory, collected by Nix's own GC.
 
 #include <cassert>
 #include <cstdio>
@@ -57,9 +55,7 @@ struct Fixture
     [[nodiscard]] auto kept(const nix::StorePath & path) const -> bool { return store->isValidPath(path); }
 };
 
-// A held path is a root while its session lives, also once the connection
-// the hold used is closed (as after a restart), and not once the session
-// ended: here at the next start, past the session's ttl.
+// Also once the connection the hold used is closed, as after a restart.
 void aHeldPathIsARootUntilItsSessionEnds(const Fixture & fixture)
 {
     auto const held = fixture.add("held");

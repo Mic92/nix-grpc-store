@@ -1,19 +1,10 @@
 #pragma once
-// GC roots per client session (x-nix-session), kept until `ttl` after the
-// session's last hold. A held path is a symlink into the store in the
-// session's directory under the Nix state directory's gcroots, which Nix's GC
-// takes as a root, so no connection stays open per session and a restart
-// keeps the roots. The directory's mtime is the session's last hold.
+// GC roots per client session (x-nix-session): symlinks in a directory of its
+// own under Nix's gcroots, until `ttl` after its last hold, which is its mtime.
 //
-// A session belongs to the process that holds its directory's flock shared,
-// from its first hold until it ends the session or exits. A removal takes the
-// flock exclusive without waiting, so no process removes a session another
-// live process holds: it leaves that session to that process. It holds the
-// flock exclusive only to read the mtime and rename, so a hold waits for that
-// or, should another process lock the moved directory first, for its delete.
-// A session no process holds (its process stopped) is removed once its mtime
-// is `ttl` old, by any process here: each looks at every expiry, and stays up
-// until then. It counts toward no cap.
+// A process holds the directories of its sessions flocked shared, and a
+// removal needs the flock exclusive. So a session whose process stopped is
+// removed by any daemon on the store, once it is `ttl` old.
 
 #include <algorithm>
 #include <cerrno>
@@ -61,10 +52,8 @@ public:
     static constexpr std::chrono::seconds defaultTtl{3600};
     static constexpr size_t defaultCap = 256;
 
-    // `dir` is in the store's gcroots. Removes the sessions no process holds
-    // there whose mtime is `ttl` old and ends the others at that age. A wall
-    // clock that went back counts as no time passed; one that jumped ahead
-    // while no process held them ends them early.
+    // `dir` is in the store's gcroots. Sessions there that no process holds end
+    // once their mtime is `ttl` old.
     // NOLINTBEGIN(bugprone-easily-swappable-parameters): named at every call.
     SessionRoots(
         Open open,
@@ -86,11 +75,8 @@ public:
         removeDoomed(now);
     }
 
-    // Returns once every path is a root, for a GC that starts later and for one
-    // that is running. Not for a GC that deleted a path before this hold. A
-    // path need not be valid yet: its link roots it once it is. Also refreshes
-    // the session. No-op without a session or without paths: a writer's query
-    // that found nothing present opens no session.
+    // Refreshes the session and returns once every path is a root, also for a
+    // GC that is running, unless that has deleted it: validity is not checked.
     void hold(std::string_view session, const std::vector<nix::StorePath> & paths, Clock::time_point now = Clock::now())
     {
         if (session.empty() || paths.empty()) {
@@ -110,8 +96,7 @@ public:
             locked = held.locked;
         }
         try {
-            // Locked already, unless this is the session's first hold here or
-            // its directory was removed from outside.
+            // The first hold here, or the directory was removed from outside.
             if (!locked || !named(locked->get(), dir)) {
                 locked = std::make_shared<nix::AutoCloseFD>(lockForHold(dir));
             }
@@ -136,14 +121,12 @@ public:
         release(name, std::move(locked), true);
     }
 
-    // Ends this process's sessions past their ttl, and those whose every hold
-    // failed, and removes the sessions no process holds once their mtime is
-    // ttl old.
+    // Ends the sessions past their ttl, ours and those that no process holds,
+    // and ours without a hold that succeeded.
     auto expire(Clock::time_point now = Clock::now()) -> size_t
     {
         size_t ended = 0;
-        // Closed after the lock, with the temp roots of the sessions ended here
-        // and those evicted since the last expiry.
+        // Closed after the lock; that ends their temp roots.
         std::vector<std::shared_ptr<nix::Store>> retired;
         {
             absl::MutexLock const lock(mutex_);
@@ -182,8 +165,7 @@ private:
     {
         Clock::time_point last = Clock::time_point::min();
         unsigned holding = 0; // holds making links: while any is, neither evicted nor expired
-        // The directory, flocked shared, once a hold succeeded. Shared with the
-        // holds under way, and only ever the last one here once none is.
+        // The directory, flocked shared, once a hold succeeded.
         std::shared_ptr<nix::AutoCloseFD> locked;
     };
 
@@ -209,8 +191,7 @@ private:
                     "cannot hold session roots", dir, std::error_code(errno, std::generic_category()));
             }
             if (locked) {
-                // Not across a signal (our handlers do not restart calls):
-                // never returns the fd without the lock.
+                // Our signal handlers do not restart calls.
                 while (::flock(locked.get(), LOCK_SH) != 0) {
                     if (errno != EINTR) {
                         throw std::filesystem::filesystem_error(
@@ -231,8 +212,7 @@ private:
         return {::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
     }
 
-    // Whether `dir` still names the directory open as `file`: only a removal,
-    // which holds its flock exclusive, renames it.
+    // Whether `dir` still names the open directory `file`: removals rename it.
     static auto named(int file, const std::filesystem::path & dir) -> bool
     {
         struct stat opened{};
@@ -241,10 +221,8 @@ private:
                && opened.st_ino == current.st_ino;
     }
 
-    // Makes the links missing in `dir` (a repeat hold makes none and calls no
-    // one). Each path is a temp root on the roots connection first: a GC that
-    // is already running read the gcroots before the link, and Nix's GC keeps
-    // what it was told until it ends.
+    // Makes the links missing in `dir`. Each path is a temp root first, for a
+    // GC that has read the gcroots already.
     ABSL_LOCKS_EXCLUDED(mutex_) void makeLinks(const std::filesystem::path & dir, const std::vector<nix::StorePath> & paths)
     {
         std::vector<nix::StorePath> missing;
@@ -259,8 +237,7 @@ private:
         auto const store = roots();
         try {
 #if NIX_COMPAT_HAS_ADD_TEMP_ROOTS
-            // One call where the nix-daemon takes it (2.36 and later), which
-            // addTempRoot then knows; else addTempRoot sends each.
+            // One call from nix-daemon 2.36 on; else addTempRoot sends each.
             store->addTempRoots({missing.begin(), missing.end()});
 #endif
             for (const auto & path : missing) {
@@ -300,11 +277,8 @@ private:
         return roots_;
     }
 
-    // `locked` is the directory this hold flocked or reused, kept if the hold
-    // `succeeded`. This hold's copy, or the one it replaces, is dropped here,
-    // under the lock: once no hold is under way, the session's one fd is
-    // `held.locked`, and no other flock of ours keeps us from taking it
-    // exclusive.
+    // Keeps `locked` if the hold `succeeded`. The other is closed here, under
+    // the lock: a second flock of ours would keep end() from the exclusive one.
     ABSL_LOCKS_EXCLUDED(mutex_) void
     release(const std::string & name, std::shared_ptr<nix::AutoCloseFD> locked, bool succeeded)
     {
@@ -317,10 +291,8 @@ private:
         --held.holding;
     }
 
-    // Adds a session, evicting this process's least recently used down to the
-    // cap first. A session whose hold is under way is not evicted: with only
-    // such sessions left, this one comes in over the cap, and the next new
-    // session evicts back down.
+    // Adds a session. At the cap the least recently used one goes first, unless
+    // all have a hold under way.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto admit(const std::string & name, Clock::time_point now) -> Held &
     {
         found_.erase(name);
@@ -367,16 +339,9 @@ private:
         }
     }
 
-    // Ends the session `name` in this process: takes its directory's flock
-    // exclusive (on `locked`, ours if we held it) and moves the directory out
-    // of the way, unless another live process holds it (it is that one's), or
-    // unless, not `evicting`, its mtime is less than ttl old (no process holds
-    // it: it is ended at that age). Its links stop being roots once
-    // removeDoomed() deletes them, outside mutex_ and outside any writer's
-    // call. So does every temp root of the roots connection, which the next
-    // hold that makes links opens again; it is closed outside mutex_ too
-    // (retired_). A directory we cannot move keeps its roots, but must not
-    // stop expiry: it is tried again after ttl.
+    // Moves the directory of `name` away for removeDoomed(), unless another
+    // process holds it or, not `evicting`, it is younger than ttl. One that
+    // cannot be moved is tried again after ttl. `locked`: our flock, if any.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void end(
         const std::string & name,
         nix::AutoCloseFD locked,
@@ -387,8 +352,8 @@ private:
         auto const dir = dir_ / name;
         if (!locked) {
             locked = openDirectory(dir);
-            // Not a directory, so no hold's: a link here would root its target
-            // for good, and anything here fails the session's holds.
+            // Not a directory, so not ours: it would fail our holds, and a link
+            // would root its target for good.
             if (!locked && (errno == ENOTDIR || errno == ELOOP)) {
                 std::error_code error;
                 std::filesystem::remove(dir, error);
@@ -411,7 +376,7 @@ private:
             found_.insert_or_assign(name, now - std::chrono::duration_cast<Clock::duration>(age));
             return;
         }
-        if (roots_) {
+        if (roots_) { // its temp roots end too, the next hold opens another
             retired_.push_back(std::move(roots_));
         }
         auto doomed = dir_ / ("." + name + "." + process_ + "." + std::to_string(removed_++));
@@ -421,9 +386,8 @@ private:
             failed_.insert_or_assign(name, now);
             return;
         }
-        // Shared now: a hold waiting on it goes on to make the directory again,
-        // and another process, which deletes only what it locks exclusive,
-        // leaves it. Should one take it in between, that one deletes it.
+        // Shared, so that a waiting hold goes on and makes the directory again.
+        // A process that takes it exclusive in between deletes it.
         if (::flock(locked.get(), LOCK_SH | LOCK_NB) != 0) {
             return;
         }
@@ -449,8 +413,7 @@ private:
         }
     }
 
-    // Names this process's moved-away directories apart from every other
-    // process's that share the directory.
+    // In the names of directories we move away: no two processes use the same.
     static auto processId() -> std::string
     {
         std::random_device random;
@@ -471,8 +434,7 @@ private:
     std::map<std::string, Clock::time_point, std::less<>> failed_ ABSL_GUARDED_BY(mutex_);
     std::vector<Doomed> doomed_ ABSL_GUARDED_BY(mutex_);
     size_t removed_ ABSL_GUARDED_BY(mutex_) = 0;
-    // The connection holds add temp roots on (see end()), and one to close
-    // outside the lock.
+    // The connection for temp roots, and those to close outside the lock.
     std::shared_ptr<nix::Store> roots_ ABSL_GUARDED_BY(mutex_);
     std::vector<std::shared_ptr<nix::Store>> retired_ ABSL_GUARDED_BY(mutex_);
 };

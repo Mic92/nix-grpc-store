@@ -1326,10 +1326,8 @@ auto lookupCache() -> std::unique_ptr<nix::AutoDelete>
     return temporary;
 }
 
-// Session roots: a directory of ours in the gcroots of the store's state
-// directory, which Nix's GC searches. Made here where we may (a store we
-// own); a deployment makes it for us otherwise. Without it, and for a store
-// elsewhere (ssh-ng), a daemon still starts, and writers' holds fail.
+// The directory for session roots in the store's gcroots. Where we may not make
+// it, the deployment does. Without it a daemon starts, and holds fail.
 auto sessionsDir(const std::string & storeUri) -> std::optional<std::filesystem::path>
 {
     // Opening it connects to nothing yet.
