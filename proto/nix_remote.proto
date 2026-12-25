@@ -176,13 +176,15 @@ message Want {
   // Seconds the scheduler keeps this client's builds once its stream ended, as
   // the latest Want on it says: a queued one keeps its place, an assigned one
   // its worker, but a running one still ends with its last call. Ignored from
-  // an untrusted caller. A Cancel ends the keeping. 0: not kept.
+  // an untrusted caller. 0: not kept.
   uint32 linger_s = 9;
   // Names the lease that linger_s is for, one for a chain of clients, so that
-  // Release can end it early. At most 128 bytes, or nothing is kept.
+  // Release can end it early (not if empty). Over 128 bytes: nothing is kept.
   string lease_id = 10;
 }
 
+// Takes back this stream's Want, without one does nothing. From a trusted
+// caller it also ends the drv's keeping, except under another lease_id.
 message Cancel {
   string drv_path = 1;
 }
