@@ -267,18 +267,9 @@ namespace {
 constexpr auto lingerEnv = "NIX_GRPC_LINGER";
 constexpr auto leaseEnv = "NIX_GRPC_LEASE";
 
-// `grpc-linger`: seconds the scheduler is asked to keep a build of this
-// client's once the client leaves, because it will ask for it again
-// (Want.linger_s): a chain of time-bounded `nix build`s, say. A build
-// still queued keeps its place; one that runs ends with its last client,
-// as the builder stops it. It lives in
-// nix::settings, not in the store URL, which `builders` shares with every
-// build on the machine: it is set per invocation (`--option grpc-linger
-// 60`), sent to the daemon with the other settings, and applied there for
-// a trusted user. The build hook the daemon starts reads its parent's
-// settings before it loads plugins (`nix __build-remote`) and so drops this
-// one; the value also goes to the environment, which the hook inherits and
-// takes the default from.
+// `grpc-linger` (Want.linger_s). Not part of the store URL, which `builders`
+// shares with every build on the machine. The build hook drops a plugin's
+// settings, so the value reaches it through the environment.
 struct LingerSetting : nix::Setting<unsigned> {
   using nix::Setting<unsigned>::Setting;
 
@@ -290,8 +281,7 @@ protected:
 };
 
 auto lingerSetting() -> LingerSetting & {
-  // Never destroyed: nix::settings keeps a pointer to it until the process
-  // exits, and may outlive a static of this plugin's.
+  // Never destroyed: nix::settings may outlive a static of this plugin's.
   static auto * const setting = new LingerSetting{ // NOLINT(cppcoreguidelines-owning-memory): never freed, see above
       &nix::settings, parseInt<unsigned>(nix::getEnv(lingerEnv).value_or("")).value_or(0), "grpc-linger",
       "Seconds a `grpc://` scheduler is asked to keep this client's builds once it leaves, because "
@@ -300,9 +290,7 @@ auto lingerSetting() -> LingerSetting & {
   return *setting;
 }
 
-// `grpc-lease`: the name of this client's chain, so that the scheduler keeps
-// a build while any chain's lease on it is live, and Release ends one chain's
-// alone (Want.lease_id). It travels as grpc-linger does.
+// `grpc-lease` (Want.lease_id). It reaches the build hook as grpc-linger does.
 struct LeaseSetting : nix::Setting<std::string> {
   using nix::Setting<std::string>::Setting;
 
@@ -355,8 +343,7 @@ extern "C" void nix_plugin_entry() {
     return;
   }
   static const nix::RegisterStoreImplementation<nix::GrpcStoreConfig> regGrpcStore;
-  // Registers grpc-linger and grpc-lease before Nix applies the nix.conf and
-  // --option values it did not know yet (initPlugins).
+  // Registers both settings before Nix applies the values it did not know yet.
   static_cast<void>(nixgrpc::lingerSeconds());
   static_cast<void>(nixgrpc::leaseId());
 }

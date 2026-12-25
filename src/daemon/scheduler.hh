@@ -558,10 +558,8 @@ struct Assign
     std::vector<ClientId> clients;
 };
 
-// Keeps a drv its clients all left, until `untilMs`, for a client that
-// comes back: one of chain `chain` (Want.lease_id; "" for clients that
-// named none), or, with `hold`, any client (the hold for a return,
-// Core::holdMs).
+// Keeps a drv that its clients left: for the chain `chain` (Want.lease_id), or,
+// with `hold`, for any client that returns (Core::holdMs).
 struct Kept
 {
     std::string chain;
@@ -569,8 +567,7 @@ struct Kept
     bool hold = false;
 };
 
-// What a client asked for its builds once it leaves: Want.lease_id and
-// Want.linger_s.
+// Want.lease_id and Want.linger_s.
 struct Linger
 {
     std::string_view chain;
@@ -592,11 +589,9 @@ struct Entry
     bool unplaceable = false; // as last told to the followers
     double holdDueMs = 0;     // when its latest hold ends
     std::vector<WorkerId> givers; // could not run it, latest last
-    // With no follower it is kept while any of these is: it waits in no
-    // line, or stays assigned. One per chain, and one hold.
+    // What keeps it without a follower: one per chain, and one hold.
     std::vector<Kept> kept;
-    // Kept at least until then, when the first of `kept` ends: its key in
-    // Core::lingering. 0: not kept.
+    // When the first of `kept` ends, its key in Core::lingering. 0: not kept.
     double keptUntilMs = 0;
 };
 
@@ -786,9 +781,8 @@ public:
     }
 
     // Worker to Revoke on, if the last follower left an assigned drv.
-    // `chain` is the canceller's if it may keep builds: then the Cancel
-    // also ends that chain's keeping of the drv, the keeping for no chain
-    // and the hold. Without it the Cancel ends only the following.
+    // `chain` is set if the canceller may keep builds: the Cancel then also
+    // ends the keeping for that chain and for no chain, and the hold.
     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
     auto cancel(ClientId client, std::string_view drvPath, std::optional<std::string_view> chain = std::nullopt)
         -> std::optional<WorkerId>
@@ -800,13 +794,9 @@ public:
         return leave(client, *found, std::nullopt, {}, chain);
     }
 
-    // `client` no longer follows `drv`: it cancelled, which ends the keeping
-    // `ends` names (cancel()), or its stream ended at `goneMs` and its
-    // chain keeps its drvs for `linger.ms`. A drv nobody follows
-    // any more stays while it is kept: queued in no line, or assigned and,
-    // after a stream's end, at least for the hold of a client's return.
-    // Otherwise a queued one is forgotten and an assigned one's worker is
-    // returned, to Revoke on after a Cancel or to hold for its return.
+    // `client` no longer follows `drv`: by a Cancel, which ends the keeping
+    // that `ends` names, or because its stream ended at `goneMs`. Returns the
+    // worker of an assigned drv that nobody follows or keeps any more.
     // `follows[client]` keeps the id until clientGone; a stale id there is
     // harmless because followers is checked, and cheaper than a linear erase per
     // cancel.
@@ -900,10 +890,9 @@ public:
         }
     }
 
-    // Ends the keeping that is over by `nowMs`, on followed drvs too. A drv
-    // nobody follows that nothing keeps any more is then forgotten if
-    // queued, and added to `held` if the hold for a return was the last
-    // to keep it, else to `lapsed`, if assigned. True if any keeping ended.
+    // Ends the keeping that is over by `nowMs`. An assigned drv that nobody
+    // follows or keeps then goes to `held` if the hold kept it last, else to
+    // `lapsed`. True if any keeping ended.
     // NOLINTBEGIN(bugprone-easily-swappable-parameters)
     auto expireLingers(
         double nowMs,
@@ -930,10 +919,8 @@ public:
         return ended;
     }
 
-    // A chain is over (Release): its keeping ends on every drv, as if its
-    // linger were over; a hold for a return is not ended. Clients of it
-    // that still follow a drv are not affected. The number of drvs it kept.
-    // O(entries).
+    // Release: ends the chain's keeping of every drv, not a hold for a return.
+    // The number of drvs it kept. O(entries).
     auto endChain(std::string_view chain, std::vector<std::pair<WorkerId, std::string>> & revokes) -> size_t
     {
         size_t ended = 0;
@@ -1511,8 +1498,7 @@ private:
         }
     }
 
-    // Nobody follows it and nothing keeps it: forget it if queued, revoke it
-    // (into `revokes`) if assigned.
+    // Forgets a queued drv nobody follows or keeps, revokes an assigned one.
     void dropUnkept(DrvId drv, std::vector<std::pair<WorkerId, std::string>> & revokes)
     {
         auto & slot = entries.at(drv);

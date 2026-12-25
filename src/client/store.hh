@@ -93,10 +93,8 @@
 using GrpcStream = grpc::ClientReaderWriter<nix::remote::Chunk, nix::remote::Chunk>;
 
 namespace nixgrpc {
-// The `grpc-linger` setting (store.cc): seconds every Want asks the scheduler
-// to keep its build once this client leaves (Want.linger_s).
+// The settings `grpc-linger` and `grpc-lease` (store.cc).
 auto lingerSeconds() -> unsigned;
-// The `grpc-lease` setting (store.cc): the lease that linger is for (Want.lease_id).
 auto leaseId() -> std::string;
 } // namespace nixgrpc
 
@@ -326,15 +324,12 @@ public:
     // restart does not fail the build; TLS rejections fail at once.
     void connect() override { isTrustedClient(); }
 
-    // Release (proto/nix_remote.proto) on a Schedule stream of its own: the
-    // number of builds the lease kept.
+    // Ends the lease, on a stream of its own. Returns how many builds it kept.
     auto releaseLease(const std::string & lease) -> uint32_t;
 
     // The tunnel is for trusted callers only, `nix store info` is for all.
-    // `nix store info` asks for it and the build hook never does, so with
-    // release-lease this first ends the grpc-lease setting's lease: the id
-    // comes from the settings (NIX_CONFIG, say), not from the store URL on
-    // the command line, where any user can read it.
+    // With release-lease it first ends the lease: `nix store info` asks for
+    // the version, the build hook never does.
     auto getVersion() -> std::optional<std::string> override {
       if (config->releaseLease.get()) {
         auto const lease = nixgrpc::leaseId();

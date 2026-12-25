@@ -773,12 +773,8 @@ auto statsOf(const Core & shard) -> Core::Stats
     return shard.stats()[{.system = "x", .features = ""}];
 }
 
-// A client that asked to have its builds kept (Want.linger_s) leaves while
-// its build waits for a slot. Kept, the build is in no queue, so no
-// dispatch pass counts or places it: the slot that frees goes to the drv
-// queued after it. The client back gets the next slot ahead of a drv that
-// came meanwhile. One nobody comes back for is forgotten once the last of
-// its clients' lingers is over, each counted from that client's leaving.
+// A kept build (Want.linger_s) is in no queue while its client is away, and
+// gets the next slot when it is back. After the last linger it is forgotten.
 void testLingerKeepsAQueuedPlace()
 {
     auto const want = [](std::string_view drv) -> Core::WantInfo {

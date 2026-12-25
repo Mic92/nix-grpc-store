@@ -38,9 +38,8 @@
 
 namespace nixgrpc {
 
-// A client message its caller's role may not send; what() names it as a
-// method. The transport answers, logs and counts it as an access denial
-// (Auth::authorize).
+// A client message that its caller's role may not send; what() names it as a
+// method for Auth::authorize().
 struct Refused : std::runtime_error
 {
     using std::runtime_error::runtime_error;
@@ -234,8 +233,7 @@ private:
     // Per-system gauges. O(entries), so at most once a second unless forced.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void exportStats(bool force);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void revokeOn(sched::WorkerId wid, const std::string & drvPath);
-    // Revokes a build no client follows any more and logs why: every such
-    // revoke goes through here.
+    // Revokes a build that no client follows any more, and logs why.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void revokeUnfollowed(
         sched::WorkerId wid, const std::string & drvPath, std::string_view why);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void tickLocked();
