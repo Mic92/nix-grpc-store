@@ -115,16 +115,12 @@ void Dispatcher::tickLocked()
         revokeUnfollowed(wid, drvPath, "hold_expired");
     }
     revokes.clear();
-    std::vector<std::pair<sched::WorkerId, std::string>> held;
     // Nothing else may happen for a while, so the series are exported now.
-    if (core.expireLingers(nowMs(), revokes, held)) {
+    if (core.expireLingers(nowMs(), revokes)) {
         statsPending = true;
     }
     for (const auto & [wid, drvPath] : revokes) {
         revokeUnfollowed(wid, drvPath, "linger_expired");
-    }
-    for (const auto & [wid, drvPath] : held) {
-        revokeUnfollowed(wid, drvPath, "hold_expired");
     }
     if (core.wake(nowMs())) {
         membershipChangedLocked();
@@ -766,7 +762,7 @@ void Dispatcher::onRelease(Client & client, const nix::remote::Release & release
     // clientMsgs() refused it from a caller that may not keep builds.
     auto const & lease = release.lease_id();
     std::vector<std::pair<sched::WorkerId, std::string>> revokes;
-    size_t const ended = lease.size() <= maxLeaseIdLen ? core.endChain(lease, revokes) : 0;
+    size_t const ended = lease.size() <= maxLeaseIdLen ? core.endChain(lease, nowMs(), revokes) : 0;
     for (const auto & [wid, drvPath] : revokes) {
         revokeUnfollowed(wid, drvPath, "released");
     }

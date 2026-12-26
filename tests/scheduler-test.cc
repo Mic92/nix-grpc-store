@@ -783,7 +783,6 @@ void testLingerKeepsAQueuedPlace()
     Core shard;
     std::vector<Assign> out;
     std::vector<std::pair<WorkerId, std::string>> revokes;
-    std::vector<std::pair<WorkerId, std::string>> held;
     auto const w0 = hello(shard, "w0", 1);
     shard.want(7, want("busy.drv"), 0);
     shard.dispatch(out);
@@ -806,8 +805,8 @@ void testLingerKeepsAQueuedPlace()
     shard.clientGone(3, 71e3, {.ms = 10e3});
     shard.clientGone(4, 71e3, {.ms = 20e3});
     shard.clientGone(5, 80e3, {.ms = 5e3});
-    assert(!shard.expireLingers(91e3 - 1, revokes, held) && shard.findDrv("gone.drv"));
-    assert(shard.expireLingers(91e3, revokes, held) && !shard.findDrv("gone.drv") && revokes.empty() && held.empty());
+    assert(!shard.expireLingers(91e3 - 1, revokes) && shard.findDrv("gone.drv"));
+    assert(shard.expireLingers(91e3, revokes) && !shard.findDrv("gone.drv") && revokes.empty());
 }
 
 } // namespace
