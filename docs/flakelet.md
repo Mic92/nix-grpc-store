@@ -20,5 +20,5 @@ into `systemd.services.nix-grpc-daemon.serviceConfig` go into
 | Command | Effect |
 |---|---|
 | `flakelet update nix-grpc-daemon` | Drains the builder and starts the new version. |
-| `systemctl reload nix-grpc-daemon` | Drains the builder and starts it again, for a changed `nix.conf`. |
+| `systemctl reload nix-grpc-daemon` | Drains the builder; its next start reads the changed `nix.conf`. |
 | `flakelet disable nix-grpc-daemon` | Takes the node out of the farm until `flakelet enable`. This state survives rebuilds and reboots. |
