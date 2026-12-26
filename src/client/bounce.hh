@@ -32,8 +32,7 @@ inline auto notTaken(const grpc::Status & status, bool answered) -> bool
 // to it. Or another call already builds the drv (ABORTED), and the
 // scheduler sends us there. `answered`: the worker's handler returned the
 // status (build-answer.hh), so the stream did not break under the call,
-// whatever its message quotes; a worker that predates the mark never says,
-// and its "publish failed: ..." quotes its own upload's broken stream.
+// whatever its message quotes.
 inline auto buildGoesOn(const grpc::Status & status, bool answered) -> bool
 {
     switch (status.error_code()) {
@@ -44,7 +43,7 @@ inline auto buildGoesOn(const grpc::Status & status, bool answered) -> bool
     case grpc::StatusCode::INTERNAL:
         return !answered;
     case grpc::StatusCode::UNAVAILABLE:
-        return !answered && streamBroken(status) && !status.error_message().contains("publish failed");
+        return !answered && streamBroken(status);
     default:
         return false;
     }
