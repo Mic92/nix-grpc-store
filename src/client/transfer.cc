@@ -49,8 +49,7 @@ auto GrpcStore::queryValidPathsRouted(const StorePathSet & paths, SubstituteFlag
     request.add_paths(std::string(path.to_string()));
   }
   remote::QueryValidPathsReply reply;
-  retrying("QueryValidPaths", [&] -> grpc::Status {
-    nixgrpc::Call call;
+  retrying("QueryValidPaths", [&](nixgrpc::Call & call) -> grpc::Status {
     addHeaders(call.ctx(), headers);
     reply.Clear();
     return stub->QueryValidPaths(&call.ctx(), request, &reply);
@@ -70,8 +69,7 @@ auto GrpcStore::queryMissing(const std::vector<DerivedPath> & targets)
   }
   remote::QueryMissingReply reply;
   bool unimplemented = false;
-  retrying("QueryMissing", [&] -> grpc::Status {
-    nixgrpc::Call call;
+  retrying("QueryMissing", [&](nixgrpc::Call & call) -> grpc::Status {
     reply.Clear();
     auto const status = stub->QueryMissing(&call.ctx(), request, &reply);
     unimplemented = status.error_code() == grpc::StatusCode::UNIMPLEMENTED;
@@ -126,8 +124,7 @@ auto GrpcStore::queryPathInfosNative(const StorePathSet &paths) -> PathInfoMap {
     request.add_paths(std::string(path.to_string()));
   }
   remote::QueryPathInfosReply reply;
-  retrying("QueryPathInfos", [&] -> grpc::Status {
-    nixgrpc::Call call;
+  retrying("QueryPathInfos", [&](nixgrpc::Call & call) -> grpc::Status {
     reply.Clear();
     return stub->QueryPathInfos(&call.ctx(), request, &reply);
   });
@@ -144,8 +141,7 @@ auto GrpcStore::getBuildLogExact(const StorePath & path) -> std::optional<std::s
   request.set_drv_path(std::string(path.to_string()));
   StringSink log;
   bool none = false;
-  retrying("GetBuildLog", [&] -> grpc::Status {
-    nixgrpc::Call call;
+  retrying("GetBuildLog", [&](nixgrpc::Call & call) -> grpc::Status {
     log.s.clear();
     auto reader = stub->GetBuildLog(&call.ctx(), request);
     nixgrpc::ZstdReaderSource<grpc::ClientReader<remote::GetBuildLogChunk>, remote::GetBuildLogChunk> source(
@@ -256,14 +252,14 @@ void GrpcStore::addMultipleToStoreRouted(
     for (auto & [pathInfo, pathSource] : pathsToCopy) {
       paths.emplace_back(pathInfo, ReplayableNar(std::move(pathSource), spool, pathInfo.narSize));
     }
-    retrying("AddMultipleToStore", [&] -> grpc::Status {
-      return addMultipleToStoreOnce(paths, act, repair, checkSigs, headers);
+    retrying("AddMultipleToStore", [&](nixgrpc::Call & call) -> grpc::Status {
+      return addMultipleToStoreOnce(paths, act, repair, checkSigs, headers, call);
     });
 }
 
 auto GrpcStore::addMultipleToStoreOnce(
     std::vector<std::pair<ValidPathInfo, ReplayableNar>> & paths, Activity & act, RepairFlag repair,
-    CheckSigsFlag checkSigs, const Metadata & headers) -> grpc::Status
+    CheckSigsFlag checkSigs, const Metadata & headers, nixgrpc::Call & call) -> grpc::Status
 {
     uint64_t bytesExpected = 0;
     for (auto & [pathInfo, nar] : paths) {
@@ -271,7 +267,6 @@ auto GrpcStore::addMultipleToStoreOnce(
     }
     act.setExpected(actCopyPath, bytesExpected);
 
-    nixgrpc::Call call;
     addHeaders(call.ctx(), headers);
     remote::AddMultipleReply reply;
     auto writer = stub->AddMultipleToStore(&call.ctx(), &reply);
@@ -309,7 +304,7 @@ auto GrpcStore::addMultipleToStoreOnce(
     } catch (...) {
         // The server may still be reading. A status other than our cancel
         // explains the failure better.
-        call.ctx().TryCancel();
+        call.cancel();
         auto status = writer->Finish();
         if (status.ok() || status.error_code() == grpc::StatusCode::CANCELLED) {
           throw;

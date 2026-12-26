@@ -324,7 +324,7 @@ private:
             thread.request_stop();
             std::scoped_lock const lock(callMutex);
             if (live) {
-                live->ctx().TryCancel();
+                live->cancel();
             }
         }
 
@@ -337,10 +337,11 @@ private:
             }
             {
                 std::scoped_lock const lock(callMutex);
+                live = std::make_unique<nixgrpc::Call>();
                 if (stop.stop_requested()) {
+                    live->cancel();
                     return {grpc::StatusCode::CANCELLED, "NAR fetcher shut down"};
                 }
-                live = std::make_unique<nixgrpc::Call>();
             }
             auto const reader = stub->FetchNars(&live->ctx(), request);
             if (!reader) {
@@ -380,7 +381,6 @@ private:
             try {
                 for (;;) {
                     auto const status = fetchOnce(stop);
-                    releaseCall();
                     if (!status.ok()) {
                         nix::checkInterrupt(); // our own cancel; the handler below passes it on
                     }
@@ -390,8 +390,10 @@ private:
                     // A path cut off mid-NAR cannot resume, but the ones not
                     // started yet can go on a fresh stream.
                     auto const cutOff = std::ranges::stable_partition(pending, &NarSpool::untouched, &Pending::spool);
-                    if (cutOff.begin() == pending.begin() || stop.stop_requested()
-                        || !fetcher.retry.shouldRetry(status, backoff)) {
+                    bool const retry = cutOff.begin() != pending.begin() && !stop.stop_requested()
+                                       && fetcher.retry.shouldRetry(status, *live, backoff);
+                    releaseCall();
+                    if (!retry) {
                         failAll(pending, cause);
                         return;
                     }

@@ -526,8 +526,8 @@ struct GrpcStore::Run {
 // or an RST_STREAM. It holds soft state only, so any of these is worth a
 // reconnect. Config errors (auth, TLS, bad request) are not.
 namespace {
-auto schedulerGone(const grpc::Status & status) -> bool {
-  return nixgrpc::goneAway(status) || status.error_code() == grpc::StatusCode::UNKNOWN
+auto schedulerGone(const grpc::Status & status, const nixgrpc::Call & call) -> bool {
+  return nixgrpc::goneAway(status, call) || status.error_code() == grpc::StatusCode::UNKNOWN
          || status.error_code() == grpc::StatusCode::INTERNAL;
 }
 
@@ -538,7 +538,7 @@ struct StreamEnd {
 
 // Pump one Schedule stream into `run` until it closes.
 template <typename Stream, typename Run>
-auto readSchedule(Stream & stream, Run & run, grpc::ClientContext & ctx) -> StreamEnd {
+auto readSchedule(Stream & stream, Run & run, nixgrpc::Call & call) -> StreamEnd {
   StreamEnd end;
   remote::SchedMsgs msgs;
   while (stream.Read(&msgs)) {
@@ -547,7 +547,7 @@ auto readSchedule(Stream & stream, Run & run, grpc::ClientContext & ctx) -> Stre
     if (std::ranges::any_of(msgs.msgs(), &remote::SchedMsg::has_restarting)) {
       // Leave now. A scheduler that yields to another keeps the connection open.
       end.restarting = true;
-      ctx.TryCancel();
+      call.cancel();
     }
   }
   return end;
@@ -579,12 +579,12 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
     auto stream = sched->Schedule(&call.ctx());
     run.attach(stream.get());
     debug("grpc: Schedule stream open, %d jobs", run.jobs.size());
-    auto const [answered, restarting] = readSchedule(*stream, run, call.ctx());
+    auto const [answered, restarting] = readSchedule(*stream, run, call);
     status = stream->Finish();
     if (run.detach() == 0) {
       return grpc::Status::OK;
     }
-    if (isInterrupted() || !(restarting || schedulerGone(status))) {
+    if (isInterrupted() || !(restarting || schedulerGone(status, call))) {
       return status;
     }
     bool const recovered =

@@ -395,7 +395,7 @@ if build_server
     sources : ['tests/retry-test.cc'],
     include_directories : [src_inc, include_directories('src/client')],
     cpp_args : ['-UNDEBUG'],
-    dependencies : [grpc_dep],
+    dependencies : [grpc_dep, nix_util_dep],
   ))
 
   test('call', executable('call-test',

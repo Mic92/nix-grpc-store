@@ -335,12 +335,17 @@ public:
       // off late still gets the whole budget.
       std::optional<nixgrpc::Backoff> backoff;
       for (;;) {
-        auto const status = attempt();
+        // The call ends with its attempt, not after the pause.
+        auto const [status, gone] = [&] -> std::pair<grpc::Status, bool> {
+          nixgrpc::Call call;
+          auto const result = attempt(call);
+          return {result, nixgrpc::goneAway(result, call)};
+        }();
         checkInterrupt();
         if (status.ok()) {
           everConnected = true;
         }
-        if (!nixgrpc::goneAway(status)) {
+        if (!gone) {
           checkStatus(status, what);
           return;
         }
@@ -628,7 +633,7 @@ private:
           // The pipe ends drained by the pump threads are owned by those
           // threads; touching them here would race with their own close().
           toRemote.writeSide.close();
-          call.ctx().TryCancel();
+          call.cancel();
           reader = {};
           writer = {};
           if (stream && !finished) {
@@ -766,7 +771,7 @@ private:
 
     auto addMultipleToStoreOnce(
         std::vector<std::pair<ValidPathInfo, ReplayableNar>> & paths, Activity & act, RepairFlag repair,
-        CheckSigsFlag checkSigs, const Metadata & headers) -> grpc::Status
+        CheckSigsFlag checkSigs, const Metadata & headers, nixgrpc::Call & call) -> grpc::Status
 ;
 
 public:
