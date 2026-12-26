@@ -173,8 +173,18 @@ message Want {
   // The assignment this client got for the drv and whose worker would not
   // serve it. The scheduler places the drv on another worker.
   uint64 refused = 11;
+  // Seconds the scheduler keeps this client's builds once its stream ended, as
+  // the latest Want on it says: a queued one keeps its place, an assigned one
+  // its worker, but a running one still ends with its last call. Ignored from
+  // an untrusted caller. 0: not kept.
+  uint32 linger_s = 9;
+  // Names the lease that linger_s is for, one for a chain of clients, so that
+  // Release can end it early (not if empty).
+  string lease_id = 10;
 }
 
+// Takes back this stream's Want, without one does nothing. From a trusted
+// caller it also ends the drv's keeping, except under another lease_id.
 message Cancel {
   string drv_path = 1;
 }
@@ -183,7 +193,15 @@ message ClientMsg {
   oneof msg {
     Want want = 1;
     Cancel cancel = 2;
+    Release release = 3;
   }
+}
+
+// Ends a lease on every build it keeps; a build that a client still follows
+// goes on. Answered by Released; an older scheduler ends the stream without
+// it once the client half-closes. Alone in its batch, from a trusted caller.
+message Release {
+  string lease_id = 1;
 }
 
 message Assigned {
@@ -216,6 +234,12 @@ message Placeable {
   string drv_path = 1;
 }
 
+// A Release applied: the lease kept this many builds.
+message Released {
+  string lease_id = 1;
+  uint32 builds = 2;
+}
+
 message SchedMsg {
   oneof msg {
     Assigned assigned = 1;
@@ -223,6 +247,7 @@ message SchedMsg {
     Unplaceable unplaceable = 3;
     Restarting restarting = 4;
     Placeable placeable = 5;
+    Released released = 6;
   }
 }
 

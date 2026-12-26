@@ -169,6 +169,18 @@ private:
         "nar-connections",
         "Number of parallel TCP connections used for NAR downloads."};
 
+    Setting<unsigned> linger{this, 0, "linger",
+        "Seconds the scheduler is asked to keep this client's builds once it leaves, because it will "
+        "ask for them again. Honoured only for a caller the scheduler trusts."};
+
+    Setting<std::string> lease{this, "", "lease",
+        "Names the chain of clients that `linger` is for, the same for each of them."};
+
+    Setting<bool> releaseLease{this, false, "release-lease",
+        "Asking the store's version (`nix store info`) ends the lease that `lease` names on the "
+        "scheduler: builds kept only for it are let go. Fails unless `lease` is set and a scheduler "
+        "that trusts the caller answers. A build never ends a lease, whatever its `builders` URL says."};
+
 public:
     explicit GrpcStoreConfig(const Params & params)
         : StoreConfig(NIX_COMPAT_STORE_CONFIG_ARGS(params))
@@ -312,8 +324,21 @@ public:
     // restart does not fail the build; TLS rejections fail at once.
     void connect() override { isTrustedClient(); }
 
+    // Ends the lease, on a stream of its own. Returns how many builds it kept.
+    auto releaseLease(const std::string & lease) -> uint32_t;
+
     // The tunnel is for trusted callers only, `nix store info` is for all.
+    // With release-lease it first ends the lease: `nix store info` asks for
+    // the version, the build hook never does.
     auto getVersion() -> std::optional<std::string> override {
+      if (config->releaseLease.get()) {
+        auto const lease = config->lease.get();
+        if (lease.empty()) {
+          throw Error("release-lease: no lease to end, `lease` is empty");
+        }
+        auto const builds = releaseLease(lease);
+        notice("released lease on %s: %d builds", config->authority.to_string(), builds);
+      }
       if (isTrustedClient() != Trusted) {
         return std::nullopt;
       }
