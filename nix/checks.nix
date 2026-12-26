@@ -31,16 +31,6 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     HOME=$TMPDIR ${packages.nix-with-plugin}/bin/nix --extra-experimental-features nix-command \
       store info --store 'grpc://127.0.0.1:1?insecure=1' 2>log || true
     grep -q "gRPC StoreInfo" log
-
-    # --option grpc-linger reaches the environment that the build hook inherits;
-    # the setting is read from there, and from NIX_CONFIG.
-    nix="${packages.nix-with-plugin}/bin/nix --extra-experimental-features nix-command"
-    sent=$(HOME=$TMPDIR $nix --option grpc-linger 7 eval --impure --raw --store dummy:// \
-      --expr 'builtins.getEnv "NIX_GRPC_LINGER"')
-    taken=$(HOME=$TMPDIR NIX_GRPC_LINGER=9 $nix config show grpc-linger)
-    conf=$(HOME=$TMPDIR NIX_CONFIG='grpc-linger = 5' $nix config show grpc-linger)
-    echo "grpc-linger: sent $sent, taken $taken, conf $conf"
-    test "$sent $taken $conf" = "7 9 5"
     touch $out
   '';
   nix-tools-with-plugin = pkgs.runCommand "nix-tools-with-plugin-check" { } ''

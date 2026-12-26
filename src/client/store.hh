@@ -92,12 +92,6 @@
 
 using GrpcStream = grpc::ClientReaderWriter<nix::remote::Chunk, nix::remote::Chunk>;
 
-namespace nixgrpc {
-// The settings `grpc-linger` and `grpc-lease` (store.cc).
-auto lingerSeconds() -> unsigned;
-auto leaseId() -> std::string;
-} // namespace nixgrpc
-
 namespace nix {
 
 // Follows Nix's own StoreConfig pattern (e.g. DummyStoreConfig).
@@ -175,11 +169,17 @@ private:
         "nar-connections",
         "Number of parallel TCP connections used for NAR downloads."};
 
+    Setting<unsigned> linger{this, 0, "linger",
+        "Seconds the scheduler is asked to keep this client's builds once it leaves, because it will "
+        "ask for them again. Honoured only for a caller the scheduler trusts."};
+
+    Setting<std::string> lease{this, "", "lease",
+        "Names the chain of clients that `linger` is for, the same for each of them."};
+
     Setting<bool> releaseLease{this, false, "release-lease",
-        "Asking the store's version (`nix store info`) ends the lease the `grpc-lease` setting names on "
-        "the scheduler: builds kept only for it are let go. Fails unless `grpc-lease` is set and a "
-        "scheduler that trusts the caller answers. A build never ends a lease, whatever its `builders` "
-        "URL says."};
+        "Asking the store's version (`nix store info`) ends the lease that `lease` names on the "
+        "scheduler: builds kept only for it are let go. Fails unless `lease` is set and a scheduler "
+        "that trusts the caller answers. A build never ends a lease, whatever its `builders` URL says."};
 
 public:
     explicit GrpcStoreConfig(const Params & params)
@@ -332,9 +332,9 @@ public:
     // the version, the build hook never does.
     auto getVersion() -> std::optional<std::string> override {
       if (config->releaseLease.get()) {
-        auto const lease = nixgrpc::leaseId();
+        auto const lease = config->lease.get();
         if (lease.empty()) {
-          throw Error("release-lease: no lease to end, the grpc-lease setting is empty");
+          throw Error("release-lease: no lease to end, `lease` is empty");
         }
         auto const builds = releaseLease(lease);
         notice("released lease on %s: %d builds", config->authority.to_string(), builds);

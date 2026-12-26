@@ -273,8 +273,8 @@ struct GrpcStore::Run {
     want->set_cp_hint_ms(job.cpHintMs);
     want->set_build_mode(static_cast<uint32_t>(job.mode));
     want->set_system(job.drv.platform);
-    want->set_linger_s(nixgrpc::lingerSeconds());
-    want->set_lease_id(nixgrpc::leaseId());
+    want->set_linger_s(store.config->linger.get());
+    want->set_lease_id(store.config->lease.get());
     debug("grpc: want %s", job.drvPath.to_string());
   }
 

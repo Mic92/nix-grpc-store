@@ -402,10 +402,16 @@ access rules, set `trustClients` (see above).
     and all later ones after 4 s.
   * `max-builds` (default 64) limits concurrent `BuildDerivation`
     streams.
+  * `linger` (seconds, default 0) asks the scheduler to keep this
+    client's builds once it leaves, because it will ask for them again.
+    Only a `trusted` caller is honoured. A queued build keeps its place;
+    a build that runs still ends with its last call.
+  * `lease` names the chain that `linger` is for: one id for every
+    `nix build` of a chain that runs one after the other. Percent-encode
+    `%`, `&` and `#` in it, and in `builders` also `;` and spaces.
   * `release-lease` (default false) makes asking the store's version
     (`nix store info` among Nix's commands) first end, on the scheduler,
-    the lease the `grpc-lease` setting names; see below. A build never
-    does.
+    the lease that `lease` names; see below. A build never does.
   * `system` sends `x-nix-system` on every call, so a balancer also
     routes input uploads and substitution to a worker of that system.
     Use one `nix.buildMachines` entry per system.
@@ -413,33 +419,24 @@ access rules, set `trustClients` (see above).
     and turns on gRPC's TCP/TLS handshake tracing on stderr.
     `NIX_GRPC_DEBUG=1` does the same and also applies to the build hook.
 
-One Nix setting, not a URI parameter, asks the scheduler to keep this
-client's builds once it leaves, because it will ask for them again:
-`grpc-linger` (seconds). Set it per invocation (`--option grpc-linger
-600`) or in `NIX_CONFIG`. The scheduler honours it only from a caller
-with the `trusted` role. A queued build keeps its place; a build that
-runs still ends with its last call, as the builder stops it. A build hook
-gets the setting only from a trusted user.
-
-A second setting, `grpc-lease`, names the lease that linger is for: one
-id for every `nix build` of a chain that runs one after the other. A
-lease keeps a build until the last of its clients' lingers is over, each
-counted from when that client left. When the chain is over, end its
+A lease keeps a build until the last of its clients' lingers is over,
+each counted from when that client left. In `builders`, put both
+parameters on every entry for the farm: an entry without them sends its
+builds without them. Nix shows the store URL, the id with it, in its
+build lines, and its build hook names a lock file after the URL, so a
+`builders` URL must fit a file name. When the chain is over, end its
 lease:
 
-    NIX_CONFIG="grpc-lease = $chain" nix store info --store "grpc://host:port?release-lease=true"
+    nix store info --store "grpc://host:port?lease=$chain&release-lease=true"
 
 This prints `released lease on …: N builds`, N being the builds the
 lease kept (0 if the answer was lost and the client asked again), and
-fails if `grpc-lease` is unset, the scheduler predates leases, or the
+fails if `lease` is unset, the scheduler predates leases, or the
 caller is not `trusted` (PERMISSION_DENIED). Builds that only that lease
 kept are let go; builds a client of it still follows are not affected.
 An assigned build whose last client just left is still held for that
 client's return (60 s). The scheduler keeps no record of ended leases: a
 later Want naming the same id keeps builds again.
-Whoever knows the id and is trusted by the scheduler can end the lease,
-so set it in `NIX_CONFIG`, not on the command line. The scheduler
-does not log it.
 
 ## Server flags
 
