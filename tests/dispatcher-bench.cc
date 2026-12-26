@@ -399,7 +399,7 @@ struct Sim
             // Under the dispatcher mutex: defer like a real stream would.
             at(now, [this, cp, msg] { onSched(*cp, msg); });
             return true;
-        }, [] { std::abort(); });
+        }, [](std::string_view) { std::abort(); });
         auto n = cs->dag->ids.size();
         cs->local.reserve(n);
         cs->ids.assign(n, UINT32_MAX);

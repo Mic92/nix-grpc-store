@@ -2,6 +2,7 @@
 // Client channel setup: credential file lookup, per-call bearer token, fixed
 // routing headers and gRPC runtime lifetime.
 
+#include <atomic>
 #include <exception>
 #include <map>
 #include <memory>
@@ -30,15 +31,31 @@ namespace nixgrpc {
 // cancelled for nothing.
 class Call
 {
+  // Hides TryCancel, so a cancel goes through Call, which remembers it.
+  struct Context : grpc::ClientContext
+  {
+  private:
+    using grpc::ClientContext::TryCancel;
+  };
+  struct State
+  {
+    Context context;
+    std::atomic<bool> cancelled = false;
+    void cancel()
+    {
+      cancelled = true;
+      static_cast<grpc::ClientContext &>(context).TryCancel();
+    }
+  };
   // Shared with the callback: Nix calls it from a copy, outside its lock,
   // so it can still run after this Call unregistered it.
-  std::shared_ptr<grpc::ClientContext> context = std::make_shared<grpc::ClientContext>();
+  std::shared_ptr<State> state = std::make_shared<State>();
   std::unique_ptr<nix::InterruptCallback> onInterrupt;
 
 public:
   // Registers before checking: a signal between the two would be lost.
   Call()
-    : onInterrupt(nix::createInterruptCallback([context = context] -> void { context->TryCancel(); }))
+    : onInterrupt(nix::createInterruptCallback([state = state] -> void { state->cancel(); }))
   {
     nix::checkInterrupt();
   }
@@ -49,7 +66,9 @@ public:
   auto operator=(Call &&) -> Call & = delete;
   ~Call() = default;
 
-  [[nodiscard]] auto ctx() -> grpc::ClientContext & { return *context; }
+  [[nodiscard]] auto ctx() -> Context & { return state->context; }
+  void cancel() { state->cancel(); }
+  [[nodiscard]] auto cancelled() const -> bool { return state->cancelled; }
 };
 
 // The server rejects an expired client cert during the TLS handshake, which

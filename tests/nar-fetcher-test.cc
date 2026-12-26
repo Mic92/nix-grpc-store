@@ -24,6 +24,7 @@
 #include <nix/util/error.hh>
 #include <nix/util/serialise.hh>
 
+#include "channel.hh"
 #include "nar-fetcher.hh"
 #include "retry.hh"
 #include "nix_remote.grpc.pb.h"
@@ -120,7 +121,7 @@ constexpr std::chrono::seconds retryBudget{10};
 auto anyUnavailable() -> nixgrpc::RetryPolicy
 {
     return {
-        .retryable = [](const grpc::Status & status) -> bool {
+        .retryable = [](const grpc::Status & status, const nixgrpc::Call & /*call*/) -> bool {
             return status.error_code() == grpc::StatusCode::UNAVAILABLE;
         },
         .budget = [] -> std::chrono::milliseconds { return retryBudget; },

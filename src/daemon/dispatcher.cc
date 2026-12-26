@@ -148,7 +148,8 @@ void Dispatcher::lookupLoop()
             logLine(LogLevel::info, {{"event", "client_failed"}, {"client", std::to_string(job.client->id)}, {"error", err.what()}});
                     const Lock lock(*this);
             if (!job.client->gone) {
-                job.client->abort();
+                job.client->gone = true; // the refusal is final: of later batches only Cancels count
+                job.client->abort(err.what());
             }
         }
     }
@@ -563,7 +564,7 @@ void Dispatcher::placeabilityChangedLocked()
 
 // ------------------------------------------------------------------ clients
 
-auto Dispatcher::connectClient(ClientSend send, std::function<void()> abort, std::string_view owner) -> ClientPtr
+auto Dispatcher::connectClient(ClientSend send, std::function<void(std::string_view)> abort, std::string_view owner) -> ClientPtr
 {
     metrics.schedClients(1);
     auto client = std::make_shared<Client>();
@@ -625,12 +626,9 @@ void Dispatcher::applyClientMsgs(
     static constexpr int chunk = 256;
     for (int start = 0; start < msgs.msgs_size(); start += chunk) {
         const Lock lock(*this);
-        if (client.gone) {
-            return;
-        }
         for (int i = start; i < std::min(start + chunk, msgs.msgs_size()); i++) {
             const auto & msg = msgs.msgs(i);
-            if (msg.has_want()) {
+            if (msg.has_want() && !client.gone) { // refused, its Cancels still count
                 onWant(client, msg.want(), cached.at(static_cast<size_t>(i)));
             } else if (msg.has_cancel()) {
                 onCancel(client, msg.cancel());
@@ -676,7 +674,8 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
         client.send(reply);
         return;
     }
-    if (auto const wid = core.refuse(client.id, want.drv_path(), want.refused())) {
+    if (auto const wid =
+            core.refuse(client.id, want.drv_path(), want.refused() != 0 ? want.refused() : want.bounced_assign_id())) {
         revokeOn(*wid, want.drv_path());
         metrics.event("refused");
     }

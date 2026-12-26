@@ -12,6 +12,7 @@
 
 #include <grpcpp/support/status.h>
 
+#include "channel.hh"
 #include "retry-pause.hh"
 
 namespace nixgrpc {
@@ -57,15 +58,16 @@ inline auto credentialsFailed(const grpc::Status & status) -> std::optional<std:
 
 // A worker or the balancer restarting under us, or not reachable right now.
 // The daemon sends UNAVAILABLE only for that; TLS setup failures are config errors.
-inline auto goneAway(const grpc::Status & status) -> bool
+inline auto goneAway(const grpc::Status & status, const Call & call) -> bool
 {
     auto const & msg = status.error_message();
     switch (status.error_code()) {
     case grpc::StatusCode::UNAVAILABLE:
         return !credentialsFailed(status) && (transportError(msg) || !tlsRejected(msg));
     case grpc::StatusCode::CANCELLED:
-        // Empty: the daemon shut down before a handler took the call.
-        return msg.empty() || msg.contains("Cancelling all calls");
+        // A daemon shutting down or a peer that stopped reading, in whatever
+        // words gRPC uses, unless the call cancelled itself.
+        return !call.cancelled();
     default:
         return false;
     }
@@ -105,13 +107,14 @@ private:
 struct RetryPolicy
 {
     // Empty: never retry.
-    std::function<bool(const grpc::Status &)> retryable;
+    std::function<bool(const grpc::Status &, const Call &)> retryable;
     // Asked per call: the store allows more once the server has answered.
     std::function<std::chrono::milliseconds()> budget = [] -> std::chrono::milliseconds { return {}; };
 
-    [[nodiscard]] auto shouldRetry(const grpc::Status & status, const Backoff & backoff) const -> bool
+    [[nodiscard]] auto shouldRetry(const grpc::Status & status, const Call & call, const Backoff & backoff) const
+        -> bool
     {
-        return !status.ok() && retryable && retryable(status) && !backoff.exhausted();
+        return !status.ok() && retryable && retryable(status, call) && !backoff.exhausted();
     }
 };
 

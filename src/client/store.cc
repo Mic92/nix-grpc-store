@@ -111,8 +111,8 @@ GrpcStore::GrpcStore(const ref<const Config> &config)
           // Only paths with nothing received are fetched again, so a broken
           // stream is as safe to retry as a failed connect.
           nixgrpc::RetryPolicy{
-              .retryable = [](const grpc::Status & status) -> bool {
-                return nixgrpc::goneAway(status) || nixgrpc::streamBroken(status);
+              .retryable = [](const grpc::Status & status, const nixgrpc::Call & call) -> bool {
+                return nixgrpc::goneAway(status, call) || nixgrpc::streamBroken(status);
               },
               .budget = [this] -> std::chrono::milliseconds { return retryBudget(); }}} {
   if (config->insecure) {
@@ -187,8 +187,7 @@ auto GrpcStore::isTrustedClient() -> std::optional<TrustedFlag> {
   std::call_once(trustedOnce, [&] -> void {
     remote::StoreInfoRequest const request;
     remote::StoreInfoReply reply;
-    retrying("StoreInfo", [&] -> grpc::Status {
-      nixgrpc::Call call;
+    retrying("StoreInfo", [&](nixgrpc::Call & call) -> grpc::Status {
       return stub->StoreInfo(&call.ctx(), request, &reply);
     });
     if (reply.has_trusted()) {
