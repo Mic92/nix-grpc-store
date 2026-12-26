@@ -79,8 +79,8 @@ public:
     {
         sched::ClientId id = 0;
         ClientSend send;
-        std::function<void()> abort; // ends the stream; for errors off its thread
-        bool gone = false;  // under Dispatcher::mutex
+        std::function<void(std::string_view why)> abort; // refuses the stream; for errors off its thread
+        bool gone = false;  // detached or refused: only Cancels apply; under Dispatcher::mutex
         // Its messages in the order they came. Their lookups return in any
         // order; each is applied once every one before it has been. `order`
         // is held while a message is applied, so also across the calls
@@ -92,7 +92,7 @@ public:
     using ClientPtr = std::shared_ptr<Client>;
 
     // Clients of one `owner` share its place in the queue.
-    auto connectClient(ClientSend send, std::function<void()> abort, std::string_view owner = {}) -> ClientPtr;
+    auto connectClient(ClientSend send, std::function<void(std::string_view)> abort, std::string_view owner = {}) -> ClientPtr;
     // May hand the batch to the lookup pool; `client` is kept alive until applied.
     // One client's batches are applied in the order of these calls.
     void clientMsgs(const ClientPtr & client, const nix::remote::ClientMsgs & msgs);

@@ -13,6 +13,7 @@
 
 #include <grpcpp/support/status.h>
 
+#include "channel.hh"
 #include "retry-pause.hh"
 
 namespace nixgrpc {
@@ -58,15 +59,16 @@ inline auto credentialsFailed(const grpc::Status & status) -> std::optional<std:
 
 // A worker or the balancer restarting under us, or not reachable right now.
 // The daemon sends UNAVAILABLE only for that; TLS setup failures are config errors.
-inline auto goneAway(const grpc::Status & status) -> bool
+inline auto goneAway(const grpc::Status & status, const Call & call) -> bool
 {
     auto const & msg = status.error_message();
     switch (status.error_code()) {
     case grpc::StatusCode::UNAVAILABLE:
         return !credentialsFailed(status) && (transportError(msg) || !tlsRejected(msg));
     case grpc::StatusCode::CANCELLED:
-        // Empty: the daemon shut down before a handler took the call.
-        return msg.empty() || msg.contains("Cancelling all calls");
+        // A daemon shutting down or a peer that stopped reading, in whatever
+        // words gRPC uses, unless the call cancelled itself.
+        return !call.cancelled();
     default:
         return false;
     }
@@ -103,17 +105,16 @@ inline auto workerLeft(const grpc::Status & status) -> bool
 // Runs `upload`, the upload of a build's inputs to its assigned worker,
 // which throws a `Failed` holding the call's `status` when the call fails.
 // Returns the status of a failure that reads as a lost connection to the
-// worker (goneAway, streamBroken) or ends a call the worker took and lost
-// (`cut`), so the caller hands the build back, and OK after an upload that
-// went through. Any other failure is the worker's answer, or our own, and
-// fails the build.
+// worker (`left`, streamBroken), so the caller hands the build back, and OK
+// after an upload that went through. Any other failure is the worker's
+// answer, or our own, and fails the build.
 template<typename Failed, typename Upload>
 auto uploadOrLeft(const Upload & upload) -> grpc::Status
 {
     try {
         upload();
     } catch (const Failed & failed) {
-        if (!failed.cut && !goneAway(failed.status) && !streamBroken(failed.status)) {
+        if (!failed.left && !streamBroken(failed.status)) {
             throw;
         }
         return failed.status;
@@ -175,13 +176,13 @@ private:
 struct RetryPolicy
 {
     // Empty: never retry.
-    std::function<bool(const grpc::Status &)> retryable;
+    std::function<bool(const grpc::Status &, const Call &)> retryable;
     // Asked per call: the store allows more once the server has answered.
     std::function<std::chrono::milliseconds()> budget = [] -> std::chrono::milliseconds { return {}; };
 
-    [[nodiscard]] auto shouldRetry(const grpc::Status & status, Backoff & backoff) const -> bool
+    [[nodiscard]] auto shouldRetry(const grpc::Status & status, const Call & call, Backoff & backoff) const -> bool
     {
-        return !status.ok() && retryable && retryable(status) && !backoff.exhausted();
+        return !status.ok() && retryable && retryable(status, call) && !backoff.exhausted();
     }
 };
 

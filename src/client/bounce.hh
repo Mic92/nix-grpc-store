@@ -4,6 +4,7 @@
 
 #include <grpcpp/support/status.h>
 
+#include "channel.hh"
 #include "executor.hh"
 #include "retry.hh"
 
@@ -51,10 +52,10 @@ inline auto buildGoesOn(const grpc::Status & status, bool answered) -> bool
 
 // How a call to the assigned worker that ended with `status` bounces its
 // job; `answered` as buildGoesOn takes it.
-inline auto bounceOf(const grpc::Status & status, bool answered) -> exec::Bounce
+inline auto bounceOf(const grpc::Status & status, bool answered, const Call & call) -> exec::Bounce
 {
     bool const refused = notTaken(status, answered);
-    return {.refused = refused, .left = refused || goneAway(status), .held = buildGoesOn(status, answered)};
+    return {.refused = refused, .left = refused || goneAway(status, call), .held = buildGoesOn(status, answered)};
 }
 
 // How an upload of a build's inputs to its assigned worker that came back

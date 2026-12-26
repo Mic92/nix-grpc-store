@@ -2,6 +2,7 @@
 // Client channel setup: credential file lookup, per-call bearer token, fixed
 // routing headers and gRPC runtime lifetime.
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
@@ -29,6 +30,58 @@
 
 namespace nixgrpc {
 
+class Leave;
+
+// The only way to start an RPC: owns the ClientContext and cancels it on
+// SIGINT for as long as the call lives, so no call can forget to be
+// interruptible. Hold it only while a call runs; an idle holder would be
+// cancelled for nothing.
+class Call
+{
+  // Hides TryCancel, so a cancel goes through Call, which remembers it.
+  struct Context : grpc::ClientContext
+  {
+  private:
+    using grpc::ClientContext::TryCancel;
+  };
+  struct State
+  {
+    Context context;
+    std::atomic<bool> cancelled = false;
+    void cancel()
+    {
+      cancelled = true;
+      static_cast<grpc::ClientContext &>(context).TryCancel();
+    }
+  };
+  // Shared with the callback: Nix calls it from a copy, outside its lock,
+  // so it can still run after this Call unregistered it.
+  std::shared_ptr<State> state = std::make_shared<State>();
+  std::unique_ptr<nix::InterruptCallback> onInterrupt;
+  friend class Leave;
+
+public:
+  // Registers before checking: a signal between the two would be lost.
+  Call()
+    : onInterrupt(nix::createInterruptCallback([state = state] -> void { state->cancel(); }))
+  {
+    nix::checkInterrupt();
+  }
+
+  // A call of `run`'s: interrupts reach it through the Leave.
+  explicit Call(Leave & run);
+
+  Call(const Call &) = delete;
+  Call(Call &&) = delete;
+  auto operator=(const Call &) -> Call & = delete;
+  auto operator=(Call &&) -> Call & = delete;
+  ~Call() = default;
+
+  [[nodiscard]] auto ctx() -> Context & { return state->context; }
+  void cancel() { state->cancel(); }
+  [[nodiscard]] auto cancelled() const -> bool { return state->cancelled; }
+};
+
 // A run that has something to say before it ends, across its calls (one per
 // reconnect): the first SIGINT, or one that came before, has `run` run and
 // ends pause(); if `run` had nowhere to say it (false), the run's call in
@@ -45,7 +98,7 @@ class Leave
   {
     bool asked = false;     // an interrupt came
     bool over = false;      // the Leave ends
-    std::shared_ptr<grpc::ClientContext> current; // the call in flight
+    std::shared_ptr<Call::State> current; // the call in flight
     std::mutex mutex;       // never held while `run` runs
     std::condition_variable cv;
   };
@@ -67,14 +120,14 @@ public:
         if (!run()) {
           std::scoped_lock const lock(shared->mutex);
           if (shared->current) {
-            shared->current->TryCancel();
+            shared->current->cancel();
           }
         }
       })
     , onInterrupt(nix::createInterruptCallback([shared = shared] -> void {
         std::scoped_lock const lock(shared->mutex);
         if (std::exchange(shared->asked, true) && shared->current) {
-          shared->current->TryCancel();
+          shared->current->cancel();
         }
         shared->cv.notify_all();
       }))
@@ -111,43 +164,14 @@ public:
   }
 };
 
-// The only way to start an RPC: owns the ClientContext and cancels it on
-// SIGINT for as long as the call lives, so no call can forget to be
-// interruptible. Hold it only while a call runs; an idle holder would be
-// cancelled for nothing.
-class Call
+inline Call::Call(Leave & run)
 {
-  // Shared with the callback: Nix calls it from a copy, outside its lock,
-  // so it can still run after this Call unregistered it.
-  std::shared_ptr<grpc::ClientContext> context = std::make_shared<grpc::ClientContext>();
-  std::unique_ptr<nix::InterruptCallback> onInterrupt;
-
-public:
-  // Registers before checking: a signal between the two would be lost.
-  Call()
-    : onInterrupt(nix::createInterruptCallback([context = context] -> void { context->TryCancel(); }))
-  {
-    nix::checkInterrupt();
+  std::scoped_lock const lock(run.shared->mutex);
+  run.shared->current = state;
+  if (run.shared->asked) {
+    state->cancel();
   }
-
-  // A call of `run`'s: interrupts reach it through the Leave.
-  explicit Call(Leave & run)
-  {
-    std::scoped_lock const lock(run.shared->mutex);
-    run.shared->current = context;
-    if (run.shared->asked) {
-      context->TryCancel();
-    }
-  }
-
-  Call(const Call &) = delete;
-  Call(Call &&) = delete;
-  auto operator=(const Call &) -> Call & = delete;
-  auto operator=(Call &&) -> Call & = delete;
-  ~Call() = default;
-
-  [[nodiscard]] auto ctx() -> grpc::ClientContext & { return *context; }
-};
+}
 
 // The server rejects an expired client cert during the TLS handshake, which
 // gRPC reports only as "Socket closed", so check up front.

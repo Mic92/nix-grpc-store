@@ -1444,9 +1444,17 @@ try {
     act.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &act, nullptr);
     // Polled by the main loop so in-flight RPCs get the shutdown grace.
+    // SIGTERM and SIGINT ask the daemon to stop, whatever its parent set. A
+    // hangup drains too, since by default it would end the daemon without a
+    // drain, unless the parent ignored it, as nohup does.
     act.sa_handler = [](int) -> void { stopSignal = stopSignal + 1; };
     for (int const sig : {SIGTERM, SIGINT}) {
         sigaction(sig, &act, nullptr);
+    }
+    struct sigaction hup{};
+    sigaction(SIGHUP, nullptr, &hup);
+    if (hup.sa_handler != SIG_IGN) {
+        sigaction(SIGHUP, &act, nullptr);
     }
     // NOLINTEND(misc-include-cleaner)
 
@@ -1512,14 +1520,16 @@ try {
     builder.SetResourceQuota(quota);
     builder.SetMaxReceiveMessageSize(maxReceiveBytes);
     builder.SetMaxSendMessageSize(-1);
+    // By default gRPC sets SO_REUSEPORT: a second daemon on the port would
+    // start too and take some of the connections.
+    builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
     // A balancer keeps idle upstream connections alive with pings.
     builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
     // Builds keep streams silent for hours: drop clients that vanished without a FIN.
     builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIME_MS, nixgrpc::kKeepaliveTimeMs);
     builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, nixgrpc::kKeepaliveTimeoutMs);
     builder.AddChannelArgument(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA, 0);
-    constexpr int minPingIntervalMs = 10'000;
-    builder.AddChannelArgument(GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS, minPingIntervalMs);
+    builder.AddChannelArgument(GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS, nixgrpc::kMinPingIntervalMs);
     auto const creds = nixgrpc::makeServerCredentials(options);
     std::shared_ptr<grpc::experimental::ExternalConnectionAcceptor> acceptor;
     if (listenFds.empty()) {

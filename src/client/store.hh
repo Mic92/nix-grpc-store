@@ -200,13 +200,13 @@ public:
 struct GrpcStatusError : Error
 {
     grpc::Status status;
-    // The server took the call and it ended unanswered (GrpcStore::retryingTaken).
-    bool cut;
+    // The retry loop gave the call up as gone away or cut (GrpcStore::retryingTaken).
+    bool left;
 
-    explicit GrpcStatusError(bool cut, grpc::Status status, const HintFmt & message)
+    explicit GrpcStatusError(bool left, grpc::Status status, const HintFmt & message)
         : Error(message)
         , status(std::move(status))
-        , cut(cut)
+        , left(left)
     {
     }
 };
@@ -257,7 +257,7 @@ private:
     auto connectHint(const std::string & msg) const -> std::string
 ;
 
-    auto statusError(const grpc::Status & status, const char * opName, bool cut = false) const -> GrpcStatusError
+    auto statusError(const grpc::Status & status, const char * opName, bool left = false) const -> GrpcStatusError
 ;
 
     void checkStatus(const grpc::Status & status, const char * opName) const
@@ -330,7 +330,9 @@ public:
     static constexpr int minReconnectBackoffMs = 2000;
     template<typename F>
     void retrying(const char * what, const F & attempt) {
-      retryingTaken(what, [&](bool & /*accepted*/, bool & /*answered*/) -> grpc::Status { return attempt(); });
+      retryingTaken(what, [&](nixgrpc::Call & call, bool & /*accepted*/, bool & /*answered*/) -> grpc::Status {
+        return attempt(call);
+      });
     }
 
     // `attempt` sets `accepted` if the server took the call and `answered`
@@ -344,13 +346,18 @@ public:
         bool accepted = false;
         bool answered = false;
         auto const began = std::chrono::steady_clock::now();
-        auto const status = attempt(accepted, answered);
+        // The call ends with its attempt, not after the pause.
+        auto const [status, gone] = [&] -> std::pair<grpc::Status, bool> {
+          nixgrpc::Call call;
+          auto const result = attempt(call, accepted, answered);
+          return {result, nixgrpc::goneAway(result, call)};
+        }();
         checkInterrupt();
         if (status.ok() || accepted) {
           everConnected = true;
         }
         bool const cut = !status.ok() && accepted && !answered;
-        if (!nixgrpc::goneAway(status) && !cut) {
+        if (!gone && !cut) {
           checkStatus(status, what);
           return;
         }
@@ -358,7 +365,7 @@ public:
           backoff.exclude(std::chrono::steady_clock::now() - began);
         }
         if (backoff.exhausted()) {
-          throw statusError(status, what, cut);
+          throw statusError(status, what, true);
         }
         printError("%s: %s, retrying", config->authority.to_string(), firstLine(status.error_message()));
         std::this_thread::sleep_for(backoff.next());
@@ -532,13 +539,15 @@ public:
     auto buildOne(const StorePath & drvPath, const BasicDerivation & drv, BuildMode buildMode,
                   Store * evalStore) -> BuildResult;
 
-    auto basicForFarm(Store & evalStore, const StorePath & drvPath, const Derivation & full)
-        -> BasicDerivation;
-        auto farmJob(Store & evalStore, const StorePath & drvPath, const Derivation & full,
+    // Derivations read from the eval store. They name every output path known before the build.
+    using DrvMap = std::map<StorePath, Derivation>;
+    // `drvs` holds `drvPath` and its inputs.
+    auto basicForFarm(const DrvMap & drvs, const StorePath & drvPath) -> BasicDerivation;
+    auto farmJob(const DrvMap & drvs, const StorePath & drvPath,
                  const std::function<bool(const StorePath &)> & isJob) -> Job;
 
     auto missingInputDrvs(const std::vector<nix::DerivedPath> & reqs, nix::BuildMode buildMode,
-                          nix::Store & evalStore) -> nix::StorePathSet;
+                          nix::Store & evalStore, DrvMap & drvs) -> nix::StorePathSet;
     void loadJobs(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore,
                   std::map<StorePath, Job> & jobs);
 
@@ -635,7 +644,7 @@ private:
           // The pipe ends drained by the pump threads are owned by those
           // threads; touching them here would race with their own close().
           toRemote.writeSide.close();
-          call.ctx().TryCancel();
+          call.cancel();
           reader = {};
           writer = {};
           if (stream && !finished) {
