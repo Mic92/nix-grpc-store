@@ -50,6 +50,10 @@ void classifiesFarmErrors()
     // A call that reached a daemon as it exited idle, before any handler took it.
     assert(gone({grpc::StatusCode::CANCELLED, ""}));
     assert(gone({grpc::StatusCode::CANCELLED, "Cancelled by build hook"}));
+    // The same status from a call that cancelled itself is ours, not a peer gone away.
+    nixgrpc::Call own;
+    own.cancel();
+    assert(!nixgrpc::goneAway({grpc::StatusCode::CANCELLED, ""}, own));
     assert(nixgrpc::streamBroken({grpc::StatusCode::UNKNOWN, "Stream removed (Socket closed)"}));
     assert(!nixgrpc::streamBroken(unavailable("Getting metadata from plugin failed with error: token file '/run/Stream removed/token' is empty or multi-line")));
 }
