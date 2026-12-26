@@ -103,13 +103,13 @@ void Dispatcher::tick()
 
 void Dispatcher::tickLocked()
 {
-    std::vector<std::pair<sched::WorkerId, std::string>> revokes;
+    std::vector<sched::Core::Revoke> revokes;
     if (core.expire(nowMs(), revokes)) {
         dispatchLocked();
         placeabilityChangedLocked();
     }
-    for (const auto & [wid, drvPath] : revokes) {
-        revokeOn(wid, drvPath);
+    for (const auto & rev : revokes) {
+        revokeOn(rev.worker, rev.drvPath, rev.onceUncalled);
     }
     if (core.wake(nowMs())) {
         membershipChangedLocked();
@@ -141,14 +141,15 @@ void Dispatcher::lookupLoop()
         try {
             auto const startMs = nowMs();
             lookupQueuedSeconds.Observe((startMs - job.sinceMs) / msPerSecond);
-            auto const cached = lookup(job.msgs);
+            auto cached = lookup(job.pending->msgs);
             lookupCacheSeconds.Observe((nowMs() - startMs) / msPerSecond);
-            applyClientMsgs(*job.client, job.msgs, cached);
+            looked(*job.client, *job.pending, std::move(cached));
         } catch (std::exception & err) {
             logLine(LogLevel::info, {{"event", "client_failed"}, {"client", std::to_string(job.client->id)}, {"error", err.what()}});
                     const Lock lock(*this);
             if (!job.client->gone) {
-                job.client->abort();
+                job.client->gone = true; // the refusal is final: of later batches only Cancels count
+                job.client->abort(err.what());
             }
         }
     }
@@ -478,7 +479,7 @@ void Dispatcher::supersede(sched::DrvId drv, sched::WorkerId loser)
     if (loser == sched::noWorker) {
         return; // was queued: only the followers need telling
     }
-    revokeOn(loser, ent->drvPath);
+    revokeOn(loser, ent->drvPath, false);
     metrics.event("superseded");
     log(
         LogLevel::info,
@@ -488,11 +489,15 @@ void Dispatcher::supersede(sched::DrvId drv, sched::WorkerId loser)
          {"revoke", core.worker(loser).addr}});
 }
 
-void Dispatcher::revokeOn(sched::WorkerId wid, const std::string & drvPath)
+void Dispatcher::revokeOn(sched::WorkerId wid, const std::string & drvPath, bool onceUncalled)
 {
     if (auto const wit = workers.find(wid); wit != workers.end()) {
         SchedCmd cmd;
-        cmd.mutable_revoke()->set_drv_path(drvPath);
+        if (onceUncalled) {
+            cmd.mutable_revoke_uncalled()->set_drv_path(drvPath);
+        } else {
+            cmd.mutable_revoke()->set_drv_path(drvPath);
+        }
         wit->second->send(cmd);
     }
 }
@@ -563,7 +568,7 @@ void Dispatcher::placeabilityChangedLocked()
 
 // ------------------------------------------------------------------ clients
 
-auto Dispatcher::connectClient(ClientSend send, std::function<void()> abort, std::string_view owner) -> ClientPtr
+auto Dispatcher::connectClient(ClientSend send, std::function<void(std::string_view)> abort, std::string_view owner) -> ClientPtr
 {
     metrics.schedClients(1);
     auto client = std::make_shared<Client>();
@@ -610,12 +615,36 @@ void Dispatcher::clientMsgs(const ClientPtr & client, const nix::remote::ClientM
         config.present && std::ranges::any_of(msgs.msgs(), [](const nix::remote::ClientMsg & msg) -> bool {
             return msg.has_want() && wantsLookup(msg.want());
         });
-    if (needs && !lookupThreads.empty()) {
+    const bool aside = needs && !lookupThreads.empty(); // a lookup thread looks it up
+    Pending * pending = nullptr;
+    {
+        const absl::MutexLock lock(client->order);
+        if (!aside && client->pending.empty()) {
+            // Nothing of this client is before it: applied from where it is, without a copy.
+            applyClientMsgs(*client, msgs, lookup(msgs));
+            return;
+        }
+        client->pending.push_back({.msgs = msgs, .cached = {}, .ready = false});
+        pending = &client->pending.back(); // stays where it is while others come and go
+    }
+    if (aside) {
         const absl::MutexLock lock(lookupMutex);
-        lookupQueue.push_back({.client = client, .msgs = msgs, .sinceMs = nowMs()});
+        lookupQueue.push_back({.client = client, .pending = pending, .sinceMs = nowMs()});
         return;
     }
-    applyClientMsgs(*client, msgs, lookup(msgs));
+    looked(*client, *pending, lookup(msgs));
+}
+
+void Dispatcher::looked(Client & client, Pending & pending, std::vector<bool> cached)
+{
+    const absl::MutexLock lock(client.order);
+    pending.cached = std::move(cached);
+    pending.ready = true;
+    while (!client.pending.empty() && client.pending.front().ready) {
+        auto const first = std::move(client.pending.front());
+        client.pending.pop_front();
+        applyClientMsgs(client, first.msgs, first.cached);
+    }
 }
 
 void Dispatcher::applyClientMsgs(
@@ -625,12 +654,9 @@ void Dispatcher::applyClientMsgs(
     static constexpr int chunk = 256;
     for (int start = 0; start < msgs.msgs_size(); start += chunk) {
         const Lock lock(*this);
-        if (client.gone) {
-            return;
-        }
         for (int i = start; i < std::min(start + chunk, msgs.msgs_size()); i++) {
             const auto & msg = msgs.msgs(i);
-            if (msg.has_want()) {
+            if (msg.has_want() && !client.gone) { // refused, its Cancels still count
                 onWant(client, msg.want(), cached.at(static_cast<size_t>(i)));
             } else if (msg.has_cancel()) {
                 onCancel(client, msg.cancel());
@@ -676,8 +702,9 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
         client.send(reply);
         return;
     }
-    if (auto const wid = core.refuse(client.id, want.drv_path(), want.refused())) {
-        revokeOn(*wid, want.drv_path());
+    if (auto const wid =
+            core.refuse(client.id, want.drv_path(), want.refused() != 0 ? want.refused() : want.bounced_assign_id())) {
+        revokeOn(*wid, want.drv_path(), false);
         metrics.event("refused");
     }
     auto res = core.want(
@@ -707,14 +734,25 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
 void Dispatcher::onCancel(Client & client, const nix::remote::Cancel & cancel)
 {
     if (auto wid = core.cancel(client.id, cancel.drv_path())) {
-        revokeOn(*wid, cancel.drv_path());
+        revokeOn(*wid, cancel.drv_path(), false);
     }
 }
 
 void Dispatcher::clientGone(const ClientPtr & clientPtr)
 {
     auto & client = *clientPtr;
+    const absl::MutexLock order(client.order);
     const Lock lock(*this);
+    // Its Cancels that still wait behind a lookup count: the builds they
+    // name are revoked now. Left to the hold below, they would run on for
+    // a client that said it does not want them.
+    for (const auto & pending : client.pending) {
+        for (const auto & msg : pending.msgs.msgs()) {
+            if (msg.has_cancel()) {
+                onCancel(client, msg.cancel());
+            }
+        }
+    }
     client.gone = true;
     clients.erase(client.id);
     core.clientGone(client.id, nowMs());
@@ -770,7 +808,7 @@ void Dispatcher::onHello(Worker & worker, const nix::remote::Hello & hel)
          .features = {hel.features().begin(), hel.features().end()},
          .maxJobs = hel.max_jobs(),
          .running = std::move(running)},
-        superseded);
+        superseded, nowMs());
     workers[*worker.id] = &worker;
     membershipChangedLocked();
     for (auto const sup : superseded) {

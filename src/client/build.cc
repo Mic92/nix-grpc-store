@@ -46,6 +46,8 @@
 #include <nix/util/signals.hh>
 #include <nix/util/strings.hh>
 
+#include "bounce.hh"
+#include "build-answer.hh"
 #include "channel.hh"
 #include "executor.hh"
 #include "nix-compat.hh"
@@ -104,8 +106,8 @@ void GrpcStore::uploadDrvClosure(Store & evalStore, std::vector<StorePath> drvPa
 }
 
 auto GrpcStore::tryBuildDerivation(const remote::BuildDerivationRequest & request, const Metadata & headers,
-                        std::optional<BuildResult> & res, std::string & missingInput) -> grpc::Status {
-  // ^C cancels the stream so the worker stops the build at once.
+                        std::optional<BuildResult> & res, std::string & missingInput, Bounced & bounce) -> grpc::Status {
+  // ^C cancels the call; the job's Cancel (Run::leave) has the scheduler stop the build.
   nixgrpc::Call call;
   addHeaders(call.ctx(), headers);
   auto reader = stub->BuildDerivation(&call.ctx(), request);
@@ -123,6 +125,9 @@ auto GrpcStore::tryBuildDerivation(const remote::BuildDerivationRequest & reques
   if (auto const found = trailers.find("x-nix-missing-input"); found != trailers.end()) {
     missingInput.assign(found->second.data(), found->second.size());
   }
+  bounce = nixgrpc::bounceOf(status, nixgrpc::answered(call.ctx()), call);
+  // The worker had the call if it sent the build's log on it.
+  bounce.took = bounce.held && act.opened();
   return status;
 }
 
@@ -146,33 +151,36 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   }
   std::optional<BuildResult> res;
   std::string missing;
-  auto status = tryBuildDerivation(request, headers, res, missing);
+  Bounced bounce;
+  auto status = tryBuildDerivation(request, headers, res, missing, bounce);
   if (status.error_code() == grpc::StatusCode::NOT_FOUND) {
-    uploadDrvClosure(evalStore, {job.drvPath}, headers);
-    status = tryBuildDerivation(request, headers, res, missing);
+    // The upload goes to the assigned worker, which may leave under it as
+    // under BuildDerivation (uploadOrLeft).
+    status = nixgrpc::uploadOrLeft<GrpcStatusError>(
+        [&] -> void { uploadDrvClosure(evalStore, {job.drvPath}, headers); });
+    if (!status.ok()) {
+      checkInterrupt();
+      printError("%s: %s, asking the scheduler again", job.drvPath.to_string(), firstLine(status.error_message()));
+      return nixgrpc::uploadBounce(status);
+    }
+    status = tryBuildDerivation(request, headers, res, missing, bounce);
   }
   // Our own cancel ends the stream CANCELLED, and a dead worker looks the same.
   if (!status.ok()) {
     checkInterrupt();
   }
-  switch (status.error_code()) {
-  case grpc::StatusCode::FAILED_PRECONDITION: // not expected there (any more), or an input missing
-    if (!missing.empty()) {
-      return MissingInput{.path = parseStorePath(missing)};
-    }
-    [[fallthrough]];
-  case grpc::StatusCode::ABORTED:             // superseded: the scheduler already sent where to go
-  case grpc::StatusCode::UNAVAILABLE:         // worker gone or failing for a while
-  case grpc::StatusCode::CANCELLED:           // worker shut down (ours was checked above)
-  case grpc::StatusCode::UNKNOWN:             // worker died mid-stream ("Stream removed"),
-  case grpc::StatusCode::INTERNAL:            //   or RST_STREAM via the balancer
+  if (status.error_code() == grpc::StatusCode::FAILED_PRECONDITION && !missing.empty()) {
+    return MissingInput{.path = parseStorePath(missing)};
+  }
+  // Not on our own credentials, which no other worker takes either
+  // (workerLeft): the build fails at once.
+  if (nixgrpc::workerLeft(status)) {
     if (status.error_code() != grpc::StatusCode::ABORTED) {
       printError("%s: %s, asking the scheduler again", job.drvPath.to_string(), firstLine(status.error_message()));
     }
-    return Bounced{.refused = status.error_code() == grpc::StatusCode::UNAVAILABLE};
-  default:
-    checkStatus(status, "BuildDerivation");
+    return bounce;
   }
+  checkStatus(status, "BuildDerivation");
   if (!res) {
     throw Error("gRPC BuildDerivation stream ended without a result");
   }
@@ -279,8 +287,7 @@ struct GrpcStore::Run {
   // Under `mutex`. Batches stay below the server's receive limit.
   void flushLocked() {
     static constexpr size_t maxBatchBytes = 4UL << 20U;
-    auto const cancels = exe.takeCancels();
-    auto const wants = exe.takeWants();
+    auto part = exe.takeBatch();
     remote::ClientMsgs batch;
     size_t bytes = 0;
     std::vector<JobId> sent;
@@ -296,13 +303,18 @@ struct GrpcStore::Run {
       bytes = 0;
       sent.clear();
     };
-    for (auto const jid : cancels) {
+    for (auto const jid : part.cancels) {
       batch.add_msgs()->mutable_cancel()->set_drv_path(std::string(byId.at(jid)->drvPath.to_string()));
     }
-    for (auto const jid : wants) {
+    if (!part.cancels.empty()) {
+      write(); // a message of their own: see Executor::takeBatch
+      part = exe.takeBatch();
+    }
+    for (auto const jid : part.wants) {
       auto * msg = batch.add_msgs();
       fillWant(msg->mutable_want(), *byId.at(jid));
       msg->mutable_want()->set_refused(exe.refused(jid));
+      msg->mutable_want()->set_bounced_assign_id(exe.refused(jid));
       bytes += msg->ByteSizeLong();
       sent.push_back(jid);
       if (bytes >= maxBatchBytes) {
@@ -342,7 +354,7 @@ struct GrpcStore::Run {
         work->job->result = std::move(*result);
         exe.finished(work->jid, succeeded);
       } else if (const auto * bounce = std::get_if<Bounced>(&res)) {
-        exe.bounced(work->jid, std::chrono::steady_clock::now(), bounce->refused);
+        exe.bounced(work->jid, std::chrono::steady_clock::now(), *bounce);
       }
             flushLocked();
     }
@@ -360,18 +372,32 @@ struct GrpcStore::Run {
     auto const producer = work.job->farmInputs.find(path);
     if (producer == work.job->farmInputs.end()) {
       warn("%s: worker lacks '%s', uploading it again", work.job->drvPath.to_string(), pathS);
-      store.uploadDrvClosure(evalStore, {work.job->drvPath}, store.routingFor(work.job->drv, work.where.addr, work.where.system));
+      auto const status = nixgrpc::uploadOrLeft<GrpcStatusError>([&] -> void {
+        store.uploadDrvClosure(evalStore, {work.job->drvPath},
+                               store.routingFor(work.job->drv, work.where.addr, work.where.system));
+      });
+      if (!status.ok()) {
+        printError("%s: %s, asking the scheduler again", work.job->drvPath.to_string(),
+                   GrpcStore::firstLine(status.error_message()));
+        return nixgrpc::uploadBounce(status);
+      }
       return Bounced{};
     }
     warn("%s: farm lacks '%s', building '%s' too", work.job->drvPath.to_string(), pathS,
          producer->second.to_string());
     auto const drvPath = producer->second;
-    auto const full = evalStore.readDerivation(drvPath);
+    DrvMap drvs;
+    auto const & full = drvs.emplace(drvPath, evalStore.readDerivation(drvPath)).first->second;
+    nixcompat::forInputDrvs(full, [&](const StorePath & input) -> void {
+      if (!drvs.contains(input)) {
+        drvs.emplace(input, evalStore.readDerivation(input));
+      }
+    });
     std::scoped_lock const lock(mutex);
     auto const name = std::string(drvPath.to_string());
     if (!byName.contains(name)) {
       auto noJobs = [](const StorePath &) -> bool { return false; };
-      auto & job = jobs.emplace(drvPath, store.farmJob(evalStore, drvPath, full, noJobs)).first->second;
+      auto & job = jobs.emplace(drvPath, store.farmJob(drvs, drvPath, noJobs)).first->second;
       job.cpHintMs = work.job->cpHintMs + 1; // ahead of the build waiting for it
       job.mode = work.job->mode == bmRepair ? bmRepair : bmNormal; // as loadJobs
       job.cacheLost = true;
@@ -456,12 +482,33 @@ struct GrpcStore::Run {
     }
   }
 
-  void attach(grpc::ClientReaderWriter<remote::ClientMsgs, remote::SchedMsgs> * fresh) {
+  // False after an interrupt: the run leaves, and writes nothing on a
+  // stream opened since.
+  auto attach(grpc::ClientReaderWriter<remote::ClientMsgs, remote::SchedMsgs> * fresh) -> bool {
     std::scoped_lock const lock(mutex);
+    if (isInterrupted()) {
+      return false;
+    }
     stream = fresh;
     closed = false;
     exe.connected();
     flushLocked();
+    return true;
+  }
+
+  // On SIGINT, with a live stream: every job ends, and the Cancels of
+  // those the stream follows go out before WritesDone (flushLocked, no job
+  // left), so the scheduler revokes their builds and closes the stream.
+  // Without a stream, or when the write fails, nothing more is sent. False
+  // without a stream: the call that would open one is to be cancelled.
+  auto leave() -> bool {
+    std::scoped_lock const lock(mutex);
+    if (stream == nullptr) {
+      return false;
+    }
+    exe.interrupted();
+    flushLocked();
+    return true;
   }
 
   auto detach() -> size_t {
@@ -519,8 +566,8 @@ struct GrpcStore::Run {
 // or an RST_STREAM. It holds soft state only, so any of these is worth a
 // reconnect. Config errors (auth, TLS, bad request) are not.
 namespace {
-auto schedulerGone(const grpc::Status & status) -> bool {
-  return nixgrpc::goneAway(status) || status.error_code() == grpc::StatusCode::UNKNOWN
+auto schedulerGone(const grpc::Status & status, const nixgrpc::Call & call) -> bool {
+  return nixgrpc::goneAway(status, call) || status.error_code() == grpc::StatusCode::UNKNOWN
          || status.error_code() == grpc::StatusCode::INTERNAL;
 }
 
@@ -531,7 +578,7 @@ struct StreamEnd {
 
 // Pump one Schedule stream into `run` until it closes.
 template <typename Stream, typename Run>
-auto readSchedule(Stream & stream, Run & run, grpc::ClientContext & ctx) -> StreamEnd {
+auto readSchedule(Stream & stream, Run & run, nixgrpc::Call & call) -> StreamEnd {
   StreamEnd end;
   remote::SchedMsgs msgs;
   while (stream.Read(&msgs)) {
@@ -540,7 +587,7 @@ auto readSchedule(Stream & stream, Run & run, grpc::ClientContext & ctx) -> Stre
     if (std::ranges::any_of(msgs.msgs(), &remote::SchedMsg::has_restarting)) {
       // Leave now. A scheduler that yields to another keeps the connection open.
       end.restarting = true;
-      ctx.TryCancel();
+      call.cancel();
     }
   }
   return end;
@@ -562,37 +609,42 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
   // One long build may be all there is, so a long-lived stream counts as progress.
   static constexpr std::chrono::seconds healthyStream{30};
   grpc::Status status;
-  std::optional<nixgrpc::Backoff> backoff;
+  nixgrpc::Backoff backoff([this] -> std::chrono::milliseconds { return restartGrace(); });
   bool handover = false;
+  nixgrpc::Leave leave([&run] -> bool { return run.leave(); });
   for (;;) {
-    nixgrpc::Call call;
+    nixgrpc::Call call(leave);
     addHeaders(call.ctx(), headers);
     auto const before = run.progress();
     auto const opened = std::chrono::steady_clock::now();
     auto stream = sched->Schedule(&call.ctx());
-    run.attach(stream.get());
+    if (!run.attach(stream.get())) {
+      call.cancel();
+    }
     debug("grpc: Schedule stream open, %d jobs", run.jobs.size());
-    auto const [answered, restarting] = readSchedule(*stream, run, call.ctx());
+    auto const [answered, restarting] = readSchedule(*stream, run, call);
     status = stream->Finish();
     if (run.detach() == 0) {
       return grpc::Status::OK;
     }
-    if (isInterrupted() || !(restarting || schedulerGone(status))) {
+    if (isInterrupted() || !(restarting || schedulerGone(status, call))) {
       return status;
     }
     bool const recovered =
         run.progress() != before || (answered && std::chrono::steady_clock::now() - opened >= healthyStream);
-    if (!backoff || recovered) {
-      backoff.emplace(restartGrace());
+    if (recovered) {
+      backoff.renew();
     }
-    if (backoff->exhausted()) {
+    if (backoff.exhausted()) {
       return status;
     }
     // The balancer has no healthy upstream until the new leader is up, so
     // retries after an announced restart belong to the same handover.
     handover = recovered ? restarting : handover || restarting;
     logReconnect(config->authority.to_string(), status, handover);
-    std::this_thread::sleep_for(backoff->next());
+    if (leave.pause(backoff.next())) {
+      return status;
+    }
   }
 }
 
@@ -632,10 +684,17 @@ void GrpcStore::runJobs(std::map<StorePath, Job> & jobs, Store & evalStore) {
 }
 
 namespace {
-auto wantedOutputs(Store & evalStore, const DerivedPath::Built & built) -> std::map<std::string, StorePath> {
+// nullopt: `drv` has no such output, or only its build gives the path.
+auto staticOutput(const Store & store, const Derivation & drv, const std::string & name) -> std::optional<StorePath> {
+  auto const out = drv.outputs.find(name);
+  return out == drv.outputs.end() ? std::nullopt : out->second.path(store, drv.name, name);
+}
+
+auto wantedOutputs(const Store & store, const Derivation & drv, const DerivedPath::Built & built)
+    -> std::map<std::string, StorePath> {
   std::map<std::string, StorePath> wanted;
-  for (auto & [name, path] : evalStore.queryStaticPartialDerivationOutputMap(built.drvPath->getBaseStorePath())) {
-    if (path && built.outputs.contains(name)) {
+  for (const auto & [name, out] : drv.outputs) {
+    if (auto path = out.path(store, drv.name, name); path && built.outputs.contains(name)) {
       wanted.emplace(name, *path);
     }
   }
@@ -682,9 +741,12 @@ auto GrpcStore::dispatchBuild(const std::vector<DerivedPath> & reqs, BuildMode b
       auto const drvPath = built->drvPath->getBaseStorePath();
       if (auto const job = jobs.find(drvPath); job == jobs.end()) {
         // No job was created: the server already has the requested outputs.
-        static_cast<BuildResult &>(res) = nixcompat::alreadyValid(drvPath, wantedOutputs(*evalStore, *built));
+        static_cast<BuildResult &>(res) = nixcompat::alreadyValid(
+            drvPath, wantedOutputs(*this, evalStore->readDerivation(drvPath), *built));
       } else if (job->second.result) {
+        // The builder answers with every output of the derivation.
         static_cast<BuildResult &>(res) = *job->second.result;
+        nixcompat::keepBuiltOutputs(res, built->outputs);
       }
     } else if (validOpaque.contains(std::get<DerivedPath::Opaque>(req.raw()).path)) {
       nixcompat::setAlreadyValid(res);
@@ -715,10 +777,10 @@ auto GrpcStore::buildOne(const StorePath & drvPath, const BasicDerivation & drv,
   return std::move(*job.result);
 }
 
-auto GrpcStore::basicForFarm(Store & evalStore, const StorePath & drvPath, const Derivation & full)
-    -> BasicDerivation {
+auto GrpcStore::basicForFarm(const DrvMap & drvs, const StorePath & drvPath) -> BasicDerivation {
+  auto const & full = drvs.at(drvPath);
   auto basic = nixcompat::toBasicDrv(full, [&](const StorePath & dep, const std::string & output) -> StorePath {
-    auto path = evalStore.queryStaticPartialDerivationOutputMap(dep)[output];
+    auto path = staticOutput(*this, drvs.at(dep), output);
     if (!path) {
       throw Error("'%s': input '%s!%s' has no statically known path (floating content-addressed?)",
                   printStorePath(drvPath), printStorePath(dep), output);
@@ -749,26 +811,26 @@ auto GrpcStore::basicForFarm(Store & evalStore, const StorePath & drvPath, const
 // a derivation that is actually needed do we ask the server to substitute
 // what's missing, like nix does before building. Whatever can't be
 // substituted, e.g. due to an untrusted signature, gets built.
-auto GrpcStore::missingInputDrvs(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore)
-    -> StorePathSet {
-  std::map<StorePath, Derivation> drvs;
-  std::map<StorePath, std::map<std::string, std::optional<StorePath>>> outputs;
+//
+// Reads the closure of `reqs` into `drvs`.
+auto GrpcStore::missingInputDrvs(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore,
+                                 DrvMap & drvs) -> StorePathSet {
   std::function<void(const StorePath &)> collect = [&](const StorePath & drvPath) -> void {
     if (drvs.contains(drvPath)) {
       return;
     }
-    outputs.emplace(drvPath, evalStore.queryStaticPartialDerivationOutputMap(drvPath));
     auto const & full = drvs.emplace(drvPath, evalStore.readDerivation(drvPath)).first->second;
     nixcompat::forInputDrvs(full, collect);
   };
   std::map<StorePath, std::vector<StorePath>> tops;
   for (const auto & req : reqs) {
     if (const auto * built = std::get_if<DerivedPath::Built>(&req.raw())) {
-      auto & wanted = tops[built->drvPath->getBaseStorePath()];
-      for (auto & [name, path] : wantedOutputs(evalStore, *built)) {
+      auto const & drvPath = built->drvPath->getBaseStorePath();
+      collect(drvPath);
+      auto & wanted = tops[drvPath];
+      for (auto & [name, path] : wantedOutputs(*this, drvs.at(drvPath), *built)) {
         wanted.push_back(std::move(path));
       }
-      collect(built->drvPath->getBaseStorePath());
     }
   }
   return nixgrpc::missingForBuild(
@@ -777,8 +839,8 @@ auto GrpcStore::missingInputDrvs(const std::vector<DerivedPath> & reqs, BuildMod
         std::map<StorePath, std::vector<StorePath>> used;
         nixcompat::forInputOutputs(drvs.at(drvPath), [&](const StorePath & input, const std::string & name) -> void {
           auto & paths = used[input];
-          if (auto const path = outputs.at(input).find(name); path != outputs.at(input).end() && path->second) {
-            paths.push_back(*path->second);
+          if (auto path = staticOutput(*this, drvs.at(input), name)) {
+            paths.push_back(std::move(*path));
           }
         });
         return used;
@@ -787,15 +849,16 @@ auto GrpcStore::missingInputDrvs(const std::vector<DerivedPath> & reqs, BuildMod
       [&](const StorePathSet & paths) -> StorePathSet { return queryValidPaths(paths, Substitute); });
 }
 
-auto GrpcStore::farmJob(Store & evalStore, const StorePath & drvPath, const Derivation & full,
+auto GrpcStore::farmJob(const DrvMap & drvs, const StorePath & drvPath,
                         const std::function<bool(const StorePath &)> & isJob) -> Job {
-  Job job{.drvPath = drvPath, .drv = basicForFarm(evalStore, drvPath, full)};
-  nixcompat::forInputDrvs(full, [&](const StorePath & input) -> void {
+  Job job{.drvPath = drvPath, .drv = basicForFarm(drvs, drvPath)};
+  nixcompat::forInputDrvs(drvs.at(drvPath), [&](const StorePath & input) -> void {
     if (isJob(input)) {
       return;
     }
-    for (auto & [name, path] : evalStore.queryStaticPartialDerivationOutputMap(input)) {
-      if (path) {
+    const auto & drv = drvs.at(input);
+    for (const auto & [name, out] : drv.outputs) {
+      if (auto path = out.path(*this, drv.name, name)) {
         job.farmInputs.emplace(*path, input);
       }
     }
@@ -805,14 +868,15 @@ auto GrpcStore::farmJob(Store & evalStore, const StorePath & drvPath, const Deri
 
 void GrpcStore::loadJobs(const std::vector<DerivedPath> & reqs, BuildMode buildMode, Store & evalStore,
                   std::map<StorePath, Job> & jobs) {
-  auto const missing = missingInputDrvs(reqs, buildMode, evalStore);
+  DrvMap drvs;
+  auto const missing = missingInputDrvs(reqs, buildMode, evalStore, drvs);
   std::function<Job &(const StorePath &)> load = [&](const StorePath & drvPath) -> Job & {
     if (auto const found = jobs.find(drvPath); found != jobs.end()) {
       return found->second;
     }
-    auto const full = evalStore.readDerivation(drvPath);
+    const auto & full = drvs.at(drvPath);
     auto const isJob = [&](const StorePath & input) -> bool { return missing.contains(input); };
-    auto & job = jobs.emplace(drvPath, farmJob(evalStore, drvPath, full, isJob)).first->second;
+    auto & job = jobs.emplace(drvPath, farmJob(drvs, drvPath, isJob)).first->second;
     // As in nix's DerivationResolutionGoal: --repair applies to inputs too,
     // --check doesn't.
     job.mode = buildMode == bmRepair ? bmRepair : bmNormal;
