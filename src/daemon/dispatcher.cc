@@ -24,6 +24,7 @@
 #include <absl/synchronization/mutex.h>
 #include <absl/time/time.h>
 #include <nix/util/error.hh>
+#include <nix/util/hash.hh>
 #include <nix/util/strings.hh>
 #include <nix/util/types.hh>
 
@@ -39,12 +40,17 @@ using nix::remote::SchedMsg;
 
 namespace {
 constexpr size_t maxSystemLen = 64;
-// A lease id is a client's own name for its chain (a UUID, say).
-constexpr size_t maxLeaseIdLen = 128;
 constexpr double statsEveryMs = 1000;
 constexpr double msPerSecond = 1000;
 // A client whose stream broke reconnects within its backoff and Wants its
 // assigned drvs again. Until then their builds keep running.
+
+// The client's id for its chain, kept as its digest; empty for none.
+auto chainOf(std::string_view leaseId) -> std::string
+{
+    return leaseId.empty() ? std::string()
+                           : nix::hashString(nix::HashAlgorithm::SHA256, leaseId).to_string(nix::HashFormat::Nix32, false);
+}
 } // namespace
 
 Dispatcher::Dispatcher(Config config_, Metrics & metrics)
@@ -686,9 +692,9 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
     // The latest Want says, whatever its answer.
     if (client.trusted) {
         // Without a linger the client holds no lease.
-        bool const holds = want.linger_s() > 0 && want.lease_id().size() <= maxLeaseIdLen;
+        bool const holds = want.linger_s() > 0;
         client.lingerMs = holds ? static_cast<double>(want.linger_s()) * msPerSecond : 0;
-        client.chain = holds ? want.lease_id() : std::string();
+        client.chain = holds ? chainOf(want.lease_id()) : std::string();
     }
     SchedMsg reply;
     if (lettingGo) {
@@ -762,7 +768,7 @@ void Dispatcher::onRelease(Client & client, const nix::remote::Release & release
     // clientMsgs() refused it from a caller that may not keep builds.
     auto const & lease = release.lease_id();
     std::vector<std::pair<sched::WorkerId, std::string>> revokes;
-    size_t const ended = lease.size() <= maxLeaseIdLen ? core.endChain(lease, nowMs(), revokes) : 0;
+    size_t const ended = core.endChain(chainOf(lease), nowMs(), revokes);
     for (const auto & [wid, drvPath] : revokes) {
         revokeUnfollowed(wid, drvPath, "released");
     }

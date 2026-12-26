@@ -179,7 +179,7 @@ message Want {
   // an untrusted caller. 0: not kept.
   uint32 linger_s = 9;
   // Names the lease that linger_s is for, one for a chain of clients, so that
-  // Release can end it early (not if empty). Over 128 bytes: nothing is kept.
+  // Release can end it early (not if empty).
   string lease_id = 10;
 }
 

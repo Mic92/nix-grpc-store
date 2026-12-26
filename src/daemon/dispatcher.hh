@@ -83,7 +83,7 @@ public:
         bool gone = false;  // under Dispatcher::mutex
         bool trusted = false; // its Wants may have builds kept (Want.linger_s)
         double lingerMs = 0;  // under Dispatcher::mutex: what its latest Want asked
-        std::string chain;    // likewise (Want.lease_id)
+        std::string chain;    // likewise, digest of Want.lease_id
     };
 
     using ClientPtr = std::shared_ptr<Client>;
