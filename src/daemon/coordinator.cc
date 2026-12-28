@@ -57,7 +57,6 @@ using nix::remote::ClientMsgs;
 using nix::remote::SchedCmd;
 using nix::remote::SchedCmds;
 using nix::remote::SchedMsgs;
-using nix::remote::WorkerMsg;
 using nix::remote::WorkerMsgs;
 
 namespace {
@@ -183,7 +182,13 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
         std::erase_if(self.systems, [&seen](const std::string & system) -> bool { return !seen.insert(system).second; });
         self.features.append_range(nix::settings.systemFeatures.get());
         builder.emplace(std::move(self), metrics);
+        // The scheduler hears whether this builder can publish.
+        cache.onPublished([this](bool works) -> void { builder->published(works); });
         metrics.buildSlots(options.maxJobs);
+        if (!options.machinesFile.empty()) {
+            machinesFile.emplace(options.machinesFile);
+            readMachines(*builder);
+        }
     }
     if (options.scheduler) {
         Dispatcher::PresentFn present;
@@ -211,10 +216,8 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
                 builder->onRevoke(cmd.revoke());
             }
         });
-        builder->setSend([this, worker](const WorkerMsg & msg) -> bool {
-            WorkerMsgs one;
-            *one.add_msgs() = msg;
-            dispatcher->workerMsgs(*worker, one);
+        builder->setSend([this, worker](const WorkerMsgs & msgs) -> bool {
+            dispatcher->workerMsgs(*worker, msgs);
             return true;
         });
     }
@@ -318,12 +321,11 @@ void Coordinator::runRemoteSession(Builder & bld, const std::stop_token & stop)
         auto const writeMutex = std::make_shared<std::mutex>();
         auto const live = std::make_shared<std::atomic<bool>>(true);
         auto * raw = stream.get();
-        // Builders send a Done every few seconds at most. No batching needed.
-        bld.setSend([raw, writeMutex, live](const WorkerMsg & msg) -> bool {
-            WorkerMsgs one;
-            *one.add_msgs() = msg;
+        // A Done every few seconds at most goes alone; greet() sends its
+        // Hello and Load together.
+        bld.setSend([raw, writeMutex, live](const WorkerMsgs & msgs) -> bool {
             const std::scoped_lock lock(*writeMutex);
-            return *live && raw->Write(one);
+            return *live && raw->Write(msgs);
         });
         const bool helloed = bld.greet();
         if (helloed) {
@@ -387,7 +389,9 @@ void Coordinator::tick()
     if (!builder) {
         return;
     }
-    builder->tick();
+    auto & bld = *builder;
+    readMachines(bld);
+    bld.tick();
     struct statvfs vfs{};
     if (options.minFree == 0 || statvfs(options.storeDir.c_str(), &vfs) != 0) {
         return;
@@ -395,8 +399,22 @@ void Coordinator::tick()
     const bool healthy = static_cast<uint64_t>(vfs.f_bavail) * vfs.f_frsize >= options.minFree;
     if (lastHealthy.exchange(healthy) != healthy) {
         logLine(LogLevel::info, {{"event", healthy ? "healthy" : "unhealthy"}, {"reason", std::string(Builder::name(Builder::Unavailable::lowDisk))}});
-        builder->setUnavailable(Builder::Unavailable::lowDisk, !healthy);
+        bld.setUnavailable(Builder::Unavailable::lowDisk, !healthy);
     }
+}
+
+void Coordinator::readMachines(Builder & bld)
+{
+    if (!machinesFile) {
+        return;
+    }
+    auto read = machinesFile->changed();
+    if (!read) {
+        return;
+    }
+    auto const count = read->machines.size();
+    bld.setMachines(std::move(read->machines));
+    logLine(LogLevel::info, {{"event", "machines"}, {"count", std::to_string(count)}, {"error", read->error}});
 }
 
 } // namespace nixgrpc

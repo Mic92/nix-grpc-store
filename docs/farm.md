@@ -99,6 +99,12 @@ When a client loses its connection, the builder keeps the build running
 for a minute so that the client can reattach. Ctrl-C stops the build
 immediately.
 
+A build fails when the binary cache does not take its outputs. Until a
+publish works on that builder again (outputs, uploads or queries alike),
+the scheduler gives it a build only when no other builder has a free
+slot, and the balancer sends it no uploads or queries while another
+builder of its system can publish.
+
 ## Before you begin
 
 You need:
@@ -167,7 +173,8 @@ services.nix-grpc-daemon = {
 | `roles` | `builder`, `scheduler` or both (the default). Only fixed machines should have `scheduler`. |
 | `scheduler` | Where a builder finds the scheduler: that node's address, or the balancer's when several nodes have the role (see [failover](#managing-the-farm)). Unset on a node that is the only scheduler. |
 | `advertise` | The address the balancer reaches this node at. For a builder it must be `IP:port`, since the scheduler passes it to envoy as an endpoint. The address is only used for routing and grants no access. Only peers with the `trusted` role can open a session. For a scheduler node it must match its entry in the balancer's `scheduler`. |
-| `maxJobs` | Concurrent builds. Defaults to the local nix-daemon's `max-jobs`. |
+| `maxJobs` | Concurrent builds. Defaults to the local nix-daemon's `max-jobs`. A builder takes no more than its nix-daemon has build users (`nix.nrBuildUsers`, or its uid slots with `auto-allocate-uids`). |
+| `machinesFile` | For a builder whose nix-daemon hands its builds on to other machines: a JSON file that lists them, `{"machines": [{"systems": {"x86_64-linux": ["kvm"]}, "jobs": 8}]}`. Each entry has the features it offers for each system it builds, and the builds it takes at once; it must take every build of a system whose features it lists, since mandatory features cannot be stated. The builder then gets a build only while an entry that can run it has a free slot, by the scheduler's count of the builds it has there (the nix-daemon picks the machine itself). A build that only entries with `"jobs": 0` can run waits until one of them takes builds again. A build no entry can run is bounded by `maxJobs` alone. The file is read at start and whenever it changes. Without it, or while it has not yet been read, `maxJobs` alone bounds the builder; when a later read fails, the machines read last stay. |
 | `lookupThreads` | Cache lookups a scheduler runs at once for incoming build requests, 32 by default. Raise it when requests wait on a slow cache while the scheduler is idle. |
 | `minFree` | When less disk space than this is free, the node stops accepting builds until space is free again. |
 | `buildLogRetention` | How long a builder keeps Nix's build logs, `"30d"` by default. `null` keeps them forever, as Nix does. |

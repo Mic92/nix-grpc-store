@@ -260,8 +260,8 @@ private:
             },
             .abort = [] -> void {},
             .id = {}});
-        wkr.builder.setSend([&wkr](const nix::remote::WorkerMsg & msg) -> bool {
-            wkr.up.push_back(msg);
+        wkr.builder.setSend([&wkr](const nix::remote::WorkerMsgs & msgs) -> bool {
+            wkr.up.insert(wkr.up.end(), msgs.msgs().begin(), msgs.msgs().end());
             return true;
         });
         wkr.builder.greet();

@@ -517,6 +517,22 @@ fn a_finished_build_is_published_after_its_client_left() {
     wait_until_succeeds(CLIENT, &query, 120);
 }
 
+/// Uploads a new path straight to `w`, so that it publishes. Bounded below
+/// run_t's limit: it runs from guards, where a panic would abort.
+fn republish(w: Node) {
+    let _ = run_t(
+        CLIENT,
+        &[
+            "sh",
+            "-c",
+            r#"date +%s%N > /tmp/republish && timeout 100 nix copy --no-check-sigs --to "$1" "$(nix-store --add /tmp/republish)""#,
+            "sh",
+            &direct(w),
+        ],
+        120,
+    );
+}
+
 /// When niks3 can't take a build's outputs, the build fails with the upload
 /// error instead of being rebuilt on the other worker.
 #[test]
@@ -541,6 +557,11 @@ fn a_failed_upload_fails_the_build_instead_of_rebuilding_it() {
     impl Drop for Unblock {
         fn drop(&mut self) {
             block("-D");
+            // A worker whose publish failed is kept out of the way until
+            // one works there again.
+            for w in WORKERS {
+                republish(w);
+            }
         }
     }
     spawn_build("pubdown", "pubdown");

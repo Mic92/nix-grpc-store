@@ -271,7 +271,7 @@ pkgs.testers.runNixOSTest {
       };
     };
 
-  testScript = ''
+  testScript = { nodes, ... }: ''
     ${import ./lib/e2e.nix { inherit e2eTests; }}
     machine.wait_for_unit("nix-daemon.socket")
     machine.wait_for_unit("nix-grpc-daemon.socket")
@@ -282,6 +282,15 @@ pkgs.testers.runNixOSTest {
         "NGS_SIGNING_KEY": "${signingSecretKey}",
     }
   '' + pkgs.lib.optionalString (phase == "main") ''
+    # A builder without --scheduler is refused once its flags are read.
+    with subtest("no more slots than nix-daemon has build users"):
+        daemon = "${pkgs.lib.getExe nodes.machine.services.nix-grpc-daemon.package} --role builder --max-jobs 50 2>&1 || true"
+        bound = "grep 'max_jobs=50 build_users=${toString nodes.machine.nix.nrBuildUsers}'"
+        # nixbld is root's default, and the unit's user is not root.
+        unit = "runuser -u ${nodes.machine.systemd.services.nix-grpc-daemon.serviceConfig.User} --"
+        machine.succeed(f"({daemon}) | {bound}")
+        machine.succeed(f"({unit} {daemon}) | {bound}")
+
     with subtest("daemon lifecycle"):
         run_e2e({"machine": machine}, env, "lifecycle::", "--test-threads=1")
 

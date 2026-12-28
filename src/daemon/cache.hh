@@ -2,6 +2,7 @@
 // Local store plus, if configured, a niks3 binary cache. Same calls in every topology.
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -25,7 +26,6 @@
 #include <nix/util/environment-variables.hh>
 #include <nix/util/error.hh>
 #include <nix/util/sync.hh>
-#include <nix/util/terminal.hh>
 
 #include "http.hh"
 #include "logfmt.hh"
@@ -58,6 +58,7 @@ class Cache
         }
     };
     std::optional<Remote> remote;
+    std::function<void(bool)> published = [](bool) -> void {};
 
 public:
     explicit Cache(const Niks3Config & cfg)
@@ -113,7 +114,24 @@ public:
         if (!remote || paths.empty()) {
             return {};
         }
-        return (verify ? remote->verifyingPush : remote->push).pushWait(paths, cancelled);
+        PushProcess::Signatures taken;
+        try {
+            taken = (verify ? remote->verifyingPush : remote->push).pushWait(paths, cancelled);
+        } catch (CancelledWait &) {
+            throw;
+        } catch (nix::Error &) {
+            published(false);
+            throw;
+        }
+        published(true);
+        return taken;
+    }
+
+    // `went` hears whether each push worked. A wait that was given up says
+    // nothing about the cache.
+    void onPublished(std::function<void(bool)> went)
+    {
+        published = std::move(went);
     }
 
     // Keeps the log of a failed build in the cache, where `nix log` finds it.
@@ -154,7 +172,7 @@ public:
                 }
                 miss("no signature by a trusted key");
             } catch (nix::Error & err) {
-                miss(nix::filterANSIEscapes(err.info().msg.str(), true));
+                miss(err.info().msg.str());
             }
         }
         return std::nullopt;
