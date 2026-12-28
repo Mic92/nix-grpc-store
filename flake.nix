@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     # Plugins for the Nix releases in here also have to load into that Nix,
     # whose libstdc++ is older than the one in nixpkgs-unstable.
-    nixpkgs-stable.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs-stable.url = "github:NixOS/nixpkgs/nixos-26.11";
     # Build farm mode (PLAN.md). Only the NixOS test uses it.
     niks3.url = "github:Mic92/niks3";
     niks3.inputs.nixpkgs.follows = "nixpkgs";
