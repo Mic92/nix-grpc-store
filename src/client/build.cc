@@ -38,7 +38,6 @@
 #include <nix/store/store-open.hh>
 #include <nix/store/worker-protocol.hh>
 #include <nix/util/error.hh>
-#include <nix/util/finally.hh>
 #include <nix/util/repair-flag.hh>
 #include <nix/util/fmt.hh>
 #include <nix/util/logging.hh>
@@ -191,50 +190,180 @@ auto GrpcStore::localEvalStore(const StorePathSet & drvPaths) -> std::shared_ptr
 }
 
 // Wires the executor to the Schedule stream and the build threads.
-struct GrpcStore::Run {
+struct GrpcStore::Run final : GrpcStore::Session {
   using JobId = nixgrpc::exec::JobId;
 
   GrpcStore & store;
   Store & evalStore;
-  std::map<StorePath, Job> & jobs;
 
   std::mutex mutex;
   std::condition_variable cv;
   nixgrpc::exec::Executor exe;
-  std::deque<Job *> byId; // deque: build threads keep references while jobs are added
+  std::vector<Job *> byId;
+  std::deque<Job> recoveredJobs; // deque: build threads keep references while jobs are added
   std::map<std::string, JobId, std::less<>> byName;
   std::set<std::pair<JobId, StorePath>> recovered; // (job, missing input) pairs already recovered
+  bool open = true;              // more jobs may come
   bool closed = false;           // WritesDone sent
   grpc::ClientReaderWriter<remote::ClientMsgs, remote::SchedMsgs> * stream = nullptr;
+  bool ended = false;            // no scheduler any more: `status` or `error` says why
+  grpc::Status status;
+  std::exception_ptr error;
 
-  Run(GrpcStore & store, Store & evalStore, std::map<StorePath, Job> & jobs, size_t threads)
-      : store(store), evalStore(evalStore), jobs(jobs),
-        exe({.threads = threads,
+  Metadata streamHeaders;        // set before `scheduler` starts
+  std::vector<std::jthread> builders;
+  std::jthread scheduler;
+  std::jthread reaper;
+
+  Run(GrpcStore & store, Store & evalStore)
+      : store(store), evalStore(evalStore),
+        exe({.threads = 0,
              .rescheduleRetries = store.config->rescheduleRetries,
-             .keepGoing = nixcompat::keepGoing()}) {
-        std::function<JobId(Job &)> add = [&](Job & job) -> JobId {
-      auto const name = std::string(job.drvPath.to_string());
-      if (auto const found = byName.find(name); found != byName.end()) {
-        return found->second;
-      }
-      std::vector<JobId> inputs;
-      inputs.reserve(job.inputs.size());
-      for (auto * input : job.inputs) {
-        inputs.push_back(add(*input));
-      }
-      return addLocked(job, inputs);
-    };
-    for (auto & [drvPath, job] : jobs) {
-      add(job);
+             .keepGoing = nixcompat::keepGoing()}) {}
+  Run(const Run &) = delete;
+  auto operator=(const Run &) -> Run & = delete;
+  Run(Run &&) = delete;
+  auto operator=(Run &&) -> Run & = delete;
+
+  // Placed builds still finish, everything else is given up.
+  // NOLINTNEXTLINE(bugprone-exception-escape): only out of memory or a broken mutex.
+  ~Run() override {
+    {
+      std::scoped_lock const lock(mutex);
+      open = false;
+      exe.abandon();
+      flushLocked();
     }
+    join();
+  }
+
+  void join() {
+    if (scheduler.joinable()) {
+      scheduler.join();
+    }
+    builders.clear();
+    reaper = {};
+  }
+
+  void add(std::map<StorePath, Job> & jobs) override {
+    if (jobs.empty()) {
+      return;
+    }
+    auto const headers = store.routingFor(jobs.begin()->second.drv);
+    // Uploading here keeps a build from waiting on the upload of its inputs' derivations.
+    std::vector<StorePath> drvPaths;
+    drvPaths.reserve(jobs.size());
+    for (const auto & [drvPath, job] : jobs) {
+      drvPaths.push_back(drvPath);
+    }
+    store.uploadDrvClosure(evalStore, std::move(drvPaths), headers);
+
+    std::scoped_lock const lock(mutex);
+    for (auto & [drvPath, job] : jobs) {
+      addWithInputs(job);
+    }
+    auto const threads = std::min<size_t>(store.config->maxBuilds, exe.remainingJobs());
+    while (builders.size() < threads) {
+      builders.emplace_back([this] -> void { work(); });
+    }
+    exe.setThreads(builders.size());
+    if (!scheduler.joinable()) {
+      streamHeaders = headers;
+      scheduler = std::jthread([this] -> void { schedule(); });
+      reaper = std::jthread([this](const std::stop_token & stop) -> void { reapUnplaceable(stop); });
+    }
+    flushLocked();
+  }
+
+  auto wait() -> std::vector<const Job *> override {
+    std::unique_lock lock(mutex);
+    cv.wait(lock, [&] -> bool { return exe.hasDone() || ended || exe.remainingJobs() == 0; });
+    throwIfEnded();
+    std::vector<const Job *> done;
+    for (auto const jid : exe.takeDone()) {
+      collectResult(jid);
+      done.push_back(byId.at(jid));
+    }
+    return done;
+  }
+
+  void stop() override {
+    std::scoped_lock const lock(mutex);
+    exe.stop();
+    flushLocked();
+  }
+
+  // Waits for all jobs.
+  void finish() {
+    {
+      std::scoped_lock const lock(mutex);
+      open = false;
+      flushLocked();
+    }
+    join();
+    throwIfEnded();
+    for (auto const jid : exe.takeDone()) {
+      collectResult(jid);
+    }
+  }
+
+  // The jobs an ended stream leaves behind would only report a lost connection.
+  void throwIfEnded() const {
+    if (!ended) {
+      return;
+    }
+    checkInterrupt();
+    if (error) {
+      std::rethrow_exception(error);
+    }
+    if (!status.ok() && status.error_code() != grpc::StatusCode::CANCELLED) {
+      throw store.statusError(status, "Schedule");
+    }
+  }
+
+  // Thread body.
+  void schedule() {
+    grpc::Status last;
+    std::exception_ptr thrown;
+    try {
+      last = store.scheduleUntilDone(*this, streamHeaders);
+    } catch (...) {
+      thrown = std::current_exception();
+    }
+    std::scoped_lock const lock(mutex);
+    status = std::move(last);
+    error = std::move(thrown);
+    ended = true;
+    exe.abandon();
+    flushLocked();
+  }
+
+  [[nodiscard]] auto unfinished(JobId jid) const -> bool {
+    return !std::holds_alternative<nixgrpc::exec::state::Done>(exe.at(jid));
+  }
+
+  // NOLINTNEXTLINE(misc-no-recursion)
+  auto addWithInputs(Job & job) -> JobId {
+    if (auto const found = byName.find(job.drvPath.to_string());
+        found != byName.end() && (unfinished(found->second) || byId.at(found->second) == &job)) {
+      return found->second;
+    }
+    std::vector<JobId> inputs;
+    inputs.reserve(job.inputs.size());
+    for (auto * input : job.inputs) {
+      inputs.push_back(addWithInputs(*input));
+    }
+    return addLocked(job, inputs);
   }
 
   auto addLocked(Job & job, const std::vector<JobId> & inputs) -> JobId {
     auto const jid = exe.add(static_cast<double>(job.cpHintMs), inputs);
     byId.push_back(&job);
-    byName.emplace(std::string(job.drvPath.to_string()), jid);
+    byName.insert_or_assign(std::string(job.drvPath.to_string()), jid);
     return jid;
   }
+
+  [[nodiscard]] auto finishedLocked() const -> bool { return !open && exe.remainingJobs() == 0; }
 
   struct Work {
     JobId jid;
@@ -245,11 +374,11 @@ struct GrpcStore::Run {
   auto next() -> std::optional<Work> {
     std::unique_lock lock(mutex);
     for (;;) {
-      cv.wait(lock, [&] -> bool { return exe.hasReady() || exe.remainingJobs() == 0; });
+      cv.wait(lock, [&] -> bool { return exe.hasReady() || finishedLocked(); });
       if (auto job = exe.next()) {
         return Work{.jid = job->first, .job = byId.at(job->first), .where = std::move(job->second)};
       }
-      if (exe.remainingJobs() == 0) {
+      if (finishedLocked()) {
         return std::nullopt;
       }
     }
@@ -310,7 +439,7 @@ struct GrpcStore::Run {
       }
     }
     write();
-    if (exe.remainingJobs() == 0 && stream != nullptr && !closed) {
+    if (finishedLocked() && stream != nullptr && !closed) {
       closed = true;
       stream->WritesDone();
     }
@@ -369,9 +498,11 @@ struct GrpcStore::Run {
     auto const full = evalStore.readDerivation(drvPath);
     std::scoped_lock const lock(mutex);
     auto const name = std::string(drvPath.to_string());
-    if (!byName.contains(name)) {
+    // One that ended before the cache lost its output is built again.
+    if (auto const found = byName.find(name);
+        found == byName.end() || (!unfinished(found->second) && !byId.at(found->second)->cacheLost)) {
       auto noJobs = [](const StorePath &) -> bool { return false; };
-      auto & job = jobs.emplace(drvPath, store.farmJob(evalStore, drvPath, full, noJobs)).first->second;
+      auto & job = recoveredJobs.emplace_back(store.farmJob(evalStore, drvPath, full, noJobs));
       job.cpHintMs = work.job->cpHintMs + 1; // ahead of the build waiting for it
       job.mode = work.job->mode == bmRepair ? bmRepair : bmNormal; // as loadJobs
       job.cacheLost = true;
@@ -449,7 +580,7 @@ struct GrpcStore::Run {
   // Thread body: fail jobs whose Unplaceable outlived the grace.
   void reapUnplaceable(const std::stop_token & stop) {
     std::unique_lock lock(mutex);
-    while (!stop.stop_requested() && exe.remainingJobs() > 0) {
+    while (!stop.stop_requested() && !finishedLocked()) {
       auto const wake = exe.reap(std::chrono::steady_clock::now(), store.restartGrace());
       flushLocked();
       cv.wait_until(lock, wake);
@@ -464,11 +595,12 @@ struct GrpcStore::Run {
     flushLocked();
   }
 
-  auto detach() -> size_t {
+  // Whether another stream is needed.
+  auto detach() -> bool {
     std::scoped_lock const lock(mutex);
     stream = nullptr;
     exe.disconnected();
-    return exe.remainingJobs();
+    return !finishedLocked();
   }
 
   auto progress() -> uint64_t {
@@ -476,41 +608,33 @@ struct GrpcStore::Run {
     return exe.progress();
   }
 
-    void abandon() {
-    std::scoped_lock const lock(mutex);
-    exe.abandon();
-    flushLocked();
-  }
-
-    void collectResults() {
+  void collectResult(JobId jid) {
     using nixcompat::FailureStatus;
     using nixgrpc::exec::Outcome;
-    for (JobId jid = 0; jid < byId.size(); jid++) {
-      auto & job = *byId.at(jid);
-      const auto * done = std::get_if<nixgrpc::exec::state::Done>(&exe.at(jid));
-      if (job.result || done == nullptr) {
-        continue;
-      }
-      switch (done->outcome) {
-      case Outcome::cached:
-        job.result = cachedResult(job);
-        break;
-      case Outcome::dependencyFailed: {
-        auto const input = exe.failedInput(jid);
-        job.result = nixcompat::failed(
-            FailureStatus::DependencyFailed,
-            fmt("dependency '%s' failed", input ? byId.at(*input)->drvPath.to_string() : "?"));
-        break;
-      }
-      case Outcome::unplaceable:
-      case Outcome::gaveUp:
-        // nix reports only the top-level result. Say why a leaf failed.
-        printError("%s: %s", job.drvPath.to_string(), done->message);
-        [[fallthrough]];
-      default:
-        job.result = nixcompat::failed(FailureStatus::MiscFailure,
-                                       isInterrupted() ? std::string("interrupted") : done->message);
-      }
+    auto & job = *byId.at(jid);
+    const auto & done = std::get<nixgrpc::exec::state::Done>(exe.at(jid));
+    if (job.result) {
+      return;
+    }
+    switch (done.outcome) {
+    case Outcome::cached:
+      job.result = cachedResult(job);
+      break;
+    case Outcome::dependencyFailed: {
+      auto const input = exe.failedInput(jid);
+      job.result = nixcompat::failed(
+          FailureStatus::DependencyFailed,
+          fmt("dependency '%s' failed", input ? byId.at(*input)->drvPath.to_string() : "?"));
+      break;
+    }
+    case Outcome::unplaceable:
+    case Outcome::gaveUp:
+      // nix reports only the top-level result. Say why a leaf failed.
+      printError("%s: %s", job.drvPath.to_string(), done.message);
+      [[fallthrough]];
+    default:
+      job.result = nixcompat::failed(FailureStatus::MiscFailure,
+                                     isInterrupted() ? std::string("interrupted") : done.message);
     }
   }
 };
@@ -571,10 +695,10 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
     auto const opened = std::chrono::steady_clock::now();
     auto stream = sched->Schedule(&call.ctx());
     run.attach(stream.get());
-    debug("grpc: Schedule stream open, %d jobs", run.jobs.size());
+    debug("grpc: Schedule stream open");
     auto const [answered, restarting] = readSchedule(*stream, run, call.ctx());
     status = stream->Finish();
-    if (run.detach() == 0) {
+    if (!run.detach()) {
       return grpc::Status::OK;
     }
     if (isInterrupted() || !(restarting || schedulerGone(status))) {
@@ -597,38 +721,17 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
 }
 
 void GrpcStore::runJobs(std::map<StorePath, Job> & jobs, Store & evalStore) {
-  if (jobs.empty()) {
-    return;
+  Run run(*this, evalStore);
+  run.add(jobs);
+  run.finish();
+  // A request can name one, so report its result.
+  for (auto & job : run.recoveredJobs) {
+    jobs.emplace(job.drvPath, std::move(job));
   }
-  auto const threadCount = std::min<size_t>(config->maxBuilds, jobs.size());
-  Run run(*this, evalStore, jobs, threadCount);
-  auto const headers = routingFor(jobs.begin()->second.drv);
-  // Uploading here keeps a build from waiting on the upload of its inputs' derivations.
-  std::vector<StorePath> drvPaths;
-  drvPaths.reserve(jobs.size());
-  for (const auto & [drvPath, job] : jobs) {
-    drvPaths.push_back(drvPath);
-  }
-  uploadDrvClosure(evalStore, std::move(drvPaths), headers);
-  std::vector<std::jthread> threads(threadCount);
-  for (auto & thread : threads) {
-    thread = std::jthread([&run] -> void { run.work(); });
-  }
-  std::jthread reaper([&run](const std::stop_token & stop) -> void { run.reapUnplaceable(stop); });
-  std::stop_callback const wakeReaper(reaper.get_stop_token(), [&run] -> void { run.cv.notify_all(); });
-  // Also on unwind: lets the threads drain so the join in ~jthread returns.
-  Finally const abandon([&run] -> void { run.abandon(); });
+}
 
-  auto const status = scheduleUntilDone(run, headers);
-  checkInterrupt();
-  // Before the join: the abandoned jobs would only report a lost connection.
-  if (!status.ok() && status.error_code() != grpc::StatusCode::CANCELLED) {
-    throw statusError(status, "Schedule");
-  }
-  run.abandon();
-  reaper.request_stop();
-  threads.clear(); // join
-  run.collectResults();
+auto GrpcStore::openSession(Store & evalStore) -> std::unique_ptr<Session> {
+  return std::make_unique<Run>(*this, evalStore);
 }
 
 namespace {

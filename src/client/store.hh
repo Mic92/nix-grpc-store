@@ -504,6 +504,24 @@ public:
     };
     struct Run;
 
+    // Jobs on one Schedule stream, which takes more while it runs.
+    struct Session {
+      Session() = default;
+      Session(const Session &) = delete;
+      auto operator=(const Session &) -> Session & = delete;
+      Session(Session &&) = delete;
+      auto operator=(Session &&) -> Session & = delete;
+      virtual ~Session() = default;
+      // `jobs` must outlive the session. If a derivation already has an
+      // unfinished job, that one is kept.
+      virtual void add(std::map<StorePath, Job> & jobs) = 0;
+      // Blocks until jobs end. Empty: none is left.
+      virtual auto wait() -> std::vector<const Job *> = 0;
+      // Cancels what no worker runs yet.
+      virtual void stop() = 0;
+    };
+    auto openSession(Store & evalStore) -> std::unique_ptr<Session>;
+
         struct Bounced {
       bool refused = false; // the worker answered that it cannot serve builds now, or was not reachable
     };

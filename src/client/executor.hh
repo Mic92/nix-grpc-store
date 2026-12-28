@@ -35,6 +35,7 @@ enum class Outcome : uint8_t {
     unplaceable,      // no worker could take it within the grace
     gaveUp,           // bounced too often
     cancelled,        // another build failed and keep-going is off
+    withdrawn,        // the caller may add it again
 };
 
 namespace state {
@@ -151,6 +152,22 @@ public:
         [[nodiscard]] auto failedInput(JobId jid) const -> std::optional<JobId>
     {
         return jobs.at(jid).failedInput;
+    }
+
+    // Jobs that ended since the last call.
+    auto takeDone() -> std::vector<JobId>
+    {
+        return std::exchange(ended, {});
+    }
+
+    [[nodiscard]] auto hasDone() const -> bool
+    {
+        return !ended.empty();
+    }
+
+    void setThreads(size_t threads)
+    {
+        cfg.threads = threads;
     }
 
     [[nodiscard]] auto remainingJobs() const -> size_t
@@ -340,6 +357,24 @@ public:
         }
     }
 
+    // Ends a job that nothing waits for, without failing the run.
+    void withdraw(JobId jid)
+    {
+        if (std::holds_alternative<state::Running>(jobs.at(jid).state)) {
+            end(jid, {.outcome = Outcome::withdrawn, .succeeded = false, .message = {}});
+        }
+    }
+
+    // Cancels every job that no worker runs yet.
+    void stop()
+    {
+        if (!stopping) {
+            Work work;
+            stopAll(work);
+            settleAll(work);
+        }
+    }
+
     // `refused`: the worker did not start on it, so going back there is no use.
     void bounced(JobId jid, Clock::time_point now, bool refused = false)
     {
@@ -407,6 +442,7 @@ private:
     std::vector<JobId> wantable;
     std::vector<JobId> rewant;
     std::vector<JobId> cancels;
+    std::vector<JobId> ended;
     std::deque<JobId> ready;
     size_t remaining = 0;
     size_t active = 0; // Wanted, Assigned or Running
@@ -469,6 +505,20 @@ private:
     {
         Work work;
         work.emplace_back(first, std::move(done));
+        settleAll(work);
+    }
+
+    void end(JobId jid, state::Done done)
+    {
+        unfollow(jid);
+        to(jid, std::move(done));
+        remaining--;
+        progressed++;
+        ended.push_back(jid);
+    }
+
+    void settleAll(Work & work)
+    {
         while (!work.empty()) {
             auto [jid, result] = std::move(work.back());
             work.pop_back();
@@ -476,11 +526,8 @@ private:
             if (std::holds_alternative<state::Done>(job.state)) {
                 continue;
             }
-            unfollow(jid);
             bool const failed = !result.succeeded;
-            to(jid, std::move(result));
-            remaining--;
-            progressed++;
+            end(jid, std::move(result));
             releaseDependants(jid, failed, work);
             if (failed && !cfg.keepGoing && !stopping) {
                 stopAll(work);
