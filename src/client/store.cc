@@ -1,4 +1,5 @@
-// grpc:// Store: channel setup, error mapping, trust probe, worker-protocol tunnel, registration.
+// grpc:// Store: channel setup, error mapping, trust probe, worker-protocol tunnel, and the
+// entry GrpcStoreConfig::openStore (store-config.cc) loads this library for.
 
 #include "store.hh"
 
@@ -22,11 +23,9 @@
 #include <grpcpp/support/sync_stream.h>
 
 #include <nix/store/derivations.hh>
-#include <nix/store/globals.hh>
 #include <nix/store/path-info.hh>
 #include <nix/store/remote-store.hh>
 #include <nix/store/store-api.hh>
-#include <nix/store/store-registration.hh>
 #include <nix/store/worker-protocol.hh>
 #include <nix/util/error.hh>
 #include <nix/util/file-system.hh>
@@ -41,6 +40,7 @@
 #include "nix_remote.pb.h"
 #include "pump.hh"
 #include "retry.hh"
+#include "store-config.hh"
 
 namespace nix {
 
@@ -246,39 +246,14 @@ auto GrpcStore::openConnection() -> ref<RemoteStore::Connection> {
   return conn;
 }
 
-auto GrpcStoreConfig::openStore() const -> ref<Store> {
+} // namespace nix
+
+// Declared in store-config.hh.
+extern "C" void nix_grpc_store_open(const nix::GrpcStoreConfig & config, std::shared_ptr<nix::Store> & store) {
   // gRPC reads its trace settings in grpc_init().
-  if (debug) {
+  if (config.debug) {
     nixgrpc::enableGrpcTracing();
   }
   nixgrpc::retainGrpcRuntime();
-  return make_ref<GrpcStore>(ref{shared_from_this()});
-}
-
-} // namespace nix
-
-namespace {
-
-// "2.31.5" / "2.35pre20260619_f8bb823a" -> "2.31" / "2.35"
-auto majorMinor(std::string_view version) -> std::string_view {
-  auto const firstDot = version.find('.');
-  auto const end = version.find_first_not_of("0123456789", firstDot + 1);
-  return version.substr(0, end);
-}
-
-} // namespace
-
-// Called by Nix right after dlopen(). Registering here instead of in a static
-// initializer lets a version mismatch degrade to a warning.
-extern "C" void nix_plugin_entry() {
-  auto const running = majorMinor(nix::nixVersion);
-  auto const builtAgainst = majorMinor(NIX_GRPC_BUILT_AGAINST_NIX);
-  if (running != builtAgainst) {
-    nix::warn(
-        "nix-grpc-store plugin was built against Nix %s but is being loaded by Nix %s. "
-        "grpc:// stores are unavailable",
-        std::string(builtAgainst), std::string(running));
-    return;
-  }
-  static const nix::RegisterStoreImplementation<nix::GrpcStoreConfig> regGrpcStore;
+  store = std::make_shared<nix::GrpcStore>(nix::ref{config.shared_from_this()});
 }
