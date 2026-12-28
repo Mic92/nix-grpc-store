@@ -141,6 +141,14 @@ auto run() -> int
         std::println("FAIL a missing file counts as a lost nix-daemon");
         status = EXIT_FAILURE;
     }
+    // A full disk as the nix-daemon reports it: its errno does not cross.
+    nix::StringSink sent;
+    sent << nix::SysError(ENOSPC, "creating directory '/nix/var/log/nix/drvs/x'");
+    nix::StringSource received(sent.s);
+    if (!LocalStore::outOfSpace(nix::readError(received))) {
+        std::println("FAIL a full disk the nix-daemon reports does not count as out of space");
+        status = EXIT_FAILURE;
+    }
 
     if (endedUploadIsLost()) {
         std::println("FAIL an upload that ends early counts as a lost nix-daemon");

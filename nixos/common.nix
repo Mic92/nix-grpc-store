@@ -365,7 +365,8 @@ in
       type = lib.types.str;
       default = "10G";
       description = ''
-        Take no new builds below this much free space under /nix. `0` disables.
+        Take no new builds below this much free space under /nix, or
+        while no inode is free there. `0` disables both.
       '';
     };
 
