@@ -6,6 +6,7 @@
 #include <array>
 #include <cerrno>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -40,10 +41,13 @@ public:
         return nix::ref<nix::Store>(pool);
     }
 
-    // For writes (temp roots end with the caller) and anything long.
+    // For writes (temp roots end with the caller) and anything long. Its
+    // connection does not age out, also if the store URI names an age: the
+    // one that replaced it would hold none of its temp roots. Nix still
+    // replaces a connection that went bad, and its roots go with it.
     [[nodiscard]] auto scoped() const -> nix::ref<nix::Store>
     {
-        return open();
+        return open({{"max-connection-age", std::to_string(std::numeric_limits<unsigned int>::max())}});
     }
 
     // What nix says when it cannot open a connection. It reports these as a

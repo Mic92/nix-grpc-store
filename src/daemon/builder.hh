@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include <sys/types.h>
+
 #include <nix/util/sync.hh>
 
 #include "log-spill.hh"
@@ -38,6 +40,15 @@ struct Expected
     // a give-back or a Revoke: the scheduler revokes it if its client leaves.
     bool claimed = false;
     bool running = false;
+    // Not 0: it runs in that older generation of this node, which reports
+    // its end (takeover.hh). Calls for it here wait for that.
+    pid_t runsIn = 0;
+    // Calls here waiting for it while it runs in `runsIn`, which counts them
+    // as attached.
+    unsigned waiters = 0;
+    // Claimed at the generation before, by a client that has not reached us
+    // or our scheduler since: reported as claimed, given back as unclaimed.
+    bool claimedThere = false;
 
     // Second BuildDerivation for the same drv attaches here.
     struct Shared
@@ -71,6 +82,29 @@ class Builder
 public:
     // Delivers a message to the scheduler. False if no session is up.
     using SendFn = std::function<bool(const nix::remote::WorkerMsg &)>;
+
+    // A build's end as one generation of a node reports it to the next
+    // (takeover.hh): its Done, and what a caller waiting for it gets.
+    struct Ended
+    {
+        nix::remote::Done done;
+        std::array<uint64_t, 3> settings{};
+        std::string resultWire;
+    };
+    using HandOffFn = std::function<void(const Ended &)>;
+    // A claimed build that changes generation: it runs in `runsIn`, or, if 0,
+    // it is claimed but runs nowhere yet.
+    struct Moved
+    {
+        pid_t runsIn = 0;
+        uint64_t assignId = 0;
+        std::string drvPath;
+    };
+    // What the generation that runs an adopted build learns from here: the
+    // scheduler revoked it, or the first call here waits for it, or the last
+    // one stopped waiting.
+    enum class Tell : uint8_t { revoke, attach, detach };
+    using TellFn = std::function<void(pid_t runsIn, Tell what, const std::string & drvPath)>;
 
     // What the worker tells the scheduler about itself.
     struct Config
@@ -147,6 +181,32 @@ public:
     // Give back unclaimed Expects nobody came for. Called from the serve loop.
     void tick();
 
+    // A successor takes the node over. Under the lock that orders every
+    // Done: reports to `report` what it would take on (the builds running in
+    // this process as `self`, those running in older ones, and the claimed
+    // ones). If `report` says it took them, this process forgets all but its
+    // own and sends every Done to `sink` instead of the scheduler; else
+    // nothing changes. Returns what `report` said.
+    auto handOff(pid_t self, const std::function<bool(const std::vector<Moved> &)> & report, HandOffFn sink)
+        -> bool;
+    // The successor's side, before its first Hello: what handOff() reported.
+    // What it tells the older generations waits until startTelling(), once
+    // it is the main process: until then the predecessor reads nothing but
+    // its verdict's answer.
+    void adopt(const std::vector<Moved> & moved, TellFn tell);
+    void startTelling();
+    // A call here starts or stops waiting for `shared`, the build of
+    // `drvPath`: if that runs in an older generation, the first and the last
+    // tell it so.
+    void waiting(const std::string & drvPath, const std::shared_ptr<Expected::Shared> & shared, bool waits);
+    // The successor says whether a call there waits for a build that runs
+    // here: as an attached caller, it keeps the build alive.
+    void waitedFor(const std::string & drvPath, bool waits);
+    // An older generation ended one of the builds adopted from it.
+    void endedElsewhere(pid_t runsIn, const Ended & ended);
+    // That generation exited: what still ran there is given back.
+    void goneElsewhere(pid_t runsIn);
+
     // Swapped by the session thread on every (re)connect.
     void setSend(SendFn send);
     auto send(const nix::remote::WorkerMsg & msg) const -> bool;
@@ -155,14 +215,33 @@ private:
     Config config;
     Metrics & metrics;
 
+    // A record for an older generation (TellFn).
+    struct Told
+    {
+        pid_t runsIn = 0;
+        Tell what = Tell::revoke;
+        std::string drvPath;
+    };
+
     struct State
     {
         std::unordered_map<std::string, Expected> expected;
         uint64_t newestExpect = 0; // highest assign_id read in this session
+        // Shared, so that tellOut() copies it without allocating. Set by
+        // adopt(), used once startTelling() has run; that never ends.
+        std::shared_ptr<const TellFn> tellElsewhere;
+        bool telling = false;
+        // Told under the lock, sent by tellOut().
+        std::vector<Told> told;
     };
+    // Held while sending what is told: in the order told.
+    std::mutex tellOrder;
+    void tellOut();
 
     mutable nix::Sync<State> state;
     mutable nix::Sync<SendFn> sendFn;
+    // Set by handOff(): where every Done goes from then on.
+    nix::Sync<HandOffFn> handedTo;
     std::atomic<uint8_t> unavailable_{0};
     // Orders the Load messages of concurrent setUnavailable() calls, and
     // keeps them behind the Hello of their session.
@@ -180,7 +259,8 @@ private:
         uint64_t assignId,
         nix::remote::Done::Outcome outcome,
         const std::vector<std::pair<std::string, uint64_t>> & outputs,
-        nix::remote::Done::Reason reason = nix::remote::Done::REASON_UNSPECIFIED);
+        nix::remote::Done::Reason reason = nix::remote::Done::REASON_UNSPECIFIED,
+        const Expected::Shared * shared = nullptr);
     void giveBack(const std::vector<std::pair<std::string, uint64_t>> & drvs, nix::remote::Done::Reason reason);
     auto takeUnclaimed(const std::function<bool(const Expected &)> & pred) -> std::vector<std::pair<std::string, uint64_t>>;
 };

@@ -376,7 +376,7 @@ private:
 
         void attempts(const std::stop_token & stop)
         {
-            Backoff backoff(fetcher.retry.budget());
+            Backoff backoff(fetcher.retry.budget);
             try {
                 for (;;) {
                     auto const status = fetchOnce(stop);
@@ -390,6 +390,9 @@ private:
                     // A path cut off mid-NAR cannot resume, but the ones not
                     // started yet can go on a fresh stream.
                     auto const cutOff = std::ranges::stable_partition(pending, &NarSpool::untouched, &Pending::spool);
+                    if (!cutOff.empty()) {
+                        backoff.renew(); // an attempt that delivered
+                    }
                     if (cutOff.begin() == pending.begin() || !fetcher.retry.shouldRetry(status, backoff)) {
                         failAll(pending, cause);
                         return;

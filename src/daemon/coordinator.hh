@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -83,6 +84,10 @@ public:
     // Before Shutdown(): peers of the scheduler are told to reconnect rather
     // than left to find a dead stream.
     void restarting();
+    // A successor takes the node over (takeover.hh): `handOff` gives it the
+    // builder's builds, which this scheduler then no longer places or
+    // revokes, and restarting() follows. False if `handOff` did not.
+    auto handOver(const std::function<bool(Builder &)> & handOff) -> bool;
 
 private:
     const Options & options;
@@ -92,6 +97,9 @@ private:
     // Read and written by start() and then by the probe thread only.
     bool daemonAnswered = true;
     std::optional<Elector> elector;
+    // The builder, as the dispatcher's worker, on a node that schedules onto
+    // itself.
+    std::shared_ptr<Dispatcher::Worker> loopback;
     grpc::HealthCheckServiceInterface * health = nullptr;
     std::atomic<bool> lastHealthy{true};
     void setSchedulerActive(bool active);

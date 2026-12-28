@@ -477,12 +477,17 @@ pkgs.testers.runNixOSTest {
             return next((p for p in pods if machine.execute(f"kubectl -n farm exec {p} -c nix-daemon -- pgrep -f 'read -t [2]0 x'")[0] == 0), None)
         retry(lambda _: holder() is not None, timeout=sec(120))
         busy = holder()
+        # Only bounces after the delete are the drain's: one before it, as a
+        # "not scheduled here" at the build's start, says nothing about it.
+        def bounces() -> str:
+            return machine.succeed("journalctl -u slow | grep -c 'asking the scheduler again' || true").strip()
+        before = bounces()
         kubectl(f"delete pod {busy} --wait=false")
         machine.sleep(duration=sec(5))
         assert holder() == busy, "pod delete killed the build instead of draining"
         machine.wait_until_succeeds("! systemctl is-active slow", timeout=sec(300))
         machine.succeed("systemctl show -p Result --value slow | grep -qx success || { journalctl -u slow >&2; false; }")
-        machine.fail("journalctl -u slow | grep -q 'asking the scheduler again'")
+        assert bounces() == before, machine.succeed("journalctl -u slow")
         narinfo = out_path("${slowExpr}", "s1").removeprefix("/nix/store/").split("-")[0] + ".narinfo"
         machine.succeed(f"curl -sf ${niks3Url}/{narinfo} > /dev/null")
   '';
