@@ -108,6 +108,12 @@ in
             # builds, then exit. The socket or Restart=always starts the new
             # generation.
             reloadIfChanged = builder;
+            # As nix-daemon restarts: the builder reads max-jobs, systems,
+            # features and substituters from nix.conf when it starts, and the
+            # Nix store code it links reads more of the file.
+            restartTriggers = lib.optional (
+              builder && config.environment.etc ? "nix/nix.conf"
+            ) config.environment.etc."nix/nix.conf".source;
             serviceConfig =
               unit.service.serviceConfig // lib.mapAttrs (_: lib.mkDefault) unit.serviceConfigDefaults;
           }

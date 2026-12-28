@@ -11,6 +11,7 @@
 #include <absl/base/thread_annotations.h>
 #include <absl/synchronization/mutex.h>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <grpcpp/server_context.h>
@@ -145,6 +146,24 @@ protected:
         return ctx;
     }
 
+    // Ends the stream with the refusal, from another thread under the
+    // Dispatcher mutex, which has marked the client gone: of a batch read
+    // after this only Cancels count. The read this ends calls finish(), which
+    // detaches.
+    void refuse(std::string_view why)
+    {
+        {
+            const absl::MutexLock lock(sendq->mutex);
+            if (readsDone) {
+                return;
+            }
+            status = {grpc::StatusCode::INVALID_ARGUMENT, std::string(why)};
+            sendq->closed = true;
+            readsDone = true;
+        }
+        maybeDone();
+    }
+
 private:
     grpc::CallbackServerContext * ctx;
 
@@ -167,12 +186,15 @@ private:
     }
 
     // Reads ended. Detach from the Dispatcher, Finish once no Write is in flight.
+    // A refusal that ended the stream first keeps its status.
     void finish(grpc::Status fin)
     {
         gone();
-        status = std::move(fin);
         {
             const absl::MutexLock lock(sendq->mutex);
+            if (!readsDone) {
+                status = std::move(fin);
+            }
             sendq->closed = true;
             readsDone = true;
         }
@@ -195,7 +217,7 @@ private:
     std::shared_ptr<Queue> sendq;
     In in;
     Out out;
-    grpc::Status status = grpc::Status::OK;
+    grpc::Status status = grpc::Status::OK; // set under sendq->mutex before readsDone
     bool readsDone ABSL_GUARDED_BY(sendq->mutex) = false;
     bool finished ABSL_GUARDED_BY(sendq->mutex) = false;
 };
@@ -208,7 +230,7 @@ public:
         : SchedReactorBase(ctx)
         , active(idle)
         , disp(disp)
-        , client(disp.connectClient(sender(disp), [ctx] -> void { ctx->TryCancel(); }, owner))
+        , client(disp.connectClient(sender(disp), [this](std::string_view why) -> void { refuse(why); }, owner))
     {
         start();
     }
