@@ -1,5 +1,3 @@
-#include <cassert>
-#include <chrono>
 #include <string>
 
 #include <signal.h> // NOLINT(modernize-deprecated-headers): SIGPIPE is POSIX, not in <csignal>.
@@ -8,17 +6,15 @@
 
 namespace {
 
-// A build log must not wait for a child that does not read its stdin.
+// A build log must not wait for the child: only the log thread writes to it.
+// The child closes its stdin, so a write on the caller's thread throws.
 void aLogDoesNotWaitForTheChild()
 {
     constexpr int logs = 5000; // more than a pipe holds
-    constexpr std::chrono::seconds prompt{1};
-    nixgrpc::PushProcess push({"sleep", "2"});
-    auto const before = std::chrono::steady_clock::now();
+    nixgrpc::PushProcess push({"sh", "-c", "exec 0<&-"});
     for (int i = 0; i < logs; i++) {
         push.pushLog("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-" + std::to_string(i) + ".drv");
     }
-    assert(std::chrono::steady_clock::now() - before < prompt);
 }
 
 } // namespace

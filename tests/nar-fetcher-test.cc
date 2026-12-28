@@ -6,8 +6,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -92,7 +94,7 @@ struct Fixture
 
 // Without eof the NAR stays unfinished.
 auto sendNar(grpc::ServerWriter<nix::remote::NarFrame> & writer, uint32_t index, const std::string & nar, bool eof = true)
-    -> void
+    -> bool
 {
     std::string compressed(ZSTD_compressBound(nar.size()), '\0');
     auto const size = ZSTD_compress(compressed.data(), compressed.size(), nar.data(), nar.size(), 1);
@@ -102,7 +104,7 @@ auto sendNar(grpc::ServerWriter<nix::remote::NarFrame> & writer, uint32_t index,
     frame.set_path_index(index);
     frame.set_data(compressed);
     frame.set_eof(eof);
-    writer.Write(frame);
+    return writer.Write(frame);
 }
 
 auto narOf(const std::string & path) -> std::string { return "nar of " + path; }
@@ -127,6 +129,11 @@ auto anyUnavailable() -> nixgrpc::RetryPolicy
     };
 }
 
+auto budgetOf(std::chrono::milliseconds budget) -> nixgrpc::RetryPolicy
+{
+    return {.retryable = anyUnavailable().retryable, .budget = [budget] -> std::chrono::milliseconds { return budget; }};
+}
+
 auto fetch(nixgrpc::NarFetcher & fetcher, const nix::StorePath & path) -> std::string
 {
     nix::StringSink sink;
@@ -142,6 +149,16 @@ auto fetchFails(nixgrpc::NarFetcher & fetcher, const nix::StorePath & path) -> b
         return true;
     }
     return false;
+}
+
+// The NAR, or nothing if the fetch failed.
+auto fetched(nixgrpc::NarFetcher & fetcher, const nix::StorePath & path) -> std::optional<std::string>
+{
+    try {
+        return fetch(fetcher, path);
+    } catch (nix::Error &) {
+        return std::nullopt;
+    }
 }
 
 auto pathA() -> nix::StorePath { return {"00000000000000000000000000000000-a"}; }
@@ -163,8 +180,8 @@ void connectFailureIsRetried()
     assert(fix.service.calls() == 3);
 }
 
-// After a mid-stream break, finished paths are kept and only the paths with
-// nothing received yet are asked for again.
+// After a mid-stream break, finished paths are kept and only the others are
+// asked for again.
 void midStreamBreakRefetchesUntouchedPaths()
 {
     Fixture fix([](int call, const auto & request, auto & writer) -> grpc::Status {
@@ -186,6 +203,92 @@ void midStreamBreakRefetchesUntouchedPaths()
     assert(requests.at(1) == std::vector<std::string>{std::string(pathB().to_string())});
 }
 
+// The reader may have the start of a path cut off mid-NAR, so another NAR
+// must not supply the rest.
+void cutPathRejoinsOnlyItsOwnBytes()
+{
+    std::string const nar = "start and rest";
+    std::string const other = "START and rest";
+    for (auto const & again : {nar, other}) {
+        Fixture fix([&](int call, const auto &, auto & writer) -> grpc::Status {
+            if (call == 0) {
+                sendNar(writer, 0, nar.substr(0, nar.size() / 2), false);
+                return {grpc::StatusCode::UNAVAILABLE, "Stream removed (Socket closed)"};
+            }
+            sendNar(writer, 0, again);
+            return grpc::Status::OK;
+        });
+        auto fetcher = fix.fetcher(anyUnavailable());
+        if (again == nar) {
+            assert(fetch(*fetcher, pathA()) == nar);
+        } else {
+            assert(fetchFails(*fetcher, pathA()));
+        }
+    }
+}
+
+// A stream cut again and again before it brought anything new: at once, as a
+// server that is leaving may do, then after half the budget of sending the
+// start. That time does not count, or the last pause would not fit. The rest
+// of the budget is room for a slow machine.
+void cutsInTheStartAreRetried()
+{
+    constexpr std::chrono::seconds budget{6};
+    Fixture fix([&](int call, const auto &, auto & writer) -> grpc::Status {
+        if (call == 3) {
+            sendNar(writer, 0, "start and rest");
+            return grpc::Status::OK;
+        }
+        sendNar(writer, 0, "start", false);
+        if (call == 2) {
+            std::this_thread::sleep_for(budget / 2);
+        }
+        return {grpc::StatusCode::UNAVAILABLE, "Stream removed (Socket closed)"};
+    });
+    auto fetcher = fix.fetcher(budgetOf(budget));
+
+    assert(fetched(*fetcher, pathA()) == "start and rest");
+}
+
+// The client gives up a call that brings another NAR: the server need not
+// send it to the end, and the path behind it, if any, does not wait for that
+// nor fail with it. That one is read first, as a new session would hide its
+// failure.
+void otherNarIsNotReadToItsEnd()
+{
+    constexpr std::chrono::seconds budget{1};
+    constexpr std::chrono::seconds soon{5};
+    for (bool const behind : {false, true}) {
+        std::promise<bool> givenUp;
+        Fixture fix([&](int call, const auto & request, auto & writer) -> grpc::Status {
+            if (request.paths(0) == pathB().to_string()) {
+                sendNar(writer, 0, "behind");
+                return grpc::Status::OK;
+            }
+            if (call == 0) {
+                sendNar(writer, 0, "start", false);
+            } else {
+                auto const end = std::chrono::steady_clock::now() + soon;
+                bool taken = true;
+                while (taken && std::chrono::steady_clock::now() < end) {
+                    taken = sendNar(writer, 0, "START", false);
+                }
+                givenUp.set_value(!taken);
+            }
+            return {grpc::StatusCode::UNAVAILABLE, "Stream removed (Socket closed)"};
+        });
+        auto fetcher = fix.fetcher(budgetOf(budget));
+        if (behind) {
+            fetcher->recordOrder({pathA(), pathB()}, {{pathA(), 2}, {pathB(), 1}});
+            assert(fetched(*fetcher, pathB()) == "behind");
+        } else {
+            assert(fetchFails(*fetcher, pathA()));
+        }
+        auto result = givenUp.get_future();
+        assert(result.wait_for(2 * soon) == std::future_status::ready && result.get());
+    }
+}
+
 void nonRetryableFailsAtOnce()
 {
     Fixture fix([](int, const auto &, auto &) -> grpc::Status {
@@ -203,7 +306,7 @@ constexpr size_t siblings = 20000;
 // `first`, after starting every NAR but B's if `cutOff`. Later calls deliver.
 // Once A failed, path `next` of the order must be fetched again. The siblings
 // keep the session busy failing paths while `next` is asked for.
-void freshAfterFailure(const grpc::Status & first, bool cutOff, nixgrpc::RetryPolicy retry, size_t next)
+void freshAfterFailure(const grpc::Status & first, bool cutOff, size_t next)
 {
     Fixture fix([&](int call, const auto & request, auto & writer) -> grpc::Status {
         for (int i = 0; i < request.paths_size(); ++i) {
@@ -215,7 +318,7 @@ void freshAfterFailure(const grpc::Status & first, bool cutOff, nixgrpc::RetryPo
         }
         return call > 0 ? grpc::Status::OK : first;
     });
-    auto fetcher = fix.fetcher(std::move(retry));
+    auto fetcher = fix.fetcher();
     std::vector<nix::StorePath> order{pathA()};
     for (size_t i = 0; i < siblings; ++i) {
         auto const hash = std::to_string(i);
@@ -233,10 +336,9 @@ void freshAfterFailure(const grpc::Status & first, bool cutOff, nixgrpc::RetryPo
 void failedFetchIsRetried()
 {
     grpc::Status const denied{grpc::StatusCode::PERMISSION_DENIED, "no"};
-    freshAfterFailure(denied, false, {}, 0);
-    freshAfterFailure(denied, false, {}, siblings + 1);
-    freshAfterFailure(denied, true, {}, siblings + 1);
-    freshAfterFailure({grpc::StatusCode::UNAVAILABLE, "Stream removed (Socket closed)"}, true, anyUnavailable(), siblings);
+    freshAfterFailure(denied, false, 0);
+    freshAfterFailure(denied, false, siblings + 1);
+    freshAfterFailure(denied, true, siblings + 1);
 }
 
 // A path recorded twice before any fetch is asked for once.
@@ -286,6 +388,9 @@ try {
     failedFetchIsRetried();
     connectFailureIsRetried();
     midStreamBreakRefetchesUntouchedPaths();
+    cutPathRejoinsOnlyItsOwnBytes();
+    cutsInTheStartAreRetried();
+    otherNarIsNotReadToItsEnd();
     nonRetryableFailsAtOnce();
     rerecordedPathIsFetchedOnce();
     finishedSessionsGo();

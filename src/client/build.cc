@@ -562,7 +562,7 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
   // One long build may be all there is, so a long-lived stream counts as progress.
   static constexpr std::chrono::seconds healthyStream{30};
   grpc::Status status;
-  std::optional<nixgrpc::Backoff> backoff;
+  nixgrpc::Backoff backoff([this] -> std::chrono::milliseconds { return restartGrace(); });
   bool handover = false;
   for (;;) {
     nixgrpc::Call call;
@@ -582,17 +582,17 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
     }
     bool const recovered =
         run.progress() != before || (answered && std::chrono::steady_clock::now() - opened >= healthyStream);
-    if (!backoff || recovered) {
-      backoff.emplace(restartGrace());
+    if (recovered) {
+      backoff.renew();
     }
-    if (backoff->exhausted()) {
+    if (backoff.exhausted()) {
       return status;
     }
     // The balancer has no healthy upstream until the new leader is up, so
     // retries after an announced restart belong to the same handover.
     handover = recovered ? restarting : handover || restarting;
     logReconnect(config->authority.to_string(), status, handover);
-    std::this_thread::sleep_for(backoff->next());
+    std::this_thread::sleep_for(backoff.next());
   }
 }
 
