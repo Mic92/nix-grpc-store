@@ -30,6 +30,7 @@
 #include <nix/store/worker-protocol.hh>
 #include <nix/util/error.hh>
 #include <nix/util/file-system.hh>
+#include <nix/util/fmt.hh>
 #include <nix/util/logging.hh>
 #include <nix/util/ref.hh>
 #include <nix/util/serialise.hh>
@@ -111,8 +112,8 @@ GrpcStore::GrpcStore(const ref<const Config> &config)
           // Only paths with nothing received are fetched again, so a broken
           // stream is as safe to retry as a failed connect.
           nixgrpc::RetryPolicy{
-              .retryable = [](const grpc::Status & status) -> bool {
-                return nixgrpc::goneAway(status) || nixgrpc::streamBroken(status);
+              .retryable = [](const grpc::Status & status, const nixgrpc::Call & call) -> bool {
+                return nixgrpc::goneAway(status, call) || nixgrpc::streamBroken(status);
               },
               .budget = [this] -> std::chrono::milliseconds { return retryBudget(); }}} {
   if (config->insecure) {
@@ -162,11 +163,12 @@ auto GrpcStore::connectHint(const std::string & msg) const -> std::string
   return more.empty() ? "" : "\nhint:" + more;
 }
 
-auto GrpcStore::statusError(const grpc::Status & status, const char * opName) const -> Error
+auto GrpcStore::statusError(const grpc::Status & status, const char * opName, bool left) const -> GrpcStatusError
 {
   if (auto const detail = nixgrpc::credentialsFailed(status)) {
     // NOLINTNEXTLINE(modernize-return-braced-init-list): Error ctor is explicit
-    return Error("gRPC %s on '%s' failed: %s", opName, config->authority.to_string(), *detail);
+    return GrpcStatusError(left, status,
+                           HintFmt("gRPC %s on '%s' failed: %s", opName, config->authority.to_string(), *detail));
   }
   std::string hint;
   auto const code = status.error_code();
@@ -179,16 +181,16 @@ auto GrpcStore::statusError(const grpc::Status & status, const char * opName) co
            "$XDG_DATA_HOME/nix-grpc-store or /var/lib/nix-grpc-store.";
   }
   // NOLINTNEXTLINE(modernize-return-braced-init-list): Error ctor is explicit
-  return Error("gRPC %s on '%s' failed: %s%s", opName, config->authority.to_string(),
-               status.error_message(), hint);
+  return GrpcStatusError(left, status,
+                         HintFmt("gRPC %s on '%s' failed: %s%s", opName, config->authority.to_string(),
+                                 status.error_message(), hint));
 }
 
 auto GrpcStore::isTrustedClient() -> std::optional<TrustedFlag> {
   std::call_once(trustedOnce, [&] -> void {
     remote::StoreInfoRequest const request;
     remote::StoreInfoReply reply;
-    retrying("StoreInfo", [&] -> grpc::Status {
-      nixgrpc::Call call;
+    retrying("StoreInfo", [&](nixgrpc::Call & call) -> grpc::Status {
       return stub->StoreInfo(&call.ctx(), request, &reply);
     });
     if (reply.has_trusted()) {

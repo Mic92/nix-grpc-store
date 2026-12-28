@@ -209,6 +209,8 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
                 builder->onExpect(cmd.expect());
             } else if (cmd.has_revoke()) {
                 builder->onRevoke(cmd.revoke());
+            } else if (cmd.has_revoke_uncalled()) {
+                builder->onRevokeUncalled(cmd.revoke_uncalled());
             }
         });
         builder->setSend([this, worker](const WorkerMsg & msg) -> bool {
@@ -285,6 +287,8 @@ auto follow(grpc::ClientReaderWriter<WorkerMsgs, SchedCmds> & stream, Builder & 
                 bld.onExpect(cmd.expect());
             } else if (cmd.has_revoke()) {
                 bld.onRevoke(cmd.revoke());
+            } else if (cmd.has_revoke_uncalled()) {
+                bld.onRevokeUncalled(cmd.revoke_uncalled());
             } else if (cmd.has_restarting()) {
                 restarting = true;
             }

@@ -74,9 +74,11 @@
 #include <nix/util/users.hh>
 #include <nix/util/serialise.hh>
 #include <nix/util/strings.hh>
+#include <nix/util/terminal.hh>
 #include <nix/util/unix-domain-socket.hh>
 #include <nix/util/util.hh>
 
+#include "build-answer.hh"
 #include "build-log.hh"
 #include "acl.hh"
 #include "auth.hh"
@@ -315,6 +317,16 @@ private:
         }
     }
 
+    // Holds `paths` for a writer's session, then asks which are valid, so the
+    // garbage collector cannot take a path answered valid to it. Nix holds
+    // absent paths too. Read-only and session-less callers are not held.
+    auto validHeld(const Rpc & rpc, nix::Store & store, const nix::StorePathSet & paths, nix::SubstituteFlag substitute)
+        -> nix::StorePathSet
+    {
+        holdForSession(rpc, {paths.begin(), paths.end()});
+        return store.queryValidPaths(paths, substitute);
+    }
+
 public:
     void tick()
     {
@@ -402,8 +414,7 @@ public:
             auto const substitute = request->substitute() && rpc.caller.role >= nixgrpc::Role::write;
             std::vector<std::string> valid;
             nixgrpc::Metrics::Phase phase(metrics, "QueryValidPaths", "query");
-            auto const here = localStore->queryValidPaths(paths, substitute ? nix::Substitute : nix::NoSubstitute);
-                holdForSession(rpc, {here.begin(), here.end()});
+            auto const here = validHeld(rpc, *localStore, paths, substitute ? nix::Substitute : nix::NoSubstitute);
             for (const auto & path : here) {
                 reply->add_paths(std::string(path.to_string()));
                 valid.push_back(localStore->printStorePath(path));
@@ -500,13 +511,22 @@ public:
         AddMultipleReader * reader,
         nix::remote::AddMultipleReply * /*reply*/) -> grpc::Status override
     {
-        return guarded([&] -> grpc::Status {
+        auto const status = guarded([&] -> grpc::Status {
             auto const rpc = begin(*context, "AddMultipleToStore", nixgrpc::Role::write);
             auto localStore = local.scoped();
 
             nix::remote::AddMultipleChunk first;
             if (!reader->Read(&first)) {
                 return {grpc::StatusCode::INVALID_ARGUMENT, "empty AddMultipleToStore stream"};
+            }
+            // Importing and publishing can take minutes. A client that asks
+            // is told now that its upload was taken, and does not count
+            // that time if the call is cut off. Only if it asks: after
+            // early headers a balancer reports a cut in other words, which
+            // a client that does not know them does not retry.
+            if (context->client_metadata().contains("x-nix-tell-accepted")) {
+                context->AddInitialMetadata("x-nix-accepted", "1");
+                reader->SendInitialMetadata();
             }
             auto repair = first.repair() ? nix::Repair : nix::NoRepair;
             // The nix-daemon downgrades this to CheckSigs if we are not a
@@ -540,6 +560,10 @@ public:
             metrics.countNarBytes("in", rpc.caller.name, stats.narBytes);
             return grpc::Status::OK;
         });
+        // So the client tells this answer from a call cut under it, and
+        // counts its time (GrpcStore::retryingTaken).
+        nixgrpc::markAnswered(*context);
+        return status;
     }
 
     auto QueryPathInfos(
@@ -785,11 +809,14 @@ public:
         try {
             const auto & inputs = nixcompat::drvInputs(drv);
             counted.wanted = inputs.size();
+            // Rooted before the query, so an input found valid stays.
+            for (const auto & input : inputs) {
+                roots.addTempRoot(input);
+            }
             auto const local = localStore.queryValidPaths(inputs);
             counted.fetched = inputs.size() - local.size();
             auto const before = std::chrono::steady_clock::now();
             for (const auto & input : inputs) {
-                roots.addTempRoot(input);
                 if (local.contains(input)) {
                     continue;
                 }
@@ -844,14 +871,12 @@ public:
     {
         const auto & log = caller.log;
         log({.text = "attached to the build already running on this worker"});
-        shared.attached++;
         auto const completed = nixgrpc::followSpill(
             shared.spill, shared.mutex, shared.cv, shared.finished, nixgrpc::cancelPoll,
             [&] -> bool { return caller.gone() || stopSignal >= nixgrpc::kCancelBuilds; },
             [&](nixgrpc::SpillKind kind, std::string_view text) -> void {
                 log({.kind = static_cast<nixgrpc::BuildEvent::Kind>(kind), .text = std::string(text)});
             });
-        shared.attached--;
         if (!completed) {
             return std::nullopt;
         }
@@ -959,8 +984,11 @@ public:
         if (!localStore.isValidPath(drvPath)) {
             try {
                 nixcompat::ensurePath(localStore, drvPath);
-            } catch (nix::Error &) {
-                return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
+            } catch (nix::Error & err) {
+                return {
+                    grpc::StatusCode::NOT_FOUND,
+                    "missing: " + localStore.printStorePath(drvPath) + ": " +
+                        nix::filterANSIEscapes(err.info().msg.str(), true)};
             }
         }
         auto adm = builder.admit(drvName);
@@ -1043,8 +1071,15 @@ public:
         nix::remote::Done::Outcome & outcome,
         std::vector<std::pair<std::string, uint64_t>> & outputs) -> grpc::Status
     {
+        // Once decided, the end stands: a call that attaches after the kill
+        // must not turn it back, or the killed build would read as failed.
+        // Polled by the backend's canceller thread too.
+        std::atomic<bool> ended = false;
         auto const cancelled = [&] -> bool {
-            return (caller.gone() && shared.attached == 0) || shared.revoked || stopSignal >= nixgrpc::kCancelBuilds;
+            if (shared.ends(caller.gone()) || stopSignal >= nixgrpc::kCancelBuilds) {
+                ended = true;
+            }
+            return ended;
         };
         nixgrpc::Metrics::Phase phase(metrics, "BuildDerivation", "substitute");
         // Roots inputs and outputs until publish is done.
@@ -1111,7 +1146,7 @@ public:
         const nix::remote::BuildDerivationRequest * request,
         BuildWriter * writer) -> grpc::Status override
     {
-        return guarded([&] -> grpc::Status {
+        auto status = guarded([&] -> grpc::Status {
             auto const rpc = begin(*context, "BuildDerivation", nixgrpc::Role::write, request->build_mode());
             // The whole call, attachers too: the drain waits for it.
             nixgrpc::Metrics::Held const inflight(metrics, "BuildDerivation");
@@ -1166,6 +1201,10 @@ public:
                  {"input_s", std::to_string(static_cast<int>(inputs.seconds))}});
             return grpc::Status::OK;
         });
+        // So the client tells this answer from a stream that broke under the
+        // call, whatever its message quotes (nixgrpc::buildGoesOn).
+        nixgrpc::markAnswered(*context);
+        return status;
     }
 
     auto FetchNars(
@@ -1240,6 +1279,21 @@ auto drained(nixgrpc::Coordinator & coord, nixgrpc::Metrics & metrics) -> bool
            && metrics.inflightNow("BuildDerivation") + metrics.inflightNow("FetchNars") == 0;
 }
 
+// Stops accepting, then looks again: a connection accepted meanwhile counts
+// as activity, later ones wait for the next activation.
+auto idledOut(const nixgrpc::Options & options, nixgrpc::IdleTracker const & idle, nixgrpc::Acceptor * accepting) -> bool
+{
+    if (!options.idleTimeout || accepting == nullptr || idle.idleFor() < *options.idleTimeout) {
+        return false;
+    }
+    accepting->stop();
+    if (idle.idleFor() >= *options.idleTimeout) {
+        return true;
+    }
+    accepting->start();
+    return false;
+}
+
 // Returns on idle timeout or SIGTERM. A builder's first SIGTERM only stops
 // taking builds and this returns once those in flight have reported. The
 // supervisor's stop timeout or a second signal bounds that.
@@ -1249,7 +1303,8 @@ void serve(
     const nixgrpc::Options & options,
     nixgrpc::IdleTracker const & idle,
     nixgrpc::Coordinator & coord,
-    nixgrpc::Metrics & metrics)
+    nixgrpc::Metrics & metrics,
+    nixgrpc::Acceptor * accepting)
 {
     auto const watchdog = nixgrpc::sdWatchdogInterval();
     std::chrono::nanoseconds const tick =
@@ -1257,12 +1312,14 @@ void serve(
                               : std::chrono::seconds(1);
     bool draining = false;
     for (;;) {
+        // Every pass, serving or draining: gives back unclaimed leases and
+        // expires sessions, whose temp roots a drain would otherwise keep.
+        coord.tick();
+        service.tick();
         if (stopSignal == 0) {
-            if (options.idleTimeout && idle.idleFor() >= *options.idleTimeout) {
+            if (idledOut(options, idle, accepting)) {
                 return;
             }
-            coord.tick();
-            service.tick();
         } else {
             if (!draining) {
                 draining = true;
@@ -1272,7 +1329,6 @@ void serve(
                 }
                 server.GetHealthCheckService()->SetServingStatus("", false);
             }
-            coord.tick(); // gives back unclaimed leases
             if (stopSignal >= nixgrpc::kCancelBuilds || drained(coord, metrics)) {
                 return;
             }
@@ -1388,9 +1444,17 @@ try {
     act.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &act, nullptr);
     // Polled by the main loop so in-flight RPCs get the shutdown grace.
+    // SIGTERM and SIGINT ask the daemon to stop, whatever its parent set. A
+    // hangup drains too, since by default it would end the daemon without a
+    // drain, unless the parent ignored it, as nohup does.
     act.sa_handler = [](int) -> void { stopSignal = stopSignal + 1; };
     for (int const sig : {SIGTERM, SIGINT}) {
         sigaction(sig, &act, nullptr);
+    }
+    struct sigaction hup{};
+    sigaction(SIGHUP, nullptr, &hup);
+    if (hup.sa_handler != SIG_IGN) {
+        sigaction(SIGHUP, &act, nullptr);
     }
     // NOLINTEND(misc-include-cleaner)
 
@@ -1456,14 +1520,16 @@ try {
     builder.SetResourceQuota(quota);
     builder.SetMaxReceiveMessageSize(maxReceiveBytes);
     builder.SetMaxSendMessageSize(-1);
+    // By default gRPC sets SO_REUSEPORT: a second daemon on the port would
+    // start too and take some of the connections.
+    builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
     // A balancer keeps idle upstream connections alive with pings.
     builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
     // Builds keep streams silent for hours: drop clients that vanished without a FIN.
     builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIME_MS, nixgrpc::kKeepaliveTimeMs);
     builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, nixgrpc::kKeepaliveTimeoutMs);
     builder.AddChannelArgument(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA, 0);
-    constexpr int minPingIntervalMs = 10'000;
-    builder.AddChannelArgument(GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS, minPingIntervalMs);
+    builder.AddChannelArgument(GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS, nixgrpc::kMinPingIntervalMs);
     auto const creds = nixgrpc::makeServerCredentials(options);
     std::shared_ptr<grpc::experimental::ExternalConnectionAcceptor> acceptor;
     if (listenFds.empty()) {
@@ -1487,10 +1553,6 @@ try {
     if (!server) {
         throw nix::Error("failed to start gRPC server on '%s'", options.listen);
     }
-    if (acceptor) {
-        nixgrpc::acceptInto(listenFds, acceptor);
-    }
-
     nixgrpc::logLine(
         nixgrpc::LogLevel::info,
         {{"event", "startup"}, {"listen", options.listen}, {"proxy_socket", options.socketPath}});
@@ -1500,7 +1562,16 @@ try {
     }
     nixgrpc::sdNotify("READY=1");
 
-    serve(*server, service, options, idle, coord, metrics);
+    {
+        // Accepts until this block ends, before the server shuts down: a
+        // connection after that waits for the next activation.
+        std::optional<nixgrpc::Acceptor> accepting;
+        if (acceptor) {
+            accepting.emplace(listenFds, acceptor, idle);
+            accepting->start();
+        }
+        serve(*server, service, options, idle, coord, metrics, accepting ? &*accepting : nullptr);
+    }
     nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", stopSignal != 0 ? "signal_exit" : "idle_exit"}});
     stopSignal = nixgrpc::kCancelBuilds;
     nixgrpc::sdNotify("STOPPING=1");

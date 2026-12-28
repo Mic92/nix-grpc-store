@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <variant>
@@ -25,6 +26,24 @@ struct Placement
     std::string addr;
     uint64_t assignId = 0;
     std::string system; // the worker's native one, empty from older schedulers
+};
+
+// Why a worker bounced a job, read off the call's status (build.cc).
+struct Bounce
+{
+    // The worker did not start on it: the next Want names the placement
+    // (Want.refused), and the scheduler places the job elsewhere instead of
+    // sending it back there.
+    bool refused = false;
+    // The worker went away under the call, never got it or turned it down:
+    // not the job's fault, so the first such bounce per worker is free.
+    bool left = false;
+    // The build may go on for us where the scheduler sends us next: we
+    // follow it still. Otherwise the worker does not build it for us.
+    bool held = false;
+    // And the worker had sent the build's log: it has the build. Only then
+    // is a counted bounce refunded once we are sent back there.
+    bool took = false;
 };
 
 enum class Outcome : uint8_t {
@@ -104,7 +123,7 @@ public:
     {
         auto const jid = static_cast<JobId>(jobs.size());
         jobs.push_back(
-            {.state = state::Blocked{.waiting = 0}, .prio = prio, .dependants = {}, .failedInput = {}, .bounced = 0, .refused = 0, .followed = false});
+            {.state = state::Blocked{.waiting = 0}, .prio = prio, .dependants = {}, .failedInput = {}, .bounced = 0, .waits = 0, .leftBy = {}, .refused = 0, .followed = false, .refundable = {}});
         remaining++;
         size_t waiting = 0;
         for (auto const input : inputs) {
@@ -128,6 +147,10 @@ public:
         if (!std::holds_alternative<state::Running>(job.state)) {
             return;
         }
+        // Re-placed while waiting, it could hold the only slot that can build
+        // the input. With the input done already it is cancelled as after a
+        // bounce.
+        unfollow(jid);
         if (const auto * done = std::get_if<state::Done>(&jobs.at(input).state)) {
             if (!done->succeeded) {
                 job.failedInput = input;
@@ -137,9 +160,6 @@ public:
             return;
         }
         jobs.at(input).dependants.push_back(jid);
-        // Re-placed while waiting, it could hold the only slot that can build
-        // the input.
-        unfollow(jid);
         to(jid, state::Blocked{.waiting = 1});
     }
 
@@ -229,9 +249,33 @@ public:
         }
     }
 
+    // Not for a job followed again since.
     auto takeCancels() -> std::vector<JobId>
     {
+        std::erase_if(cancels, [&](JobId jid) -> bool { return jobs.at(jid).followed; });
         return std::exchange(cancels, {});
+    }
+
+    struct Batch
+    {
+        std::vector<JobId> wants;
+        std::vector<JobId> cancels;
+    };
+
+    // What to send next: Cancels first and alone, the Wants at the next
+    // call. A scheduler that does not keep one client's messages in order
+    // applies a message without a Want before it reads the next one, but two
+    // messages with Wants in either order. Wants are taken first all the
+    // same: a bounced job wanted again at once is not cancelled, so the
+    // scheduler keeps its entry and its placement.
+    auto takeBatch() -> Batch
+    {
+        auto more = takeWants();
+        taken.insert(taken.end(), more.begin(), more.end());
+        if (auto gone = takeCancels(); !gone.empty()) {
+            return {.wants = {}, .cancels = std::move(gone)};
+        }
+        return {.wants = std::exchange(taken, {}), .cancels = {}};
     }
 
     void onAssigned(JobId jid, Placement placement)
@@ -252,6 +296,10 @@ public:
         }
         if (std::holds_alternative<state::Wanted>(job.state)) {
             progressed++;
+            if (auto const back = std::exchange(job.refundable, std::nullopt);
+                back && back->addr == placement.addr && back->assignId == placement.assignId) {
+                job.bounced--; // that worker still holds the build, only our stream to it broke
+            }
             to(jid, state::Assigned{.at = std::move(placement)});
             ready.push_back(jid);
         }
@@ -340,8 +388,11 @@ public:
         }
     }
 
-    // `refused`: the worker did not start on it, so going back there is no use.
-    void bounced(JobId jid, Clock::time_point now, bool refused = false)
+    // `why.refused`: the worker did not start on it, so going back there is no
+    // use. Not the job's fault, a worker that went away or did not take it
+    // (`why.left`): the first such bounce per worker does not count against
+    // reschedule-retries, nor wait before the job is wanted again.
+    void bounced(JobId jid, Clock::time_point now, Bounce why = {})
     {
         auto & job = jobs.at(jid);
         auto * run = std::get_if<state::Running>(&job.state);
@@ -349,12 +400,32 @@ public:
             return;
         }
         if (run->redirect) {
+            // Not counted, but the worker has had its free bounce.
+            if (why.left) {
+                job.leftBy.insert(run->at.addr);
+            }
             auto placement = std::move(*run->redirect);
             to(jid, state::Assigned{.at = std::move(placement)});
             ready.push_back(jid);
             return;
         }
-        if (++job.bounced > cfg.rescheduleRetries) {
+        // We take no placement until we want the job again (onAssigned): one
+        // made meanwhile would hold a slot until it expires unclaimed. Not
+        // after a refusal: the scheduler hears that only from a follower. Not
+        // for a build that goes on: a Cancel would revoke it.
+        if (!why.refused && !why.held) {
+            unfollow(jid);
+        }
+        bool const free = why.left && job.leftBy.insert(run->at.addr).second;
+        // Refunded if the scheduler sends us back to that very placement, where
+        // the worker has the build, and only if it counted. Without the build
+        // another client that follows the drv may keep the placement, and it
+        // would be refunded again and again.
+        job.refundable.reset();
+        if (!free && why.took) {
+            job.refundable = run->at;
+        }
+        if (!free && ++job.bounced > cfg.rescheduleRetries) {
             settle(
                 jid,
                 {.outcome = Outcome::gaveUp,
@@ -362,10 +433,11 @@ public:
                  .message = "gave up after " + std::to_string(job.bounced) + " reschedules"});
             return;
         }
-        job.refused = refused ? run->at.assignId : 0;
+        job.refused = why.refused ? run->at.assignId : 0;
         // The scheduler may know no better worker than the one that just failed.
-        if (job.bounced > 1 && !abandoned && !stopping) {
-            to(jid, state::Resting{.until = now + retryPause(job.bounced - 1)});
+        // Refunded bounces rest too: the worker may be out of reach for a while.
+        if (!free && ++job.waits > 1 && !abandoned && !stopping) {
+            to(jid, state::Resting{.until = now + retryPause(job.waits - 1)});
             return;
         }
         to(jid, state::Blocked{.waiting = 0});
@@ -373,6 +445,18 @@ public:
     }
 
     [[nodiscard]] auto refused(JobId jid) const -> uint64_t { return jobs.at(jid).refused; }
+
+    // The user interrupted: every job ends now, so the scheduler hears a
+    // Cancel for each one we follow, whatever its state: a running one,
+    // whose call is cancelled, and one whose build goes on after a held
+    // bounce. The scheduler revokes their builds.
+    void interrupted()
+    {
+        stopping = true;
+        for (JobId jid = 0; jid < jobs.size(); jid++) {
+            settle(jid, {.outcome = Outcome::cancelled, .succeeded = false, .message = "interrupted"});
+        }
+    }
 
     // No scheduler any more. Placed jobs still build; everything else, now
     // or released later, fails as lost.
@@ -396,10 +480,15 @@ private:
         std::vector<JobId> dependants;
         std::optional<JobId> failedInput;
         unsigned bounced;
+        unsigned waits; // counted bounces, refunded or not: how long the next one rests
+        std::set<std::string> leftBy; // workers that went away or did not take it
         uint64_t refused; // assignment to name in the next Want
         // We sent a Want and no Cancel since. While set, the scheduler may
         // keep the job queued or placed for us.
         bool followed;
+        // A bounce off this placement, refunded if the scheduler sends us
+        // back to it (bounced).
+        std::optional<Placement> refundable;
     };
 
     Config cfg;
@@ -407,6 +496,7 @@ private:
     std::vector<JobId> wantable;
     std::vector<JobId> rewant;
     std::vector<JobId> cancels;
+    std::vector<JobId> taken; // Wants that takeBatch holds for its next call
     std::deque<JobId> ready;
     size_t remaining = 0;
     size_t active = 0; // Wanted, Assigned or Running

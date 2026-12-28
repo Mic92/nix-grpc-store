@@ -822,7 +822,7 @@ public:
             follows.erase(iter);
             for (auto const drv : drvs) {
                 if (cancel(client, drv)) {
-                    hold(drv, nowMs);
+                    hold(drv, nowMs, Revoking::outright);
                 }
             }
             for (auto & [name, state] : systems) {
@@ -856,7 +856,9 @@ public:
         WorkerId loser = noWorker;
     };
 
-    auto hello(const HelloInfo & info, std::vector<Superseded> & superseded) -> WorkerId
+    // A reported drv is held from `nowMs`, as one whose client left: it is
+    // revoked if no client follows it when the hold ends.
+    auto hello(const HelloInfo & info, std::vector<Superseded> & superseded, double nowMs) -> WorkerId
     {
         if (info.addr.empty()) {
             throw nix::Error("scheduler: Hello without addr");
@@ -890,6 +892,7 @@ public:
             }
             place(*slot, wid);
             slot->assignId = assignId;
+            hold(drv, nowMs, Revoking::onceUncalled); // known only from the Hello: its calls may still wait
             sys(slot->system).queue.erase(drv, slot->featureKey);
             if (std::ranges::find(wkr.running, drv) == wkr.running.end()) {
                 wkr.running.push_back(drv);
@@ -1008,7 +1011,7 @@ public:
         down(wid);
         for (auto const drv : workers.at(wid).running) {
             if (auto const & slot = entries.at(drv); slot && slot->worker == wid) {
-                hold(drv, nowMs);
+                hold(drv, nowMs, Revoking::outright);
             }
         }
     }
@@ -1016,7 +1019,14 @@ public:
     // Ends the holds that are due. A drv whose worker did not return is
     // queued again, and true is returned. One whose client did not return is
     // added to `revokes`.
-    auto expire(double nowMs, std::vector<std::pair<WorkerId, std::string>> & revokes) -> bool
+    struct Revoke
+    {
+        WorkerId worker = noWorker;
+        std::string drvPath;
+        bool onceUncalled = false; // Revoking::onceUncalled
+        auto operator==(const Revoke &) const -> bool = default;
+    };
+    auto expire(double nowMs, std::vector<Revoke> & revokes) -> bool
     {
         bool requeued = false;
         while (!holds.empty() && holds.front().dueMs <= nowMs) {
@@ -1033,7 +1043,7 @@ public:
                 unplace(held.drv);
                 requeued = true;
             } else if (slot->followers.empty()) {
-                revokes.emplace_back(slot->worker, slot->drvPath);
+                revokes.push_back({.worker = slot->worker, .drvPath = slot->drvPath, .onceUncalled = held.how == Revoking::onceUncalled});
             }
         }
         return requeued;
@@ -1338,23 +1348,35 @@ private:
         unrest(wid);
     }
 
+    // How the revoke at a hold's end ends a running build. Once uncalled:
+    // only once no call waits for it. So for a build known only from a
+    // Hello, whose client may still build through its call without asking
+    // the scheduler again.
+    enum class Revoking : uint8_t
+    {
+        outright,
+        onceUncalled,
+    };
+
     struct Hold
     {
         double dueMs;
         DrvId drv;
         uint64_t assignId;
+        Revoking how;
     };
     std::deque<Hold> holds; // by due time
 
     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): what, then when.
-    void hold(DrvId drv, double nowMs)
+    void hold(DrvId drv, double nowMs, Revoking how)
     {
         auto & slot = entries.at(drv);
         if (!slot) {
             return;
         }
         slot->holdDueMs = nowMs + holdMs;
-        holds.push_back({.dueMs = slot->holdDueMs, .drv = drv, .assignId = slot->assignId});
+        holds.push_back(
+            {.dueMs = slot->holdDueMs, .drv = drv, .assignId = slot->assignId, .how = how});
     }
 
     void retire(DrvId drv)

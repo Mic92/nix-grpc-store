@@ -141,7 +141,7 @@ void refusedPlacementIsNamedOnce()
     exe.takeWants();
     exe.onAssigned(job, place("a"));
     exe.next();
-    exe.bounced(job, Clock::now(), true);
+    exe.bounced(job, Clock::now(), {.refused = true});
     assert(exe.refused(job) == place("a").assignId);
     exe.takeWants();
     exe.onAssigned(job, place("b"));
@@ -259,6 +259,44 @@ void disconnectForgetsFollows()
     assert(exe.takeCancels().empty());
 }
 
+// A bounced job that the next Wants do not ask for again is cancelled: the
+// scheduler may place it again at once, and a placement we do not take
+// holds a slot until it expires, while the jobs we did ask for wait.
+void bounceNotWantedAgainCancels()
+{
+    Executor exe({.threads = 1, .rescheduleRetries = Executor::defaultRescheduleRetries, .keepGoing = true});
+    auto const bounced = exe.add(1, {});
+    exe.connected();
+    assert((exe.takeWants() == std::vector<JobId>{bounced}));
+    auto const urgent = exe.add(9, {});
+    exe.onAssigned(bounced, place("a"));
+    exe.next();
+    exe.bounced(bounced, Clock::now());
+    assert(std::holds_alternative<st::Wantable>(exe.at(bounced)));
+    assert((exe.takeWants() == std::vector<JobId>{urgent}));
+    assert((exe.takeCancels() == std::vector<JobId>{bounced}));
+}
+
+// While another client follows the drv the scheduler sends the job back to
+// the same placement after each upload that was cut (uploadBounce). The first
+// is free; the later ones count, although we are sent back.
+void cutUploadsGiveUpAtTheSamePlacement()
+{
+    Executor exe({.threads = 1, .rescheduleRetries = 1, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    auto now = Clock::now();
+    exe.connected();
+    for (int upload = 0; upload < 3; upload++) {
+        assert((exe.takeWants() == std::vector<JobId>{job}));
+        exe.onAssigned(job, place("a"));
+        exe.next();
+        exe.bounced(job, now, {.left = true});
+        now += std::chrono::hours(1);
+        exe.reap(now, std::chrono::hours(2));
+    }
+    assert(std::holds_alternative<st::Done>(exe.at(job)) && outcome(exe, job) == Outcome::gaveUp);
+}
+
 } // namespace
 
 auto main() -> int
@@ -276,6 +314,8 @@ auto main() -> int
         missingInput();
         everyEndCancels();
         disconnectForgetsFollows();
+        bounceNotWantedAgainCancels();
+        cutUploadsGiveUpAtTheSamePlacement();
     } catch (const std::exception & err) {
         std::cerr << err.what() << "\n";
         return 1;

@@ -56,7 +56,9 @@ What happens on a build:
 The balancer (envoy) routes these requests. Scheduler traffic goes to
 the active scheduler. Each build goes to the builder the scheduler
 picked for it. Everything else (uploads, queries, downloads) is spread
-over the builders of the right system.
+over the builders of the right system. When an upload that a builder
+accepted is cut off, the longest retry that is itself cut off does not
+count against the client's `restart-grace`.
 
 When clients ask for more builds than the builders have slots, the
 scheduler distributes the free slots as follows:
@@ -95,9 +97,20 @@ scheduler keeps building. The scheduler waits a minute for it to
 reconnect before it starts those builds on another builder, or less if
 a client reports that it cannot reach the builder.
 
-When a client loses its connection, the builder keeps the build running
-for a minute so that the client can reattach. Ctrl-C stops the build
-immediately.
+When a client loses its connection to the builder, the builder keeps
+building. The client asks the scheduler again and attaches to the
+build, or gets its outputs if it has finished. The scheduler stops the
+build when its client cancels it, as Ctrl-C does at once when the
+client has its stream to the scheduler; a build cut and not yet asked
+for again on the current stream ends with the old stream's hold.
+Without that stream (the scheduler unreachable or restarting), and when
+the client is killed or is an older client interrupted, the build ends
+when the scheduler's hold ends: a minute after the scheduler saw the
+client's stream end, or a minute after a restarted scheduler came back,
+once no client's call to the builder waits for it. With no scheduler
+up, it runs on until one is back. Upgrade the scheduler before the
+builders: an older scheduler never stops a build only a builder's
+report names, so under it such a build runs to its end.
 
 ## Before you begin
 

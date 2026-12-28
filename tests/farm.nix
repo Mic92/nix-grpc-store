@@ -80,6 +80,9 @@ let
       nix.settings.experimental-features = [ "ca-derivations" ];
       # Without cache.nixos.org, which the VM cannot reach.
       nix.settings.substituters = lib.mkForce [ config.services.nix-grpc-daemon.niks3.cacheUrl ];
+      # Low-disk tests fill the store. In the default tmpfs that fill is
+      # guest RAM and can run the VM out of memory.
+      virtualisation.writableStoreUseTmpfs = false;
       services.nix-grpc-daemon = {
         enable = true;
         listen = "[::]:50051";
