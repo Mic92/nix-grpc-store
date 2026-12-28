@@ -74,6 +74,7 @@
 #include <nix/util/users.hh>
 #include <nix/util/serialise.hh>
 #include <nix/util/strings.hh>
+#include <nix/util/terminal.hh>
 #include <nix/util/unix-domain-socket.hh>
 #include <nix/util/util.hh>
 
@@ -503,6 +504,7 @@ public:
         return guarded([&] -> grpc::Status {
             auto const rpc = begin(*context, "AddMultipleToStore", nixgrpc::Role::write);
             auto localStore = local.scoped();
+            nixgrpc::Metrics::Held const held(metrics, "AddMultipleToStore"); // the drain waits for it
 
             nix::remote::AddMultipleChunk first;
             if (!reader->Read(&first)) {
@@ -523,10 +525,9 @@ public:
             nixgrpc::ZstdReaderSource<nixgrpc::ClientStream<AddMultipleReader>, nix::remote::AddMultipleChunk> source(
                 upload, std::move(*first.mutable_data()));
 
-            nixgrpc::Metrics::Held const held(metrics, "AddMultipleToStore");
             nixgrpc::Metrics::Phase phase(metrics, "AddMultipleToStore", "recv");
             std::vector<std::string> imported;
-            auto const cancelled = [&] -> bool { return context->IsCancelled() || stopSignal != 0; };
+            auto const cancelled = [&] -> bool { return context->IsCancelled() || stopSignal >= nixgrpc::kCancelBuilds; };
             auto const stats = importUploads(*localStore, source, repair, checkSigs, cancelled, imported);
             holdForSession(
                 rpc,
@@ -876,8 +877,12 @@ public:
         if (wire->empty()) {
             return {grpc::StatusCode::UNAVAILABLE, "the build this call attached to did not finish, retry"};
         }
-        // Its result (a timeout, or no check) is not ours. Retrying after it finished builds anew.
-        if (shared.settings != settings) {
+        // Outputs are valid whatever limits built them, and Nix reuses them too. A failure (a
+        // timeout), a check, or another mode's result is not ours: retrying builds anew.
+        auto const mode = std::get<0>(settings);
+        bool const reusable = shared.built && mode == std::get<0>(shared.settings)
+                              && mode != static_cast<uint64_t>(nix::bmCheck);
+        if (shared.settings != settings && !reusable) {
             return {grpc::StatusCode::UNAVAILABLE, "the build this call attached to ran with other mode or limits, retry"};
         }
         if (!done.ParseFromString(*wire)) {
@@ -1233,11 +1238,15 @@ public:
 } // namespace
 
 namespace {
-// Claimed leases count too: their clients may still be uploading.
+// Claimed leases count too: their clients may still be uploading. So do
+// uploads in flight: Shutdown() would cut them off, and the client would
+// send them all again elsewhere.
 auto drained(nixgrpc::Coordinator & coord, nixgrpc::Metrics & metrics) -> bool
 {
     return (!coord.builder || coord.builder->holding() == 0)
-           && metrics.inflightNow("BuildDerivation") + metrics.inflightNow("FetchNars") == 0;
+           && metrics.inflightNow("BuildDerivation") + metrics.inflightNow("FetchNars")
+                      + metrics.inflightNow("AddMultipleToStore")
+                  == 0;
 }
 
 // Returns on idle timeout or SIGTERM. A builder's first SIGTERM only stops
@@ -1528,7 +1537,12 @@ try {
     // Formatting or logging could itself throw and escape main; use plain
     // C stdio which cannot.
     static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
-    static_cast<void>(std::fputs(err.what(), stderr));
+    try {
+        // nix colours its messages; the journal wants plain text.
+        static_cast<void>(std::fputs(nix::filterANSIEscapes(err.what(), true).c_str(), stderr));
+    } catch (...) {
+        static_cast<void>(std::fputs(err.what(), stderr));
+    }
     static_cast<void>(std::fputc('\n', stderr));
     return 1;
 }

@@ -68,6 +68,20 @@ package.stdenv.mkDerivation {
       cmp "$TMPDIR/src/$p" "$TMPDIR/dst/$p"
     done
 
+    # Paths the daemon lacks cost no query of their own, in the sort or
+    # after it: `nix path-info` sorts twenty of them, then looks up each.
+    mkdir absent
+    for i in $(seq 20); do
+      echo "$i" > absent/a$i
+    done
+    absent=$(cd absent && nix-store --store "local?root=$TMPDIR/src" --add a*)
+    asked() { grep -c 'event=rpc_start method=QueryPathInfos ' daemon.log || true; }
+    before=$(asked)
+    client path-info --json --store "$store" $absent > absent.json
+    made=$(( $(asked) - before ))
+    echo "path-info of 20 absent paths: $made QueryPathInfos"
+    [ "$made" = 1 ]
+
     kill "$daemon_pid"
     wait "$daemon_pid" || [ $? = 143 ] # SIGTERM is the expected exit
     if grep -E 'AddressSanitizer|runtime error' daemon.log; then

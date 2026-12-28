@@ -167,7 +167,7 @@ services.nix-grpc-daemon = {
 | `roles` | `builder`, `scheduler` or both (the default). Only fixed machines should have `scheduler`. |
 | `scheduler` | Where a builder finds the scheduler: that node's address, or the balancer's when several nodes have the role (see [failover](#managing-the-farm)). Unset on a node that is the only scheduler. |
 | `advertise` | The address the balancer reaches this node at. For a builder it must be `IP:port`, since the scheduler passes it to envoy as an endpoint. The address is only used for routing and grants no access. Only peers with the `trusted` role can open a session. For a scheduler node it must match its entry in the balancer's `scheduler`. |
-| `maxJobs` | Concurrent builds. Defaults to the local nix-daemon's `max-jobs`. |
+| `maxJobs` | Concurrent builds. Defaults to the local nix-daemon's `max-jobs`. A builder takes no more than its nix-daemon has build users (`nix.nrBuildUsers`, or its uid slots with `auto-allocate-uids`). |
 | `lookupThreads` | Cache lookups a scheduler runs at once for incoming build requests, 32 by default. Raise it when requests wait on a slow cache while the scheduler is idle. |
 | `minFree` | When less disk space than this is free, the node stops accepting builds until space is free again. |
 | `buildLogRetention` | How long a builder keeps Nix's build logs, `"30d"` by default. `null` keeps them forever, as Nix does. |
