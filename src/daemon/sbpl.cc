@@ -64,11 +64,17 @@ struct Rule
     return out;
 }
 
-void addParams(std::vector<std::string> & out, Param param, const std::vector<CanonicalPath> & paths)
+auto pathOf(const CanonicalPath & path) -> std::string { return path.string(); }
+
+// file-write* lets it make symlinks anyway.
+auto pathOf(const Writable & entry) -> std::string { return entry.path.string(); }
+
+template<typename Entry>
+void addParams(std::vector<std::string> & out, Param param, const std::vector<Entry> & entries)
 {
-    for (size_t idx = 0; idx < paths.size(); ++idx) {
+    for (size_t idx = 0; idx < entries.size(); ++idx) {
         out.push_back(paramName(param, idx));
-        out.push_back(paths.at(idx).string());
+        out.push_back(pathOf(entries.at(idx)));
     }
 }
 

@@ -325,8 +325,8 @@ void apply(const Policy & policy)
     for (auto const & path : policy.execPaths) {
         ruleset.allow(path, execRights);
     }
-    for (auto const & path : policy.writePaths) {
-        ruleset.allow(path, writeRights);
+    for (auto const & entry : policy.writePaths) {
+        ruleset.allow(entry.path, entry.links ? writeRights | Fs::makeSym : writeRights);
     }
     // bind() creates the socket file, and a stale one is unlinked first.
     for (auto const & path : policy.listenSockets) {

@@ -124,10 +124,11 @@ fn repeat_is_answered_from_the_cache_without_building() {
     farm_ready();
     let top = build(&envoy(), "cached1", &[]);
     for w in WORKERS {
-        // The client's session still roots it on the builder: end that
-        // nix-daemon connection, as its expiry would.
+        // The client's session still roots it on the builder: drop its
+        // link and end the nix-daemon connections, as its expiry would.
         let script = format!(
-            "nix-store -q --roots {top} | grep -o 'temp:[0-9]*' | cut -d: -f2 | xargs -r kill -9; \
+            "nix-store -q --roots {top} | grep -o '^/nix/var/nix/gcroots/nix-grpc-daemon/[^ ]*' | xargs -r rm; \
+             nix-store -q --roots {top} | grep -o 'temp:[0-9]*' | cut -d: -f2 | xargs -r kill -9; \
              for _ in $(seq 50); do nix-store --delete {top} && exit; sleep 0.2; done; exit 1"
         );
         succeed(w, &["sh", "-c", &script]);

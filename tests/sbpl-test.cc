@@ -18,7 +18,7 @@ constexpr uint16_t listenPort = 50051;
 auto main() -> int
 try {
     Policy policy;
-    policy.writePaths = {CanonicalPath::from("/var/tmp/x\") (allow default) (\"")};
+    policy.writePaths = {{.path = CanonicalPath::from("/var/tmp/x\") (allow default) (\"")}};
     policy.connectSockets = {CanonicalPath::from("/nix/var/nix/daemon-socket/socket")};
     policy.execPaths = {CanonicalPath::from("/nix/store")};
     policy.listenPorts = std::vector<uint16_t>{listenPort};
@@ -43,7 +43,7 @@ try {
 
     auto const params = sbpl::parameters(policy);
     assert(params.size() == 6);
-    assert(params.at(0) == "W0" && params.at(1) == policy.writePaths.at(0).string());
+    assert(params.at(0) == "W0" && params.at(1) == policy.writePaths.at(0).path.string());
 
     Policy sock;
     sock.listenSockets = {CanonicalPath::from("/run/nix-grpc/s.sock")};
