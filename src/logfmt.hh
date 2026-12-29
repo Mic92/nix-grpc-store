@@ -2,20 +2,34 @@
 // Minimal logfmt emitter for the daemon's access log. One key=value line per
 // event on stderr, so journald/Loki can parse it and journalctl stays readable.
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <deque>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <cstdint>
-#include <cstdio>
-#include <ctime>
+#include <cstdlib>
+#include <format>
 #include <initializer_list>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
+
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h> // NOLINT(modernize-deprecated-headers): sigaction is POSIX, not in <csignal>.
+#include <unistd.h>
 
 #include <grpc/grpc_security_constants.h>
 #include <grpcpp/grpcpp.h>
+#include <nix/util/file-descriptor.hh>
 
 namespace nixgrpc {
 
@@ -54,17 +68,10 @@ enum class LogLevel : std::uint8_t { info, debug };
 using LogField = std::pair<std::string_view, std::string>;
 
 // Append one logfmt line to `line`: ts=… level=… key=value …
+// Not gmtime_r: it takes a lock that a forked child may find held for good.
 inline void appendLogLine(std::string & line, LogLevel level, std::span<const LogField> fields)
 {
-    auto const now = std::chrono::system_clock::now();
-    auto const secs = std::chrono::system_clock::to_time_t(now);
-    std::tm utc{};
-    gmtime_r(&secs, &utc);
-    std::array<char, sizeof("2000-01-01T00:00:00Z")> timestamp{};
-    static_cast<void>(std::strftime(timestamp.data(), timestamp.size(), "%Y-%m-%dT%H:%M:%SZ", &utc));
-
-    line += "ts=";
-    line += timestamp.data();
+    line += std::format("ts={:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
     line += level == LogLevel::debug ? " level=debug" : " level=info";
     for (const auto & [key, value] : fields) {
         line += ' ';
@@ -75,17 +82,201 @@ inline void appendLogLine(std::string & line, LogLevel level, std::span<const Lo
     line += '\n';
 }
 
+// Once start() has run, writes log lines on a thread of its own, so that a
+// stderr nobody reads holds up no other. The queue has no bound.
+class StderrLines
+{
+public:
+    // Never destroyed: a static destructor may still log.
+    static auto get() -> StderrLines &
+    {
+        static auto * const lines = new StderrLines; // NOLINT(cppcoreguidelines-owning-memory): never freed
+        return *lines;
+    }
+
+    // `text` is whole lines, each with its newline.
+    void add(std::string text)
+    {
+        {
+            std::scoped_lock const lock(mutex);
+            if (!running) {
+                // No writer yet, or no more.
+                put(text);
+                return;
+            }
+            auto const count = static_cast<uint64_t>(std::ranges::count(text, '\n'));
+            lines.push_back(std::move(text));
+            pushed += count;
+        }
+        queued.notify_one();
+    }
+
+    // Call once. A normal exit then first writes what is queued.
+    void start(std::chrono::milliseconds grace)
+    {
+        std::scoped_lock const lock(mutex);
+        progress.create(/*nonBlocking=*/true);
+        this->grace = grace;
+        writer = std::thread([this] -> void { write(); });
+        running = true;
+        static_cast<void>(std::atexit([] -> void { get().close(); }));
+    }
+
+    // Waits until what is queued now is written, or until `grace` passes with
+    // no line written. Runs in signal handlers: async-signal-safe calls only.
+    void flush() noexcept
+    {
+        using Clock = std::chrono::steady_clock;
+        awaited = true;
+        auto const target = pushed.load();
+        // NOLINTNEXTLINE(misc-include-cleaner): <poll.h> has them.
+        pollfd wrote{.fd = progress.readSide.get(), .events = POLLIN, .revents = 0};
+        auto last = written.load();
+        for (auto end = Clock::now() + grace; last < target;) {
+            auto const left = std::chrono::ceil<std::chrono::milliseconds>(end - Clock::now()).count();
+            if (left <= 0) {
+                return;
+            }
+            // Whatever ends it, a line, the time or a signal: looked at below.
+            static_cast<void>(::poll(&wrote, 1, static_cast<int>(left)));
+            for (char byte = 0; ::read(wrote.fd, &byte, 1) == 1;) {
+            }
+            if (auto const now = written.load(); now != last) {
+                last = now;
+                end = Clock::now() + grace;
+            }
+        }
+    }
+
+private:
+    StderrLines() = default;
+
+    static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<bool>::is_always_lock_free);
+    // In lines, not texts: each one that is read renews the grace.
+    std::atomic<uint64_t> pushed = 0;
+    std::atomic<uint64_t> written = 0;
+    std::atomic<bool> awaited = false;
+    std::chrono::milliseconds grace{};
+    nix::Pipe progress;
+
+    std::mutex mutex;
+    std::condition_variable queued;
+    std::deque<std::string> lines;
+    bool running = false;
+    bool closed = false;
+    std::thread writer;
+
+    // Not stdio, whose lock other writers of stderr would wait for. A line
+    // that cannot be written is lost.
+    static void put(std::string_view text) noexcept
+    {
+        while (!text.empty()) {
+            auto const wrote = ::write(STDERR_FILENO, text.data(), text.size());
+            if (wrote < 0 && errno == EINTR) {
+                continue;
+            }
+            if (wrote <= 0) {
+                return;
+            }
+            text.remove_prefix(static_cast<size_t>(wrote));
+        }
+    }
+
+    void write()
+    {
+#ifdef __linux__
+        static_cast<void>(::pthread_setname_np(::pthread_self(), "stderr-writer"));
+#else // macOS names only the calling thread
+        static_cast<void>(::pthread_setname_np("stderr-writer"));
+#endif
+        std::unique_lock lock(mutex);
+        for (;;) {
+            queued.wait(lock, [this] -> bool { return !lines.empty() || closed; });
+            if (lines.empty()) {
+                running = false;
+                return;
+            }
+            std::string const text = std::move(lines.front());
+            lines.pop_front();
+            lock.unlock();
+            for (std::string_view rest = text; !rest.empty();) {
+                auto const line = rest.substr(0, std::min(rest.find('\n'), rest.size() - 1) + 1);
+                put(line);
+                rest.remove_prefix(line.size());
+                written += line.ends_with('\n') ? 1 : 0;
+                if (awaited) {
+                    char const byte = 0;
+                    static_cast<void>(::write(progress.writeSide.get(), &byte, 1));
+                }
+            }
+            lock.lock();
+        }
+    }
+
+    void close()
+    {
+        {
+            std::scoped_lock const lock(mutex);
+            closed = true;
+        }
+        queued.notify_all();
+        writer.join();
+    }
+};
+
+// Hands `text`, whole lines each with its newline, to the stderr writer.
+inline void logText(std::string text)
+{
+    StderrLines::get().add(std::move(text));
+}
+
+// Emit one logfmt line on stderr. Formatted now, so its time is the event's.
 inline void logLine(LogLevel level, std::span<const LogField> fields)
 {
     std::string line;
     appendLogLine(line, level, fields);
-    // Single write keeps lines from interleaving across handler threads.
-    static_cast<void>(std::fputs(line.c_str(), stderr));
+    logText(std::move(line));
 }
 
 inline void logLine(LogLevel level, std::initializer_list<LogField> fields)
 {
     logLine(level, std::span<const LogField>(fields.begin(), fields.size()));
+}
+
+// Waits for the lines logged so far, see StderrLines::flush(). Must not throw:
+// its callers end the process next.
+inline void flushLog() noexcept
+{
+    try {
+        StderrLines::get().flush();
+    } catch (...) { // NOLINT(bugprone-empty-catch): not waited for, lines may be lost
+    }
+}
+
+// Starts the stderr writer; call it once. A fatal signal then first waits for
+// the queued lines, see StderrLines::flush(), and takes its previous action.
+inline void startStderrWriter(std::chrono::milliseconds grace)
+{
+    StderrLines::get().start(grace);
+    static std::array<struct sigaction, NSIG> previous{}; // NOLINT(misc-include-cleaner): <signal.h>
+    for (int const sig : {SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL}) {
+        struct sigaction act{};
+        act.sa_flags = SA_SIGINFO | SA_ONSTACK; // the stack may have overflowed
+        act.sa_sigaction = [](int signo, siginfo_t * info, void * context) -> void {
+            StderrLines::get().flush();
+            auto const & before = previous.at(static_cast<size_t>(signo));
+            sigaction(signo, &before, nullptr);
+            if (before.sa_handler == SIG_DFL) {
+                static_cast<void>(::raise(signo));
+            } else if (before.sa_handler != SIG_IGN && (before.sa_flags & SA_SIGINFO) != 0) {
+                before.sa_sigaction(signo, info, context);
+            } else if (before.sa_handler != SIG_IGN) {
+                before.sa_handler(signo);
+            }
+        };
+        sigemptyset(&act.sa_mask);
+        sigaction(sig, &act, &previous.at(static_cast<size_t>(sig)));
+    }
 }
 
 // TLS client identity (x509 CN), or nullopt when the client did not present

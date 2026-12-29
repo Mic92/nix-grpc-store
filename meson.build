@@ -330,6 +330,13 @@ if build_server
     cpp_args : ['-UNDEBUG'],
   ))
 
+  test('stderr-writer', executable('stderr-writer-test',
+    sources : ['tests/stderr-writer-test.cc'],
+    include_directories : [src_inc],
+    dependencies : [grpc_dep, nix_util_dep, threads_dep],
+    cpp_args : ['-UNDEBUG'],
+  ))
+
   test('push', executable('push-test',
     sources : ['tests/push-test.cc'],
     include_directories : [src_inc, include_directories('src/daemon')],
