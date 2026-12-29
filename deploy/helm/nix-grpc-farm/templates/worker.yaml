@@ -174,6 +174,14 @@ spec:
           args: [-config, /etc/spiffe-helper/helper-once.conf]
           securityContext: {{- include "farm.spiffeHelperSecurityContext" $root | nindent 12 }}
           volumeMounts: {{- include "farm.spiffeHelperMounts" $root | nindent 12 }}
+        # A native sidecar stops after the containers. As one of them it would
+        # stop first, and a long drain would outlive the niks3 token.
+        - name: spiffe-helper
+          image: {{ $spire.image }}
+          restartPolicy: Always
+          args: [-config, /etc/spiffe-helper/helper.conf]
+          securityContext: {{- include "farm.spiffeHelperSecurityContext" $root | nindent 12 }}
+          volumeMounts: {{- include "farm.spiffeHelperMounts" $root | nindent 12 }}
         {{- end }}
       containers:
         - name: nix-daemon
@@ -362,13 +370,6 @@ spec:
           {{- with $root.Values.gc.resources }}
           resources: {{- toYaml . | nindent 12 }}
           {{- end }}
-        {{- if $spire.agentSocket }}
-        - name: spiffe-helper
-          image: {{ $spire.image }}
-          args: [-config, /etc/spiffe-helper/helper.conf]
-          securityContext: {{- include "farm.spiffeHelperSecurityContext" $root | nindent 12 }}
-          volumeMounts: {{- include "farm.spiffeHelperMounts" $root | nindent 12 }}
-        {{- end }}
       volumes:
         - name: nix
           {{- if $w.store.hostPath }}

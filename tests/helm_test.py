@@ -414,7 +414,9 @@ def test_the_daemon_reads_what_the_spire_helper_writes() -> None:
     # The files exist before the daemon starts.
     assert "daemon_mode = false" in conf["helper-once.conf"]
     assert named(spec["initContainers"], "svid-init") is not None
-    assert named(spec["containers"], "spiffe-helper") is not None
+    # A native sidecar: it has to renew the token until the daemon has drained.
+    assert dig(named(spec["initContainers"], "spiffe-helper"), "restartPolicy") == "Always"
+    assert named(spec["containers"], "spiffe-helper") is None
 
 
 def test_extra_volumes_reach_the_nix_daemon_container_only() -> None:
