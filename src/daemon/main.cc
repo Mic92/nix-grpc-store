@@ -217,6 +217,7 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
     auto publishOutputs(
         nix::Store & localStore,
         const std::vector<std::string> & built,
+        const std::string & floating, // <drv>^<outputs>, or empty
         const nixgrpc::Cancelled & cancelled,
         bool verify,
         std::vector<std::pair<std::string, uint64_t>> & outputs) -> std::optional<std::string>
@@ -226,7 +227,11 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
         };
         nixgrpc::PushProcess::Signatures taken;
         try {
-            taken = publish(localStore, built, cancelled, verify);
+            auto named = built;
+            if (!floating.empty()) {
+                named.push_back(floating);
+            }
+            taken = publish(localStore, named, cancelled, verify);
             if (coord.cache.hasRemote() && !verify) {
                 // The cache lists these, but may have lost the NAR. No client
                 // reports that for a floating output, so check now.
@@ -906,6 +911,24 @@ public:
         std::function<void(const std::vector<nix::StorePath> &)> hold; // keeps paths from the GC for its session
     };
 
+    // The floating outputs as <drv>^<outputs>, or empty. The store records one
+    // deriver per path. If another derivation made the same output, niks3 finds
+    // its build trace only by this name.
+    static auto floatingOutputs(
+        const nix::Store & store,
+        const nix::StorePath & drvPath,
+        const std::map<std::string, nix::StorePath> & outPaths,
+        nix::BuildResult & res) -> std::string
+    {
+        std::string names;
+        for (const auto & [name, path] : nixcompat::builtOutputPaths(res)) {
+            if (!outPaths.contains(name)) {
+                names += (names.empty() ? "^" : ",") + name;
+            }
+        }
+        return names.empty() ? names : store.printStorePath(drvPath) + names;
+    }
+
     // nix-daemon does not root a floating output, so the GC can take it
     // before we do. Call this once `paths` are rooted.
     static auto stillValid(nix::Store & store, const std::vector<nix::StorePath> & paths) -> grpc::Status
@@ -1193,7 +1216,9 @@ public:
             // scheduler moved on. The cache keeps one of two builds of a path.
             auto const stopping = [] -> bool { return stopSignal >= nixgrpc::kCancelBuilds; };
             // Verify: the client rebuilt this because the cache lost its NAR.
-            if (auto const why = publishOutputs(localStore, built, stopping, caller.cacheLost, outputs)) {
+            if (auto const why = publishOutputs(
+                    localStore, built, floatingOutputs(localStore, drvPath, outPaths, res), stopping, caller.cacheLost,
+                    outputs)) {
                 res = nixcompat::failed(nixcompat::FailureStatus::MiscFailure, *why);
             } else {
                 outcome = nix::remote::Done::BUILT;

@@ -418,6 +418,30 @@ fn a_failed_input_of_one_derivation_does_not_fail_another_that_resolves_to_the_s
     }
 }
 
+/// The store records only `same1` as the deriver of the output, and the
+/// cache still has to name the output of `same2`.
+#[test]
+fn the_cache_names_the_output_of_each_derivation_that_makes_it() {
+    farm_ready();
+    let expr = ca_expr();
+    let build = |attr: &str| {
+        let out = store_build(&[
+            "-f", expr, attr, "--argstr", "tag", "sm2",
+            "--option", "substituters", "http://lb:5751",
+            "--option", "require-sigs", "false",
+            "--option", "narinfo-cache-negative-ttl", "0",
+        ]);
+        assert_eq!(out.code, 0, "{}", out.combined());
+        out
+    };
+    let first = build("same1");
+    let second = build("same2");
+    assert_eq!(first.stdout, second.stdout);
+    assert!(second.stderr.contains("building '"), "{}", second.stderr);
+    let again = build("same2");
+    assert!(!again.stderr.contains("building '"), "{}", again.stderr);
+}
+
 /// A build starts once its own inputs are built, whatever else still runs.
 #[test]
 fn a_floating_derivation_does_not_wait_for_an_unrelated_build() {

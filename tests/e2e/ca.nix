@@ -91,6 +91,11 @@ rec {
     good = readsTwin (twinGood false);
   };
 
+  # Two derivations with one output, built on the same builder.
+  same = salt: mk "ca-same-${tag}" (floating // { inherit salt; requiredSystemFeatures = [ "vip" ]; }) "echo same-${tag} > $out";
+  same1 = same "1";
+  same2 = same "2";
+
   # quick2 does not depend on slow.
   slow = ca "ca-slow-${tag}" "read -t 20 x < /dev/zero; echo DONE-slow-${tag} >&2; echo slow > $out";
   quick1 = ca "ca-quick1-${tag}" "echo quick1-${tag} > $out";
