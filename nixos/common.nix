@@ -347,6 +347,15 @@ in
         elsewhere, e.g. through `external-builders`.
       '';
     };
+    buildHook = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Let the local nix-daemon use its `builders` for farm builds, e.g.
+        nix-darwin's `nix.linux-builder` for an `extraSystems` entry. Off by
+        default: remote builders there would bypass the scheduler.
+      '';
+    };
     maxJobs = lib.mkOption {
       type = lib.types.nullOr (lib.types.ints.between 1 63);
       default = null;

@@ -53,13 +53,16 @@ struct Backend
 struct Backends
 {
     std::string socketPath;
+    // Keep nix-daemon's `builders` (--build-hook).
+    bool buildHook = false;
 
     [[nodiscard]] auto connect(nix::Store & store) const -> std::unique_ptr<Backend>;
     // Build-capable connection: cancellable, protocol checked.
     [[nodiscard]] auto forBuild(Cancelled cancelled, nix::Store & localStore) const -> std::unique_ptr<Backend>;
 
     // By path, not inline: nix-daemon recomputes output paths from the stored
-    // closure, so a forged drv cannot claim foreign paths. No build hook.
+    // closure, so a forged drv cannot claim foreign paths. No build hook
+    // unless buildHook is set.
     struct Limits
     {
         uint64_t buildTimeout = 0;
