@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -23,6 +24,7 @@
 #include <absl/synchronization/mutex.h>
 #include <absl/time/time.h>
 #include <nix/util/error.hh>
+#include <nix/util/hash.hh>
 #include <nix/util/strings.hh>
 #include <nix/util/types.hh>
 
@@ -42,6 +44,13 @@ constexpr double statsEveryMs = 1000;
 constexpr double msPerSecond = 1000;
 // A client whose stream broke reconnects within its backoff and Wants its
 // assigned drvs again. Until then their builds keep running.
+
+// The client's id for its chain, kept as its digest; empty for none.
+auto chainOf(std::string_view leaseId) -> std::string
+{
+    return leaseId.empty() ? std::string()
+                           : nix::hashString(nix::HashAlgorithm::SHA256, leaseId).to_string(nix::HashFormat::Nix32, false);
+}
 } // namespace
 
 Dispatcher::Dispatcher(Config config_, Metrics & metrics)
@@ -109,7 +118,15 @@ void Dispatcher::tickLocked()
         placeabilityChangedLocked();
     }
     for (const auto & [wid, drvPath] : revokes) {
-        revokeOn(wid, drvPath);
+        revokeUnfollowed(wid, drvPath, "hold_expired");
+    }
+    revokes.clear();
+    // Nothing else may happen for a while, so the series are exported now.
+    if (core.expireLingers(nowMs(), revokes)) {
+        statsPending = true;
+    }
+    for (const auto & [wid, drvPath] : revokes) {
+        revokeUnfollowed(wid, drvPath, "linger_expired");
     }
     if (core.wake(nowMs())) {
         membershipChangedLocked();
@@ -452,6 +469,7 @@ void Dispatcher::exportStats(bool force)
             metrics.schedSystem(key.system, key.features, "workers", sst.workers),
             metrics.schedSystem(key.system, key.features, "slots", sst.slots),
             metrics.schedSystem(key.system, key.features, "free", sst.free),
+            metrics.schedSystem(key.system, key.features, "lingering", sst.lingering),
         };
         previous.erase(key);
     }
@@ -495,6 +513,13 @@ void Dispatcher::revokeOn(sched::WorkerId wid, const std::string & drvPath)
         cmd.mutable_revoke()->set_drv_path(drvPath);
         wit->second->send(cmd);
     }
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the build, then why.
+void Dispatcher::revokeUnfollowed(sched::WorkerId wid, const std::string & drvPath, std::string_view why)
+{
+    log(LogLevel::info, {{"event", std::string(why)}, {"drv", drvPath}});
+    revokeOn(wid, drvPath);
 }
 
 auto Dispatcher::assignedMsg(sched::DrvId drv) const -> SchedMsg
@@ -563,13 +588,15 @@ void Dispatcher::placeabilityChangedLocked()
 
 // ------------------------------------------------------------------ clients
 
-auto Dispatcher::connectClient(ClientSend send, std::function<void()> abort, std::string_view owner) -> ClientPtr
+auto Dispatcher::connectClient(ClientSend send, std::function<void()> abort, std::string_view owner, bool trusted)
+    -> ClientPtr
 {
     metrics.schedClients(1);
     auto client = std::make_shared<Client>();
     client->id = nextClient++;
     client->send = std::move(send);
     client->abort = std::move(abort);
+    client->trusted = trusted;
     // Known from the start, so restarting() reaches clients that only got Cached so far.
     const Lock lock(*this);
     clients.emplace(client->id, client->send);
@@ -606,6 +633,16 @@ void Dispatcher::restarting()
 
 void Dispatcher::clientMsgs(const ClientPtr & client, const nix::remote::ClientMsgs & msgs)
 {
+    if (std::ranges::any_of(msgs.msgs(), [](const nix::remote::ClientMsg & msg) -> bool { return msg.has_release(); })) {
+        // Alone, it never waits for the lookup pool behind a Want, where a
+        // half-close would drop it with the batch.
+        if (msgs.msgs_size() != 1) {
+            throw std::invalid_argument("a Release is sent alone");
+        }
+        if (!client->trusted) {
+            throw Refused("Release");
+        }
+    }
     const bool needs =
         config.present && std::ranges::any_of(msgs.msgs(), [](const nix::remote::ClientMsg & msg) -> bool {
             return msg.has_want() && wantsLookup(msg.want());
@@ -634,6 +671,8 @@ void Dispatcher::applyClientMsgs(
                 onWant(client, msg.want(), cached.at(static_cast<size_t>(i)));
             } else if (msg.has_cancel()) {
                 onCancel(client, msg.cancel());
+            } else if (msg.has_release()) {
+                onRelease(client, msg.release());
             }
         }
     }
@@ -650,6 +689,13 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
          {"client", std::to_string(client.id)},
          {"drv", want.drv_path()},
          {"cached", cached ? "1" : "0"}});
+    // The latest Want says, whatever its answer.
+    if (client.trusted) {
+        // Without a linger the client holds no lease.
+        bool const holds = want.linger_s() > 0;
+        client.lingerMs = holds ? static_cast<double>(want.linger_s()) * msPerSecond : 0;
+        client.chain = holds ? chainOf(want.lease_id()) : std::string();
+    }
     SchedMsg reply;
     if (lettingGo) {
         // Yielded while this batch waited for its lookup: go to the new leader.
@@ -690,6 +736,8 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
         nowMs());
     if (res.assigned) {
         client.send(assignedMsg(res.drv));
+        // It may have been kept until now (`lingering`).
+        exportStats(false);
         return;
     }
     dispatchLocked();
@@ -706,9 +754,29 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
 // Under the lock.
 void Dispatcher::onCancel(Client & client, const nix::remote::Cancel & cancel)
 {
-    if (auto wid = core.cancel(client.id, cancel.drv_path())) {
-        revokeOn(*wid, cancel.drv_path());
+    // A caller that may not keep builds ends only its own following.
+    auto const chain = client.trusted ? std::optional<std::string_view>(client.chain) : std::nullopt;
+    if (auto wid = core.cancel(client.id, cancel.drv_path(), chain)) {
+        revokeUnfollowed(*wid, cancel.drv_path(), "cancelled");
     }
+    exportStats(false);
+}
+
+// Under the lock.
+void Dispatcher::onRelease(Client & client, const nix::remote::Release & release)
+{
+    // clientMsgs() refused it from a caller that may not keep builds.
+    auto const & lease = release.lease_id();
+    std::vector<std::pair<sched::WorkerId, std::string>> revokes;
+    size_t const ended = core.endChain(chainOf(lease), nowMs(), revokes);
+    for (const auto & [wid, drvPath] : revokes) {
+        revokeUnfollowed(wid, drvPath, "released");
+    }
+    SchedMsg reply;
+    reply.mutable_released()->set_lease_id(lease);
+    reply.mutable_released()->set_builds(static_cast<uint32_t>(ended));
+    client.send(reply);
+    exportStats(false);
 }
 
 void Dispatcher::clientGone(const ClientPtr & clientPtr)
@@ -717,7 +785,7 @@ void Dispatcher::clientGone(const ClientPtr & clientPtr)
     const Lock lock(*this);
     client.gone = true;
     clients.erase(client.id);
-    core.clientGone(client.id, nowMs());
+    core.clientGone(client.id, nowMs(), {.chain = client.chain, .ms = client.lingerMs});
     metrics.schedClients(-1);
     exportStats(false);
 }

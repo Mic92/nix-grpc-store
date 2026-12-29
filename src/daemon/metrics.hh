@@ -100,7 +100,7 @@ class Metrics
     prometheus::Family<prometheus::Gauge> * schedSystemFam =
         &prometheus::BuildGauge()
              .Name("nix_grpc_sched_system")
-             .Help("Scheduler state per system and feature set: queued, unplaceable, running, slots, free")
+             .Help("Scheduler state per system and feature set: queued, unplaceable, running, slots, free, lingering")
              .Register(*registry);
     // Touched on every scheduler message; Family::Add hashes the label map each time.
     prometheus::Gauge * schedQueuedGauge = &sched->Add({{"kind", "queued"}});

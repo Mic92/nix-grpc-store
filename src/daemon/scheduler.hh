@@ -558,6 +558,20 @@ struct Assign
     std::vector<ClientId> clients;
 };
 
+// Keeps a drv that its clients left, for the chain `chain` (Want.lease_id).
+struct Kept
+{
+    std::string chain;
+    double untilMs = 0;
+};
+
+// Want.lease_id and Want.linger_s.
+struct Linger
+{
+    std::string_view chain;
+    double ms = 0;
+};
+
 struct Entry
 {
     std::string drvPath;
@@ -572,7 +586,12 @@ struct Entry
     double cpHint = 0;
     bool unplaceable = false; // as last told to the followers
     double holdDueMs = 0;     // when its latest hold ends
+    uint64_t holdAssignId = 0; // the assignment that hold is for
     std::vector<WorkerId> givers; // could not run it, latest last
+    // What keeps it without a follower: one per chain.
+    std::vector<Kept> kept;
+    // When the first of `kept` ends, its key in Core::lingering. 0: not kept.
+    double keptUntilMs = 0;
 };
 
 // What a give-back says: the worker takes no builds at all right now, or it
@@ -761,19 +780,33 @@ public:
     }
 
     // Worker to Revoke on, if the last follower left an assigned drv.
-    auto cancel(ClientId client, std::string_view drvPath) -> std::optional<WorkerId>
+    // `chain` is set if the canceller may keep builds: the Cancel then also
+    // ends the keeping for that chain and for no chain.
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+    auto cancel(ClientId client, std::string_view drvPath, std::optional<std::string_view> chain = std::nullopt)
+        -> std::optional<WorkerId>
     {
         auto found = findDrv(drvPath);
         if (!found) {
             return std::nullopt;
         }
-        return cancel(client, *found);
+        return leave(client, *found, std::nullopt, {}, chain);
     }
 
+    // `client` no longer follows `drv`: by a Cancel, which ends the keeping
+    // that `ends` names, or because its stream ended at `goneMs`. Returns the
+    // worker of an assigned drv that nobody follows or keeps any more.
     // `follows[client]` keeps the id until clientGone; a stale id there is
     // harmless because followers is checked, and cheaper than a linear erase per
     // cancel.
-    auto cancel(ClientId client, DrvId drv) -> std::optional<WorkerId> // NOLINT(bugprone-easily-swappable-parameters)
+    // NOLINTBEGIN(bugprone-easily-swappable-parameters)
+    auto leave(
+        ClientId client,
+        DrvId drv,
+        std::optional<double> goneMs,
+        Linger linger,
+        std::optional<std::string_view> ends = std::nullopt) -> std::optional<WorkerId>
+    // NOLINTEND(bugprone-easily-swappable-parameters)
     {
         if (drv >= entries.size()) {
             return std::nullopt;
@@ -785,9 +818,26 @@ public:
         if (slot->worker != noWorker) {
             serve(client, -1);
         }
+        if (goneMs && linger.ms > 0) {
+            keep(drv, *slot, {.chain = std::string(linger.chain), .untilMs = *goneMs + linger.ms});
+        } else if (ends) {
+            std::erase_if(slot->kept, [&](const Kept & kpt) -> bool {
+                return kpt.chain.empty() || kpt.chain == *ends;
+            });
+            rekey(drv, *slot);
+        }
         if (!slot->followers.empty()) {
             if (slot->worker == noWorker) {
                 enqueue(drv);
+            }
+            return std::nullopt;
+        }
+        if (slot->keptUntilMs != 0) {
+            slot->unplaceable = false; // nobody is left who was told
+            if (slot->worker == noWorker) {
+                sys(slot->system).queue.erase(drv, slot->featureKey);
+            } else if (goneMs) {
+                hold(drv, *goneMs);
             }
             return std::nullopt;
         }
@@ -814,14 +864,15 @@ public:
     }
 
     // A placed drv nobody else waits for is held for the client's return.
+    // With a linger its drvs are kept that long for its chain.
     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): who, then when.
-    void clientGone(ClientId client, double nowMs)
+    void clientGone(ClientId client, double nowMs, Linger linger = {})
     {
         if (auto const iter = follows.find(client); iter != follows.end()) {
             auto const drvs = std::move(iter->second);
             follows.erase(iter);
             for (auto const drv : drvs) {
-                if (cancel(client, drv)) {
+                if (leave(client, drv, nowMs, linger)) {
                     hold(drv, nowMs);
                 }
             }
@@ -836,6 +887,51 @@ public:
             }
             ownerOf.erase(iter);
         }
+    }
+
+    // Ends the keeping that is over by `nowMs`. An assigned drv that nobody
+    // follows or keeps then goes to `lapsed`, unless its hold is still ahead.
+    // True if any keeping ended.
+    auto expireLingers(double nowMs, std::vector<std::pair<WorkerId, std::string>> & lapsed) -> bool
+    {
+        bool ended = false;
+        while (!lingering.empty() && lingering.begin()->first <= nowMs) {
+            auto const drv = lingering.begin()->second;
+            auto & slot = entries.at(drv);
+            ended = true;
+            if (!slot) {
+                lingering.erase(lingering.begin());
+                continue; // retire() takes it out first
+            }
+            std::erase_if(slot->kept, [&](const Kept & kpt) -> bool { return kpt.untilMs <= nowMs; });
+            rekey(drv, *slot);
+            dropUnkept(drv, nowMs, lapsed);
+        }
+        return ended;
+    }
+
+    // Release: ends the chain's keeping of every drv, not a hold for a return.
+    // The number of drvs it kept. O(entries).
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): what, then when.
+    auto endChain(std::string_view chain, double nowMs, std::vector<std::pair<WorkerId, std::string>> & revokes)
+        -> size_t
+    {
+        size_t ended = 0;
+        if (chain.empty()) {
+            return ended; // a linger that named no chain: nobody can name it
+        }
+        for (size_t idx = 0; idx < entries.size(); idx++) {
+            auto & slot = entries.at(idx);
+            if (!slot
+                || std::erase_if(slot->kept, [&](const Kept & kpt) -> bool { return kpt.chain == chain; }) == 0) {
+                continue;
+            }
+            ended++;
+            auto const drv = static_cast<DrvId>(idx);
+            rekey(drv, *slot);
+            dropUnkept(drv, nowMs, revokes);
+        }
+        return ended;
     }
 
     struct HelloInfo
@@ -1032,7 +1128,7 @@ public:
                 std::erase(wkr.running, held.drv);
                 unplace(held.drv);
                 requeued = true;
-            } else if (slot->followers.empty()) {
+            } else if (slot->followers.empty() && slot->keptUntilMs == 0) {
                 revokes.emplace_back(slot->worker, slot->drvPath);
             }
         }
@@ -1130,6 +1226,8 @@ public:
         // Keyed by what the derivation requires.
         size_t queued = 0;      // wanted, not placed
         size_t unplaceable = 0; // of those, no connected worker could ever run it
+        // Kept with no follower (Want.linger_s): assigned, or waiting in no line.
+        size_t lingering = 0;
         // Keyed by what the worker offers (native system).
         size_t running = 0; // assigned, until the worker's Done
         size_t workers = 0; // that take work
@@ -1183,6 +1281,9 @@ public:
         // placeable() is O(workers). Entries sharing system+features share the answer.
         std::map<StatsKey, bool> memo;
         for (const auto & slot : entries) {
+            if (slot && slot->followers.empty() && slot->keptUntilMs != 0) {
+                out[{.system = slot->system, .features = featureKey(slot->features)}].lingering++;
+            }
             if (!slot || slot->followers.empty() || slot->worker != noWorker) {
                 continue;
             }
@@ -1230,9 +1331,12 @@ private:
     {
         WaitQueue queue;
         FreeIndex free; // a worker sits in each of its systems' index with the same count
+        size_t kept = 0; // its drvs in `lingering`
     };
     std::unordered_map<std::string, SystemState> systems;
     std::unordered_map<ClientId, std::vector<DrvId>> follows;
+    // Kept drvs by when that ends (Entry::keptUntilMs).
+    std::set<std::pair<double, DrvId>> lingering;
     // Output path -> who built it last, for input locality. A tie-breaker
     // only, so on overflow the table is simply dropped.
     PathMap<std::pair<WorkerId, uint64_t>> lastBuilder;
@@ -1320,7 +1424,8 @@ private:
             return;
         }
         place(*slot, noWorker);
-        if (slot->followers.empty()) {
+        // A kept one waits in no line: enqueue() lists it for no client.
+        if (slot->followers.empty() && slot->keptUntilMs == 0) {
             retire(drv);
         } else {
             enqueue(drv);
@@ -1354,7 +1459,57 @@ private:
             return;
         }
         slot->holdDueMs = nowMs + holdMs;
+        slot->holdAssignId = slot->assignId;
         holds.push_back({.dueMs = slot->holdDueMs, .drv = drv, .assignId = slot->assignId});
+    }
+
+    // Kept for `add.chain` until at least `add.untilMs`.
+    void keep(DrvId drv, Entry & ent, Kept add)
+    {
+        auto const found = std::ranges::find(ent.kept, add.chain, &Kept::chain);
+        if (found == ent.kept.end()) {
+            ent.kept.push_back(std::move(add));
+        } else {
+            found->untilMs = std::max(found->untilMs, add.untilMs);
+        }
+        rekey(drv, ent);
+    }
+
+    // `kept` changed: its key in `lingering` follows, and its system's count.
+    void rekey(DrvId drv, Entry & ent)
+    {
+        auto & count = sys(ent.system).kept;
+        count -= lingering.erase({ent.keptUntilMs, drv});
+        ent.keptUntilMs = 0;
+        for (const auto & kpt : ent.kept) {
+            ent.keptUntilMs = ent.keptUntilMs == 0 ? kpt.untilMs : std::min(ent.keptUntilMs, kpt.untilMs);
+        }
+        if (ent.keptUntilMs != 0) {
+            lingering.emplace(ent.keptUntilMs, drv);
+            count++;
+        }
+    }
+
+    // Forgets a queued drv nobody follows or keeps, revokes an assigned one
+    // unless its hold is ahead: expire() ends that.
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): what, then when.
+    void dropUnkept(DrvId drv, double nowMs, std::vector<std::pair<WorkerId, std::string>> & revokes)
+    {
+        auto & slot = entries.at(drv);
+        if (!slot || !slot->followers.empty() || slot->keptUntilMs != 0) {
+            return;
+        }
+        if (slot->worker == noWorker) {
+            retire(drv);
+        } else if (!holdAhead(*slot, nowMs)) {
+            revokes.emplace_back(slot->worker, slot->drvPath);
+        }
+    }
+
+    // Whether a hold of the drv's present assignment is still ahead.
+    [[nodiscard]] static auto holdAhead(const Entry & ent, double nowMs) -> bool
+    {
+        return ent.holdAssignId == ent.assignId && ent.holdDueMs > nowMs;
     }
 
     void retire(DrvId drv)
@@ -1363,11 +1518,13 @@ private:
         if (!slot) {
             return;
         }
+        slot->kept.clear();
+        rekey(drv, *slot);
         auto const iter = systems.find(slot->system);
         place(*slot, noWorker);
         if (iter != systems.end()) {
             iter->second.queue.erase(drv, slot->featureKey);
-            if (iter->second.queue.size() == 0 && !offered(iter->first)) {
+            if (iter->second.queue.size() == 0 && iter->second.kept == 0 && !offered(iter->first)) {
                 systems.erase(iter);
             }
         }

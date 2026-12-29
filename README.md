@@ -402,12 +402,41 @@ access rules, set `trustClients` (see above).
     and all later ones after 4 s.
   * `max-builds` (default 64) limits concurrent `BuildDerivation`
     streams.
+  * `linger` (seconds, default 0) asks the scheduler to keep this
+    client's builds once it leaves, because it will ask for them again.
+    Only a `trusted` caller is honoured. A queued build keeps its place;
+    a build that runs still ends with its last call.
+  * `lease` names the chain that `linger` is for: one id for every
+    `nix build` of a chain that runs one after the other. Percent-encode
+    `%`, `&` and `#` in it, and in `builders` also `;` and spaces.
+  * `release-lease` (default false) makes asking the store's version
+    (`nix store info` among Nix's commands) first end, on the scheduler,
+    the lease that `lease` names; see below. A build never does.
   * `system` sends `x-nix-system` on every call, so a balancer also
     routes input uploads and substitution to a worker of that system.
     Use one `nix.buildMachines` entry per system.
   * `debug` prints which CA bundle and client certificate were loaded
     and turns on gRPC's TCP/TLS handshake tracing on stderr.
     `NIX_GRPC_DEBUG=1` does the same and also applies to the build hook.
+
+A lease keeps a build until the last of its clients' lingers is over,
+each counted from when that client left. In `builders`, put both
+parameters on every entry for the farm: an entry without them sends its
+builds without them. Nix shows the store URL, the id with it, in its
+build lines, and its build hook names a lock file after the URL, so a
+`builders` URL must fit a file name. When the chain is over, end its
+lease:
+
+    nix store info --store "grpc://host:port?lease=$chain&release-lease=true"
+
+This prints `released lease on …: N builds`, N being the builds the
+lease kept (0 if the answer was lost and the client asked again), and
+fails if `lease` is unset, the scheduler predates leases, or the
+caller is not `trusted` (PERMISSION_DENIED). Builds that only that lease
+kept are let go; builds a client of it still follows are not affected.
+An assigned build whose last client just left is still held for that
+client's return (60 s). The scheduler keeps no record of ended leases: a
+later Want naming the same id keeps builds again.
 
 ## Server flags
 
@@ -477,7 +506,7 @@ With `--metrics-listen 127.0.0.1:9464` (NixOS:
 | `nix_grpc_nar_bytes_total` | direction, cn | uncompressed NAR bytes imported/exported |
 | `nix_grpc_build_info` | version, worker, system, features | constant 1, for joins and version skew |
 | `nix_grpc_sched` | kind = queued, workers, rested, clients, leader | scheduler state; `rested` counts workers that get no builds because they kept giving builds back |
-| `nix_grpc_sched_system` | system, features, kind = queued, unplaceable, running, workers, slots, free | queue (by required features) and capacity (by offered features), for autoscaling |
+| `nix_grpc_sched_system` | system, features, kind = queued, unplaceable, running, workers, slots, free, lingering | queue (by required features) and capacity (by offered features), for autoscaling; `lingering` counts builds kept for clients that left (`Want.linger_s`), not in `queued` |
 | `nix_grpc_unavailable` | reason = stopping, low_disk, local_daemon | 1 while a worker takes no new builds for that reason |
 | `nix_grpc_events_total` | kind | assigned, cached, attached, give_back, given_back_<reason>, expect_late, unexpected_build, scheduler_take_over, scheduler_yield, … |
 | `nix_grpc_lookup_seconds` | stage = queued, cache | scheduler: time a batch of build requests waits for a lookup thread, then for the cache's answer. Not part of the queue wait |
