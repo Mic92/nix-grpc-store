@@ -259,6 +259,30 @@ void disconnectForgetsFollows()
     assert(exe.takeCancels().empty());
 }
 
+// A withdrawn job is done without a failure, and jobs can follow it.
+void withdrawnStopsNothing()
+{
+    Executor exe({.threads = 2, .rescheduleRetries = 0, .keepGoing = false});
+    auto const lost = exe.add(0, {});
+    auto const other = exe.add(0, {});
+    exe.connected();
+    exe.takeWants();
+    exe.onAssigned(lost, place("a"));
+    exe.next();
+    exe.withdraw(lost);
+    assert(std::holds_alternative<nixgrpc::exec::state::Wanted>(exe.at(other)));
+    assert(exe.takeDone() == std::vector<JobId>{lost});
+    assert(exe.takeDone().empty());
+    assert(exe.takeCancels() == std::vector<JobId>{lost});
+
+    exe.onCached(other);
+    assert(exe.remainingJobs() == 0);
+    exe.add(0, {other});
+    assert(exe.takeWants().size() == 1);
+    exe.stop();
+    assert(exe.remainingJobs() == 0);
+}
+
 } // namespace
 
 auto main() -> int
@@ -276,6 +300,7 @@ auto main() -> int
         missingInput();
         everyEndCancels();
         disconnectForgetsFollows();
+        withdrawnStopsNothing();
     } catch (const std::exception & err) {
         std::cerr << err.what() << "\n";
         return 1;

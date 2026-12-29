@@ -330,3 +330,11 @@ test "$(curl -s -o /dev/null -w '%{http_code}' "$1/$nar")" = 404"#,
         ],
     );
 }
+
+/// Whether the cache can give the NAR that it lists for `path`.
+pub fn cache_has_nar(path: &str) -> bool {
+    let script = r#"nar=$(curl -sf "$1/$2.narinfo" | sed -n 's/^URL: //p')
+test -n "$nar" && curl -sf -o /dev/null "$1/$nar""#;
+    let hash = &path["/nix/store/".len()..][..32];
+    run_t(LB, &["sh", "-c", script, "sh", &env("NGS_NIKS3_URL"), hash], 30).code == 0
+}

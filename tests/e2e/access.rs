@@ -115,6 +115,37 @@ fn acl_read_only_role() {
 }
 
 #[test]
+fn a_derivations_output_map_needs_no_tunnel_unless_trusted() {
+    wait_for_mtls();
+    wait_for_unit("mock-oidc.service");
+    wait_for_open_port(8081);
+    let p = hello_path();
+    let dir = workdir("output-map");
+    let drv = succeed(&[
+        "nix",
+        "eval",
+        "--store",
+        STORE,
+        "--impure",
+        "--raw",
+        "-f",
+        "/etc/hello.nix",
+        "drvPath",
+    ]);
+    let target = format!("{}^out", drv.trim());
+    // The tunnel is refused to this role: the client reads the derivation.
+    let ro = cert_store("ro");
+    let out = succeed(&["nix", "build", "--store", &ro, "--dry-run", "--json", &target]);
+    assert!(out.contains(p), "{out}");
+    // A trusted caller still asks the daemon over the tunnel.
+    let admin = token_store(&dir, "admin", &["sub=output-map-admin", "repository_owner=admins"]);
+    let out = succeed(&["nix", "build", "--store", &admin, "--dry-run", "--json", &target]);
+    assert!(out.contains(p), "{out}");
+    let connect = "event=rpc method=Connect cn=oidc:mock:output-map-admin ";
+    wait_journal_above(MTLS, connect, 0, 20);
+}
+
+#[test]
 fn acl_write_role_enforces_signatures() {
     wait_for_mtls();
     let dir = workdir("acl-sig");

@@ -144,6 +144,11 @@ public:
         return unavailable_ != 0;
     }
 
+    [[nodiscard]] auto features() const -> const std::vector<std::string> &
+    {
+        return config.features;
+    }
+
     // Give back unclaimed Expects nobody came for. Called from the serve loop.
     void tick();
 

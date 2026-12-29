@@ -343,6 +343,30 @@ A small wrapper script can fetch the token and run `nix build`, for
 example as `nix run .#nix-farm`. An OIDC device-code login takes a few
 lines of `curl`.
 
+## Content-addressed and dynamic derivations
+
+To build floating content-addressed and dynamic derivations, enable them
+on the builders and on each client:
+
+```nix
+nix.settings.experimental-features = [ "ca-derivations" "dynamic-derivations" ];
+```
+
+On a CI host, also add `ca-derivations` to `supportedFeatures` in
+`nix.buildMachines`. Nix only sends these derivations to machines that
+list it.
+
+Nix then sends impure derivations to the farm too, and the farm refuses
+them. If the CI host has to build impure derivations, leave
+`ca-derivations` out of `supportedFeatures`. The host then builds
+content-addressed derivations itself as well.
+
+On a laptop, add the farm's cache to `substituters` and its key to
+`trusted-public-keys`. Nix then sees in the cache what the farm has
+already built, and skips it. Without the cache, each `nix build` sends
+these derivations to the builders again. This needs Nix 2.35 or newer on
+the laptop.
+
 ## Managing the farm
 
 **Add a builder.** Deploy it with the Step 1 config. The balancer learns
