@@ -27,6 +27,7 @@
 #include <nix/store/path.hh>
 #include <nix/store/store-api.hh>
 #include <nix/store/worker-protocol.hh>
+#include <nix/util/finally.hh>
 #include <nix/util/logging.hh>
 #include <nix/util/repair-flag.hh>
 #include <nix/util/serialise.hh>
@@ -171,14 +172,21 @@ auto GrpcStore::topoSortPaths(const StorePathSet &paths) -> StorePaths {
   // here, right before querying their info one by one; prefetch them in
   // a single RPC.
   std::map<StorePath, uint64_t> sizes;
+  StorePathSet absent = paths;
   if (!paths.empty()) {
     auto infos = queryPathInfosNative(paths);
     for (const auto & [infoPath, info] : infos) {
       sizes.emplace(infoPath, info->narSize);
+      absent.erase(infoPath);
     }
     std::scoped_lock const lock(prefetchMutex);
     prefetchedInfos.merge(infos);
   }
+  // Nix's sort looks up every path. Without this, each one the daemon lacks
+  // costs a round trip, as when printMissing() sorts derivations that are
+  // not uploaded yet.
+  auto outer = std::exchange(sortAbsent, {.store = this, .paths = std::move(absent)});
+  Finally const restore([&outer] -> void { sortAbsent = std::move(outer); });
   // copyPaths() consumes the sources in reverse topological order.
   // Record it so narFromPath() can pipeline its NAR requests.
   auto sorted = Store::topoSortPaths(paths);
@@ -235,6 +243,12 @@ void GrpcStore::queryPathInfoUncached(const StorePath & path, InfoCallback callb
             return;
           }
         }
+#if NIX_COMPAT_AT_LEAST(2, 35)
+        if (sortAbsent.store == this && sortAbsent.paths.contains(path)) {
+          callback(nullptr);
+          return;
+        }
+#endif
 
         {
           std::scoped_lock const lock(infoBatchMutex);

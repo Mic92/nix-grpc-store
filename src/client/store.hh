@@ -605,6 +605,16 @@ private:
     std::mutex prefetchMutex;
     PathInfoMap prefetchedInfos;
 
+#if NIX_COMPAT_AT_LEAST(2, 35)
+    /* Paths the daemon did not report to topoSortPaths(). Until the sort
+       ends, queryPathInfoUncached() on this thread answers them as absent. */
+    struct SortAbsent {
+      const GrpcStore * store;
+      StorePathSet paths;
+    };
+    static inline thread_local SortAbsent sortAbsent{};
+#endif
+
     auto queryPathInfosNative(const StorePathSet &paths) -> PathInfoMap;
 
 public:
