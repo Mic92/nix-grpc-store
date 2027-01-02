@@ -48,6 +48,10 @@ in
       User = "nix-grpc-daemon";
       Group = "nix-grpc-daemon";
       Restart = if socketActivated then "on-failure" else "always";
+      # Another process sharing the socket can take a connection between our
+      # poll() and accept(), which must not block then. Every unit sharing the
+      # socket must set this.
+      NonBlocking = true;
       ExecStart = lib.escapeShellArgs (import ./daemon-args.nix { inherit cfg lib pkgs; });
     }
     // lib.optionalAttrs (!socketActivated) {

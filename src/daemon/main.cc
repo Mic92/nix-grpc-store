@@ -74,6 +74,7 @@
 #include <nix/util/users.hh>
 #include <nix/util/serialise.hh>
 #include <nix/util/strings.hh>
+#include <nix/util/terminal.hh>
 #include <nix/util/unix-domain-socket.hh>
 #include <nix/util/util.hh>
 
@@ -375,6 +376,16 @@ private:
         }
     }
 
+    // Holds `paths` before asking which are valid, so the garbage collector
+    // cannot take one in between. Read-only and session-less callers get no
+    // hold.
+    auto validHeld(const Rpc & rpc, nix::Store & store, const nix::StorePathSet & paths, nix::SubstituteFlag substitute)
+        -> nix::StorePathSet
+    {
+        holdForSession(rpc, {paths.begin(), paths.end()});
+        return store.queryValidPaths(paths, substitute);
+    }
+
 public:
     void tick()
     {
@@ -462,8 +473,7 @@ public:
             auto const substitute = request->substitute() && rpc.caller.role >= nixgrpc::Role::write;
             std::vector<std::string> valid;
             nixgrpc::Metrics::Phase phase(metrics, "QueryValidPaths", "query");
-            auto const here = localStore->queryValidPaths(paths, substitute ? nix::Substitute : nix::NoSubstitute);
-                holdForSession(rpc, {here.begin(), here.end()});
+            auto const here = validHeld(rpc, *localStore, paths, substitute ? nix::Substitute : nix::NoSubstitute);
             for (const auto & path : here) {
                 reply->add_paths(std::string(path.to_string()));
                 valid.push_back(localStore->printStorePath(path));
@@ -854,11 +864,14 @@ public:
         try {
             const auto & inputs = nixcompat::drvInputs(drv);
             counted.wanted = inputs.size();
+            // Rooted before the query, so an input found valid stays.
+            for (const auto & input : inputs) {
+                roots.addTempRoot(input);
+            }
             auto const local = localStore.queryValidPaths(inputs);
             counted.fetched = inputs.size() - local.size();
             auto const before = std::chrono::steady_clock::now();
             for (const auto & input : inputs) {
-                roots.addTempRoot(input);
                 if (local.contains(input)) {
                     continue;
                 }
@@ -1065,8 +1078,11 @@ public:
         if (!localStore.isValidPath(drvPath)) {
             try {
                 nixcompat::ensurePath(localStore, drvPath);
-            } catch (nix::Error &) {
-                return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
+            } catch (nix::Error & err) {
+                return {
+                    grpc::StatusCode::NOT_FOUND,
+                    "missing: " + localStore.printStorePath(drvPath) + ": " +
+                        nix::filterANSIEscapes(err.info().msg.str(), true)};
             }
         }
         auto adm = builder.admit(drvName);
@@ -1368,6 +1384,21 @@ auto drained(nixgrpc::Coordinator & coord, nixgrpc::Metrics & metrics) -> bool
            && metrics.inflightNow("BuildDerivation") + metrics.inflightNow("FetchNars") == 0;
 }
 
+// Stops accepting, then looks again: a connection accepted meanwhile counts
+// as activity, later ones wait for the next activation.
+auto idledOut(const nixgrpc::Options & options, nixgrpc::IdleTracker const & idle, nixgrpc::Acceptor * accepting) -> bool
+{
+    if (!options.idleTimeout || accepting == nullptr || idle.idleFor() < *options.idleTimeout) {
+        return false;
+    }
+    accepting->stop();
+    if (idle.idleFor() >= *options.idleTimeout) {
+        return true;
+    }
+    accepting->start();
+    return false;
+}
+
 // Returns on idle timeout or SIGTERM. A builder's first SIGTERM only stops
 // taking builds and this returns once those in flight have reported. The
 // supervisor's stop timeout or a second signal bounds that.
@@ -1377,7 +1408,8 @@ void serve(
     const nixgrpc::Options & options,
     nixgrpc::IdleTracker const & idle,
     nixgrpc::Coordinator & coord,
-    nixgrpc::Metrics & metrics)
+    nixgrpc::Metrics & metrics,
+    nixgrpc::Acceptor * accepting)
 {
     auto const watchdog = nixgrpc::sdWatchdogInterval();
     std::chrono::nanoseconds const tick =
@@ -1385,12 +1417,14 @@ void serve(
                               : std::chrono::seconds(1);
     bool draining = false;
     for (;;) {
+        // Also while draining: unclaimed leases and the temp roots of expired
+        // sessions must not last until exit.
+        coord.tick();
+        service.tick();
         if (stopSignal == 0) {
-            if (options.idleTimeout && idle.idleFor() >= *options.idleTimeout) {
+            if (idledOut(options, idle, accepting)) {
                 return;
             }
-            coord.tick();
-            service.tick();
         } else {
             if (!draining) {
                 draining = true;
@@ -1400,7 +1434,6 @@ void serve(
                 }
                 server.GetHealthCheckService()->SetServingStatus("", false);
             }
-            coord.tick(); // gives back unclaimed leases
             if (stopSignal >= nixgrpc::kCancelBuilds || drained(coord, metrics)) {
                 return;
             }
@@ -1615,10 +1648,6 @@ try {
     if (!server) {
         throw nix::Error("failed to start gRPC server on '%s'", options.listen);
     }
-    if (acceptor) {
-        nixgrpc::acceptInto(listenFds, acceptor);
-    }
-
     nixgrpc::logLine(
         nixgrpc::LogLevel::info,
         {{"event", "startup"}, {"listen", options.listen}, {"proxy_socket", options.socketPath}});
@@ -1628,7 +1657,16 @@ try {
     }
     nixgrpc::sdNotify("READY=1");
 
-    serve(*server, service, options, idle, coord, metrics);
+    {
+        // Accepts until this block ends, before the server shuts down: a
+        // connection after that waits for the next activation.
+        std::optional<nixgrpc::Acceptor> accepting;
+        if (acceptor) {
+            accepting.emplace(listenFds, acceptor, idle);
+            accepting->start();
+        }
+        serve(*server, service, options, idle, coord, metrics, accepting ? &*accepting : nullptr);
+    }
     nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", stopSignal != 0 ? "signal_exit" : "idle_exit"}});
     stopSignal = nixgrpc::kCancelBuilds;
     nixgrpc::sdNotify("STOPPING=1");

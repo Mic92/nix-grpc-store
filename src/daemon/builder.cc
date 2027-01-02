@@ -47,10 +47,12 @@ void Builder::onExpect(const nix::remote::Expect & exp)
     auto lck = state.lock();
     arrived(*lck);
     auto & ent = lck->expected[exp.drv_path()];
-    if (ent.claimed) {
-        return; // re-announced across a scheduler restart, keep the live one
-    }
+    // Even if the build already runs here: its Done must name the placement
+    // the scheduler holds now.
     ent.assignId = exp.assign_id();
+    if (ent.claimed) {
+        return;
+    }
     ent.since = config.now();
     metrics.event("expect");
 }
