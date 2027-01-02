@@ -171,7 +171,7 @@ void Coordinator::restarting()
 }
 
 Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics, IdleTracker & idle)
-    : cache(options.niks3)
+    : cache(options.niks3, options.cachix)
     , options(options)
     , metrics(metrics)
 {
