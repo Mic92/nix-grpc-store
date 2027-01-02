@@ -376,7 +376,8 @@ auth:
 ```
 
 An init container fetches the X.509-SVID, its key and the trust bundle
-with spiffe-helper before the daemon starts, and a sidecar renews them.
+with spiffe-helper before the daemon starts, and a native sidecar renews
+them until the pod has drained. This needs Kubernetes 1.29 or later.
 The bundle is the daemon's client CA, so the farm's balancer must present
 an SVID too. `niks3Token` writes the JWT-SVID for `niks3.serverURL` next
 to the certificate, and niks3 must trust the SPIRE server's OIDC issuer.
